@@ -80,7 +80,8 @@ pub struct StepFacts {
     /// Writes (declarations, assignments, in-place mutation, field
     /// replacement, `inout` writeback).
     pub write: Option<PlaceWrite>,
-    /// All call arguments whose storage can change in place.
+    /// Required `inout` and push-receiver storage. Construction and
+    /// publication both validate presence and identity against the call wire.
     pub mutations: Option<ExtraRange>,
     /// `Slice`/`ToView` steps: the view place this step creates; the
     /// protected owner is [`Place::View::base`].
@@ -465,6 +466,77 @@ impl Flow {
         Ok(())
     }
 
+    fn view_base_place(&self, tir: &Tir, mut value: TirRef) -> Option<PlaceId> {
+        loop {
+            let inst = *tir.inst(value);
+            match inst.data {
+                crate::tir::TirData::Var(binding) => return self.resolve(binding),
+                crate::tir::TirData::FieldAccess { object, .. } => value = object,
+                crate::tir::TirData::UnOp(operand)
+                    if matches!(
+                        inst.tag,
+                        crate::tir::TirTag::ViewAsOwner | crate::tir::TirTag::ToView
+                    ) =>
+                {
+                    value = operand;
+                }
+                crate::tir::TirData::Slice { base, .. } => value = base,
+                _ => return self.temp_of(value),
+            }
+        }
+    }
+
+    fn validate_call_mutations(&self, tir: &Tir, pool: &InternPool) -> Result<(), String> {
+        for step in &self.steps {
+            if tir.inst(step.inst).tag != crate::tir::TirTag::Call {
+                continue;
+            }
+            let call = tir.call_view(step.inst);
+            let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
+            let mut recorded = self.mutations(&step.facts);
+            for (index, arg) in call.args.iter().enumerate() {
+                if call.modes.get(index) != Some(crate::tir::ParamMode::Inout)
+                    && !(push && index == 0)
+                {
+                    continue;
+                }
+                let expected = self.view_base_place(tir, arg).ok_or_else(|| {
+                    format!("Flow call argument {arg:?} has no Flow place for required mutation")
+                })?;
+                if recorded.next() != Some(expected) {
+                    return Err(format!(
+                        "Flow call {:?} mutation places do not match required argument storage",
+                        step.inst
+                    ));
+                }
+            }
+            if recorded.next().is_some() {
+                return Err(format!(
+                    "Flow call {:?} mutation places do not match required argument storage",
+                    step.inst
+                ));
+            }
+        }
+        for term in &self.terms {
+            let Terminator::Call { call: inst, .. } = term else {
+                continue;
+            };
+            let call = tir.call_view(*inst);
+            let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
+            for (index, arg) in call.args.iter().enumerate() {
+                if call.modes.get(index) != Some(crate::tir::ParamMode::Inout)
+                    && !(push && index == 0)
+                {
+                    continue;
+                }
+                self.view_base_place(tir, arg).ok_or_else(|| {
+                    format!("Flow call argument {arg:?} has no Flow place for required mutation")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Validate semantic storage identities against their originating body.
     pub fn require_bindings(&self, tir: &Tir, pool: &InternPool) -> Result<(), String> {
         self.require_layout(pool)?;
@@ -590,6 +662,7 @@ impl Flow {
                 ));
             }
         }
+        self.validate_call_mutations(tir, pool)?;
         Ok(())
     }
 

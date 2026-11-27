@@ -665,6 +665,7 @@ impl FlowBuilder<'_> {
                 for arg in &view.args {
                     self.emit_expr_d(arg, depth + 1);
                 }
+                self.validate_diverging_call_mutations(r);
                 let next = self.new_block(true);
                 self.set_term(self.cur, Terminator::Call { call: r, next }, Some(r));
                 self.cur = next;
@@ -835,6 +836,7 @@ impl FlowBuilder<'_> {
                     self.push_step(expr, StepFacts::default());
                 }
                 Task::AfterNeverArgs(expr) => {
+                    self.validate_diverging_call_mutations(expr);
                     let next = self.new_block(true);
                     self.set_term(self.cur, Terminator::Call { call: expr, next }, Some(expr));
                     self.cur = next;
@@ -906,7 +908,7 @@ impl FlowBuilder<'_> {
             for (index, arg) in call.args.iter().enumerate() {
                 if (call.modes.get(index) == Some(crate::tir::ParamMode::Inout)
                     || (push && index == 0))
-                    && let Some(place) = self.resolve_view_base(arg)
+                    && let Some(place) = self.require_mutation_place(arg)
                 {
                     self.extra.push(place.0);
                 }
@@ -949,6 +951,28 @@ impl FlowBuilder<'_> {
             }
             crate::tir::TirData::Slice { base, .. } => self.resolve_view_base(base),
             _ => self.inst_meta.get(r.index()).and_then(|m| m.temp),
+        }
+    }
+
+    fn require_mutation_place(&mut self, arg: TirRef) -> Option<PlaceId> {
+        let place = self.resolve_view_base(arg);
+        if place.is_none() && self.error.is_none() {
+            self.fail(format!(
+                "call argument {arg:?} has no Flow place for mutation"
+            ));
+        }
+        place
+    }
+
+    /// Diverging calls have no StepFacts, but their required argument
+    /// storage must still exist.
+    fn validate_diverging_call_mutations(&mut self, r: TirRef) {
+        let call = self.tir.call_view(r);
+        let push = matches!(self.pool.str(call.name), "str_push" | "bytes_push");
+        for (index, arg) in call.args.iter().enumerate() {
+            if call.modes.get(index) == Some(crate::tir::ParamMode::Inout) || (push && index == 0) {
+                let _ = self.require_mutation_place(arg);
+            }
         }
     }
 

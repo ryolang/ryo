@@ -450,3 +450,261 @@ fn flow_try_build_rejects_destructure_token_with_wrong_receiver() {
         .expect_err("a destructure token must project the destructure RHS");
     assert!(error.contains("different aggregate"), "{error}");
 }
+
+#[derive(Clone, Copy)]
+enum RequiredMutationCall {
+    Inout,
+    InoutNever,
+    Push,
+}
+
+#[derive(Clone, Copy)]
+enum RequiredMutationReceiver {
+    Copy,
+    FirstLocal,
+}
+
+struct RequiredMutationFixture {
+    tir: Tir,
+    pool: InternPool,
+    call: crate::tir::TirRef,
+    argument: crate::tir::TirRef,
+    copy_binding: crate::tir::BindingId,
+    first_local: crate::tir::BindingId,
+    second_local: crate::tir::BindingId,
+}
+
+fn required_mutation_fixture(
+    call_kind: RequiredMutationCall,
+    receiver: RequiredMutationReceiver,
+) -> RequiredMutationFixture {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let field = pool.intern_str("field");
+    let pair_ty = pool.anon_struct(&[(field, int)]);
+    let main = pool.intern_str("main");
+    let copy_name = pool.intern_str("copy");
+    let first_name = pool.intern_str("first");
+    let second_name = pool.intern_str("second");
+    let call_name = pool.intern_str(match call_kind {
+        RequiredMutationCall::Inout | RequiredMutationCall::InoutNever => "mutate",
+        RequiredMutationCall::Push => "str_push",
+    });
+    let mut builder = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let local = |builder: &mut TirBuilder, name| {
+        builder.register_binding(BindingInfo::new(
+            name,
+            int,
+            BindingKind::Local {
+                mutable: true,
+                borrowed: false,
+            },
+            ScopeId::from_index(1),
+            Span::EMPTY,
+        ))
+    };
+    let copy_binding = local(&mut builder, copy_name);
+    let first_local = local(&mut builder, first_name);
+    let second_local = local(&mut builder, second_name);
+    let value = builder.int_const(1, int, Span::EMPTY);
+    let scrutinee = builder.struct_lit(pair_ty, &[(0, value)], Span::EMPTY);
+    let first_value = builder.int_const(2, int, Span::EMPTY);
+    let first_decl = builder.var_decl(first_local, true, int, first_value, Span::EMPTY);
+    let second_value = builder.int_const(3, int, Span::EMPTY);
+    let second_decl = builder.var_decl(second_local, true, int, second_value, Span::EMPTY);
+    let argument_binding = match receiver {
+        RequiredMutationReceiver::Copy => copy_binding,
+        RequiredMutationReceiver::FirstLocal => first_local,
+    };
+    let argument = builder.var(argument_binding, int, Span::EMPTY);
+    let mode = match call_kind {
+        RequiredMutationCall::Inout | RequiredMutationCall::InoutNever => {
+            crate::tir::ParamMode::Inout
+        }
+        RequiredMutationCall::Push => crate::tir::ParamMode::Borrow,
+    };
+    let return_type = match call_kind {
+        RequiredMutationCall::InoutNever => pool.never(),
+        _ => pool.void(),
+    };
+    let call = builder.call(
+        crate::declaration::DeclId::NONE,
+        call_name,
+        &[argument],
+        &[mode],
+        return_type,
+        Span::EMPTY,
+    );
+    let statement = builder.unary(TirTag::ExprStmt, pool.void(), call, Span::EMPTY);
+    let match_ = builder.match_expr(
+        scrutinee,
+        pool.void(),
+        &[TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[crate::tir::MatchBinding {
+                field_index: 0,
+                id: copy_binding,
+                ty: int,
+            }],
+            guards: &[],
+            body: TypedMatchBody::Stmts(&[first_decl, second_decl, statement]),
+        }],
+        Span::EMPTY,
+    );
+    let tir = builder.with_layout_context(&pool).finish(&[match_]);
+    RequiredMutationFixture {
+        tir,
+        pool,
+        call,
+        argument,
+        copy_binding,
+        first_local,
+        second_local,
+    }
+}
+
+fn missing_copy_mutation_artifact(
+    call_kind: RequiredMutationCall,
+) -> (Tir, InternPool, Flow, crate::tir::TirRef) {
+    let fixture = required_mutation_fixture(call_kind, RequiredMutationReceiver::FirstLocal);
+    let RequiredMutationFixture {
+        mut tir,
+        pool,
+        call,
+        argument,
+        copy_binding,
+        ..
+    } = fixture;
+    let mut flow = Flow::build(&tir, &pool);
+    tir.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
+    let step = flow.step_index_of(call).expect("call step") as usize;
+    flow.steps[step].facts.mutations = None;
+    flow.source_stamp = tir.representation_stamp();
+    flow.content_stamp = flow.representation_stamp();
+    assert_eq!(flow.mutations(&flow.steps[step].facts).count(), 0);
+    (tir, pool, flow, call)
+}
+
+#[test]
+fn flow_try_build_rejects_inout_to_placeless_copy_binding() {
+    let fixture =
+        required_mutation_fixture(RequiredMutationCall::Inout, RequiredMutationReceiver::Copy);
+    let error = Flow::try_build(&fixture.tir, &fixture.pool)
+        .expect_err("an inout argument requires actual storage");
+    assert!(error.contains("no Flow place for mutation"), "{error}");
+}
+
+#[test]
+fn flow_try_build_rejects_push_to_placeless_copy_binding() {
+    let fixture =
+        required_mutation_fixture(RequiredMutationCall::Push, RequiredMutationReceiver::Copy);
+    let error = Flow::try_build(&fixture.tir, &fixture.pool)
+        .expect_err("a push receiver requires actual storage");
+    assert!(error.contains("no Flow place for mutation"), "{error}");
+}
+
+#[test]
+fn flow_require_bindings_rejects_missing_inout_mutation_for_placeless_copy() {
+    let (tir, pool, flow, _) = missing_copy_mutation_artifact(RequiredMutationCall::Inout);
+    let error = flow
+        .require_bindings(&tir, &pool)
+        .expect_err("a published Flow must not omit required inout mutation storage");
+    assert!(error.contains("mutation"), "{error}");
+}
+
+#[test]
+fn flow_require_bindings_rejects_missing_push_mutation_for_placeless_copy() {
+    let (tir, pool, flow, _) = missing_copy_mutation_artifact(RequiredMutationCall::Push);
+    let error = flow
+        .require_bindings(&tir, &pool)
+        .expect_err("a published Flow must not omit required push mutation storage");
+    assert!(error.contains("mutation"), "{error}");
+}
+
+#[test]
+fn flow_require_bindings_rejects_wrong_inout_mutation_storage() {
+    let fixture = required_mutation_fixture(
+        RequiredMutationCall::Inout,
+        RequiredMutationReceiver::FirstLocal,
+    );
+    let RequiredMutationFixture {
+        mut tir,
+        pool,
+        argument,
+        second_local,
+        ..
+    } = fixture;
+    let mut flow = Flow::build(&tir, &pool);
+    tir.instructions[argument.index()].data = crate::tir::TirData::Var(second_local);
+    flow.source_stamp = tir.representation_stamp();
+    flow.content_stamp = flow.representation_stamp();
+    let error = flow
+        .require_bindings(&tir, &pool)
+        .expect_err("a nonempty mutation list must name the argument's actual storage");
+    assert!(error.contains("mutation"), "{error}");
+}
+
+#[test]
+fn flow_inout_records_the_argument_place() {
+    let fixture = required_mutation_fixture(
+        RequiredMutationCall::Inout,
+        RequiredMutationReceiver::FirstLocal,
+    );
+    let flow = Flow::try_build(&fixture.tir, &fixture.pool).expect("valid inout call");
+    let expected = flow.resolve(fixture.first_local).expect("local place");
+    let facts = flow.facts_of(fixture.call).expect("call facts");
+    assert_eq!(flow.mutations(facts).collect::<Vec<_>>(), vec![expected]);
+    flow.require_bindings(&fixture.tir, &fixture.pool)
+        .expect("valid inout mutation storage must publish");
+}
+
+#[test]
+fn flow_try_build_rejects_never_inout_to_placeless_copy_binding() {
+    let fixture = required_mutation_fixture(
+        RequiredMutationCall::InoutNever,
+        RequiredMutationReceiver::Copy,
+    );
+    let error = Flow::try_build(&fixture.tir, &fixture.pool)
+        .expect_err("a diverging inout argument still requires actual storage");
+    assert!(error.contains("no Flow place for mutation"), "{error}");
+}
+
+#[test]
+fn flow_require_bindings_rejects_never_inout_to_placeless_copy() {
+    let fixture = required_mutation_fixture(
+        RequiredMutationCall::InoutNever,
+        RequiredMutationReceiver::FirstLocal,
+    );
+    let RequiredMutationFixture {
+        mut tir,
+        pool,
+        call,
+        argument,
+        copy_binding,
+        ..
+    } = fixture;
+    let mut flow = Flow::build(&tir, &pool);
+    tir.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
+    flow.source_stamp = tir.representation_stamp();
+    flow.content_stamp = flow.representation_stamp();
+    assert!(flow.terms.iter().any(|term| matches!(
+        term,
+        super::Terminator::Call { call: term_call, .. } if *term_call == call
+    )));
+    let error = flow
+        .require_bindings(&tir, &pool)
+        .expect_err("diverging calls must validate required mutation storage");
+    assert!(error.contains("mutation"), "{error}");
+}
+
+#[test]
+fn flow_inout_never_with_storage_builds_and_publishes() {
+    let fixture = required_mutation_fixture(
+        RequiredMutationCall::InoutNever,
+        RequiredMutationReceiver::FirstLocal,
+    );
+    let flow = Flow::try_build(&fixture.tir, &fixture.pool).expect("valid diverging inout call");
+    flow.require_bindings(&fixture.tir, &fixture.pool)
+        .expect("valid diverging inout storage must publish");
+}
