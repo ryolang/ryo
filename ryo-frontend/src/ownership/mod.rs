@@ -457,7 +457,7 @@ pub(crate) fn flow_owner_place(flow: &Flow, r: TirRef) -> Option<PlaceId> {
 #[derive(Clone, Debug)]
 pub(crate) struct ReseatDrop {
     pub if_stmt: TirRef,
-    pub name: StringId,
+    pub home: PlaceId,
     pub pre_owner: Owner,
     pub reseat_owners: HashSet<Owner>,
     pub untouched_arms: Vec<BlockId>,

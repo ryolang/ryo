@@ -1546,3 +1546,46 @@ fn enum_lit_dump_lists_variant_and_fields() {
     );
     assert!(!out.contains("<malformed"), "got:\n{out}");
 }
+
+#[test]
+fn require_bindings_rejects_mismatched_param_and_decl_kinds() {
+    let mut pool = InternPool::new();
+    let int_ty = pool.int();
+    let main = pool.intern_str("main");
+    let x = pool.intern_str("x");
+    let y = pool.intern_str("y");
+
+    let mut bad_param = TirBuilder::new(main, vec![], pool.void(), sp());
+    let local_id = bad_param.register_binding(BindingInfo::new(
+        x,
+        int_ty,
+        BindingKind::Local {
+            mutable: false,
+            borrowed: false,
+        },
+        ScopeId::from_index(0),
+        sp(),
+    ));
+    bad_param.push_param(TirParam::new(local_id, x, int_ty, ParamMode::Borrow, sp()));
+    let bad_param_tir = bad_param.finish(&[]);
+    let err = bad_param_tir
+        .require_bindings()
+        .expect_err("parameter pointing at local binding kind must fail");
+    assert!(err.contains("parameter binding"), "{err}");
+
+    let mut bad_decl = TirBuilder::new(main, vec![], pool.void(), sp());
+    let temp_id = bad_decl.register_binding(BindingInfo::new(
+        y,
+        int_ty,
+        BindingKind::Temporary,
+        ScopeId::from_index(0),
+        sp(),
+    ));
+    let one = bad_decl.int_const(1, int_ty, sp());
+    let decl = bad_decl.var_decl(temp_id, false, int_ty, one, sp());
+    let bad_decl_tir = bad_decl.finish(&[decl]);
+    let err = bad_decl_tir
+        .require_bindings()
+        .expect_err("var_decl pointing at temporary binding kind must fail");
+    assert!(err.contains("local declaration binding"), "{err}");
+}

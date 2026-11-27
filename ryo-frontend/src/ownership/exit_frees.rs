@@ -451,9 +451,9 @@ pub(crate) fn convert_honored_reseat_drops(
         }
     };
     let mut honored: HashSet<usize> = HashSet::new();
-    for (owner, (name, _, _, _)) in dead_stores.pending() {
+    for (owner, (_, _, _, home)) in dead_stores.pending() {
         for (idx, drop) in own.reseat_drops.iter().enumerate() {
-            if drop.name == *name && drop.reseat_owners.contains(owner) {
+            if drop.home == *home && drop.reseat_owners.contains(owner) {
                 match (binding_of_owner(&drop.pre_owner), binding_of_owner(owner)) {
                     (Some(pre_binding), Some(owner_binding)) if pre_binding == owner_binding => {
                         honored.insert(idx);

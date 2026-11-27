@@ -347,12 +347,13 @@ pub(crate) fn warn_redundant_to_bytes(
 ///
 ///  - the binding statement lies outside `l`'s subtree (the value
 ///    predates the loop, so the view spans iterations), or
-///  - the binding's NAME is read outside `l`'s subtree after the copy
-///    (e.g. a `mut` binding declared before the loop, reassigned inside
-///    it, read after it — the last iteration's view is live at the
+///  - the binding's resolved identity is read outside `l`'s subtree after
+///    the copy (e.g. a `mut` binding declared before the loop, reassigned
+///    inside it, read after it — the last iteration's view is live at the
 ///    post-loop read). Owner-based matching would miss this: the loop
 ///    merge may seat the post-loop read on a different owner than the
-///    in-loop copy.
+///    in-loop copy. Same-spelled bindings declared separately must not
+///    match.
 ///
 /// A copy bound and read only within the loop body dies at its last
 /// in-iteration use, so the next iteration's earlier-lexical hazard is
@@ -371,9 +372,9 @@ fn chain_outlives_loop_iteration(
     if !subtree.contains(&decl) {
         return true;
     }
-    let name = match tir.inst(decl).tag {
-        TirTag::VarDecl => tir.binding_name(tir.var_decl_view(decl).id),
-        TirTag::Assign => tir.binding_name(tir.assign_view(decl).id),
+    let binding_id = match tir.inst(decl).tag {
+        TirTag::VarDecl => tir.var_decl_view(decl).id,
+        TirTag::Assign => tir.assign_view(decl).id,
         _ => return true,
     };
     let copy_rank = rank(call);
@@ -382,11 +383,11 @@ fn chain_outlives_loop_iteration(
         if subtree.contains(&r) || rank(r) <= copy_rank {
             return false;
         }
-        // A `Var` read of the binding's name, or any read the walk
+        // A `Var` read of the binding's resolved ID, or any read the walk
         // anchored on a chain owner (covers move-chain targets).
         match tir.inst(r).data {
-            TirData::Var(n) => {
-                tir.binding_name(n) == name
+            TirData::Var(id) => {
+                id == binding_id
                     || Ownership::dense_get(&own.owner_at_read, r)
                         .is_some_and(|o| chain.contains(&o))
             }

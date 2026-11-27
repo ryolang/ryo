@@ -350,3 +350,15 @@ fn w0004_inloop_copy_read_then_mutated_same_iteration_warns() {
         "in-loop copy read before the same-iteration mutation must warn; got: {diags:?}"
     );
 }
+
+#[test]
+fn w0004_same_named_post_loop_binding_does_not_suppress_inloop_copy() {
+    let diags = check_src(
+        "fn main():\n\tmut s = \"ab\"\n\tmut i = 0\n\twhile i < 3:\n\t\tstr_push(&s, \"!\")\n\t\tb = s.to_bytes()\n\t\tprint(int_to_str(b.len()))\n\t\ti += 1\n\tb = b\"\\x01\"\n\tprint(int_to_str(b.len()))\n",
+    );
+    assert_eq!(
+        w0004_count(&diags),
+        1,
+        "an unrelated post-loop binding with the same name must not suppress W0004; got: {diags:?}"
+    );
+}

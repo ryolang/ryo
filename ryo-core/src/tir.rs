@@ -549,7 +549,16 @@ impl Tir {
 
     pub fn require_bindings(&self) -> Result<(), String> {
         for param in &self.params {
-            self.bindings.require(param.id)?;
+            let info = self.bindings.require(param.id)?;
+            if info.name != param.name
+                || info.ty != param.ty
+                || !matches!(info.kind, BindingKind::Param(mode) if mode == param.mode)
+            {
+                return Err(format!(
+                    "parameter binding {} metadata does not match its signature",
+                    param.id.raw()
+                ));
+            }
         }
         for (index, inst) in self.instructions.iter().enumerate().skip(1) {
             let r = TirRef::from_index(index);
@@ -558,7 +567,16 @@ impl Tir {
             }
             match inst.tag {
                 TirTag::VarDecl => {
-                    self.bindings.require(self.var_decl_view(r).id)?;
+                    let view = self.var_decl_view(r);
+                    let info = self.bindings.require(view.id)?;
+                    if info.ty != inst.ty
+                        || !matches!(info.kind, BindingKind::Local { mutable, .. } if mutable == view.mutable)
+                    {
+                        return Err(format!(
+                            "local declaration binding {} metadata does not match its instruction",
+                            view.id.raw()
+                        ));
+                    }
                 }
                 TirTag::Assign => {
                     self.bindings.require(self.assign_view(r).id)?;

@@ -741,3 +741,26 @@ fn same_named_move_and_inout_params_distinguish_cleanup_and_escape() {
         "inout parameter 1 must escape through writeback: {drops:?}"
     );
 }
+
+#[test]
+fn duplicate_named_inout_params_do_not_mix_reseat_drops() {
+    let src = "fn dup(inout x: str, inout x: str, cond: bool):\n\tif cond:\n\t\tx = \"reseat_012345678901234567890123456789\" + \"!\"\n\t\tmut x = \"shadow_012345678901234567890123456789\" + \"?\"\n\t\tprint(x)\n";
+    let (diags, sidecar, tirs, pool) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "diagnostics: {diags:?}"
+    );
+    let flow = ryo_core::flow::Flow::build(&tirs[0], &pool);
+    let drops = &sidecar.functions[0].drops;
+    assert_eq!(
+        drops
+            .iter()
+            .filter(|drop| drop.target == TirRef::param(0))
+            .count(),
+        0,
+        "shadowed inout parameter 0 must not receive a reseat drop from parameter 1: {drops:?}"
+    );
+    let _ = flow;
+}

@@ -307,7 +307,11 @@ pub(super) fn analyze_if_cascade(
                 continue;
             }
             let name = w.flow.place(*home).name();
-            let pre_binding = snap.binding_of_name.get(&name).copied();
+            let pre_binding = match w.flow.place(*home) {
+                ryo_core::flow::Place::Local { decl, .. } => Some(*decl),
+                ryo_core::flow::Place::Param { index, .. } => Some(TirRef::param(*index as usize)),
+                _ => None,
+            };
             let mut reseat_owners: HashSet<Owner> = HashSet::new();
             let mut untouched_arms: Vec<BlockId> = Vec::new();
             for (block, b, region) in &arm_states {
@@ -345,11 +349,11 @@ pub(super) fn analyze_if_cascade(
                 && !own
                     .reseat_drops
                     .iter()
-                    .any(|d| d.if_stmt == if_inst && d.name == name)
+                    .any(|d| d.if_stmt == if_inst && d.home == *home)
             {
                 own.reseat_drops.push(ReseatDrop {
                     if_stmt: if_inst,
-                    name,
+                    home: *home,
                     pre_owner: *owner_pre,
                     reseat_owners,
                     untouched_arms,
