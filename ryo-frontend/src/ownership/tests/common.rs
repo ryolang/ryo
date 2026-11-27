@@ -105,16 +105,26 @@ pub(super) fn take_function_sidecar(
     )
 }
 
-/// The unified cleanup schedule (the unified cleanup schedule): every scheduled destruction
-/// travels through `drops` — `BlockStart` entries are the old
-/// `match_arm_drops` (arm-start payload destruction, one per consuming
-/// arm) and `conditional_dead_drops` (one per untouched arm block).
-/// Tests that pinned the old tables filter by position.
+/// Find payload drops that run when a match arm starts.
 pub(super) fn block_start_drops(sidecar: &FunctionSidecar) -> Vec<&ryo_core::flow::DropOp> {
     sidecar
         .drops
         .iter()
         .filter(|d| matches!(d.position, ryo_core::flow::DropPosition::BlockStart { .. }))
+        .collect()
+}
+
+/// Find drops that run before a block's terminator.
+pub(super) fn pre_terminator_drops(sidecar: &FunctionSidecar) -> Vec<&ryo_core::flow::DropOp> {
+    sidecar
+        .drops
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.position,
+                ryo_core::flow::DropPosition::PreTerminator { .. }
+            )
+        })
         .collect()
 }
 

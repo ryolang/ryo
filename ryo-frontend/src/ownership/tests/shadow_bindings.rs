@@ -11,11 +11,11 @@ fn shadow_scope_dead_reseat_mints_no_outer_dead_drop() {
     // read once, then a same-named shadow scope whose own reseat value
     // is never read (dead store). The shadow's dead reseat value is a
     // different BINDING: honoring the if's reseat record against it
-    // minted a block-start dead drop targeting the OUTER binding's home
+    // minted an arm-exit drop targeting the OUTER binding's home
     // slot — a slot the outer owner's last-use Free (which redirects
     // through that slot) already released. The drop double-freed the
     // slot's current buffer on every path where it fired. No
-    // block-start dead drop may target the outer owner here.
+    // arm-exit drop may target the outer owner here.
     let src = "fn main():\n\tmut x = \"outer_a\"\n\tif true:\n\t\tx = \"outer_b\"\n\tprint(x)\n\tif true:\n\t\tmut x = \"s0\"\n\t\tx = \"s1\"\n\tprint(\"end\")\n";
     let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
     assert!(
@@ -48,7 +48,7 @@ fn shadow_scope_dead_reseat_mints_no_outer_dead_drop() {
         sc.drops
     );
     assert!(
-        !block_start_drops(&sc)
+        !pre_terminator_drops(&sc)
             .iter()
             .any(|d| d.target == outer_init),
         "the shadow binding's dead reseat value must not mint a dead \
@@ -59,15 +59,8 @@ fn shadow_scope_dead_reseat_mints_no_outer_dead_drop() {
 
 #[test]
 fn arm_reseat_then_shadow_keeps_fallthrough_drop() {
-    // `if c: x = "b"; mut x = "c"` — one arm reseats the pre-branch
-    // binding and THEN shadows the name. The arm-end owner belongs to
-    // the shadow, but the pre-branch binding was still reseated in
-    // that arm: the record must capture that earlier reseat (scanning
-    // the arm's top-level statements) so the dead-store drain honors
-    // it and drops the pre-branch buffer "a" on the fall-through path.
-    // Name-only honoring (via the shadow's dead value) minted the same
-    // drop by accident; binding-aware honoring without the scan lost
-    // it, leaking "a" whenever the arm did not run.
+    // The assignment replaces the outer owner before the declaration
+    // shadows it. The fall-through path must still release the outer owner.
     let src = "fn main():\n\tmut x = \"a\"\n\tif true:\n\t\tx = \"b\"\n\t\tmut x = \"c\"\n\tprint(\"end\")\n";
     let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
     assert!(
@@ -95,7 +88,7 @@ fn arm_reseat_then_shadow_keeps_fallthrough_drop() {
     }
     let outer_init = outer_init.expect("outer decl found");
     assert_eq!(
-        block_start_drops(&sc)
+        pre_terminator_drops(&sc)
             .iter()
             .filter(|d| d.target == outer_init)
             .count(),
@@ -181,7 +174,7 @@ fn conditional_dead_reassign_still_minted_for_same_binding() {
     }
     let outer_init = outer_init.expect("outer decl found");
     assert_eq!(
-        block_start_drops(&sc)
+        pre_terminator_drops(&sc)
             .iter()
             .filter(|d| d.target == outer_init)
             .count(),

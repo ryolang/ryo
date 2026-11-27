@@ -6,8 +6,7 @@ use ryo_core::declaration::DeclId;
 fn conditional_dead_reassign_schedules_fallthrough_drop() {
     // `mut s = "a"; if c: s = "b"` with s never read after.
     // The taken arm drops "a" (free_on_reassign) and the drain frees
-    // "b"; the NOT-taken path must also free "a" — via an arm-gated
-    // ConditionalDeadDrop for the pre-branch owner.
+    // "b"; the fall-through edge must also release "a".
     use ryo_core::span::Span;
     use ryo_core::tir::TirBuilder;
     let mut pool = InternPool::new();
@@ -33,24 +32,20 @@ fn conditional_dead_reassign_schedules_fallthrough_drop() {
         &mut sink,
     );
     let sc = take_function_sidecar(&mut sidecar, 0);
-    let drops: Vec<_> = block_start_drops(&sc)
-        .into_iter()
-        .filter(|d| d.target == lit_a)
-        .collect();
+    let drops: Vec<_> = sc.drops.iter().filter(|d| d.target == lit_a).collect();
     assert_eq!(
         drops.len(),
         1,
-        "expected one block-start dead drop for the pre-branch owner; got {:?}",
+        "expected one exit drop for the pre-branch owner; got {:?}",
         sc.drops
     );
-    assert!(
-        matches!(
-            drops[0].position,
-            ryo_core::flow::DropPosition::BlockStart { .. }
-        ),
-        "the drop must fire at an untouched arm (the fall-through)"
+    let flow = build_flow(&tir, &pool);
+    assert_eq!(
+        drops[0].position,
+        DropPosition::PreTerminator {
+            block: flow.branch_arm_blocks(if_s).else_block,
+        },
     );
-    let _ = if_s;
 }
 
 #[test]
@@ -86,8 +81,8 @@ fn conditional_reassign_all_arms_reseated_no_drop() {
     );
     let sc = take_function_sidecar(&mut sidecar, 0);
     assert!(
-        block_start_drops(&sc).is_empty(),
-        "all arms reseated — no untouched path, no dead drop; got {:?}",
+        sc.drops.iter().all(|d| d.target != lit_a),
+        "each arm releases the original owner when it reassigns the binding: {:?}",
         sc.drops
     );
 }
@@ -659,20 +654,12 @@ fn conditional_dead_reassign_gated_on_real_else() {
     let sc = take_function_sidecar(&mut sidecar, 0);
     let flow = build_flow(&tir, &pool);
     let arm_blocks = flow.branch_arm_blocks(if_s);
-    let drops: Vec<_> = block_start_drops(&sc)
-        .into_iter()
-        .filter(|d| d.target == lit_a)
-        .collect();
-    assert_eq!(
-        drops.len(),
-        1,
-        "expected one block-start dead drop; got {:?}",
-        sc.drops
-    );
+    let drops: Vec<_> = sc.drops.iter().filter(|d| d.target == lit_a).collect();
+    assert_eq!(drops.len(), 1, "expected one exit drop; got {:?}", sc.drops);
     assert!(
         matches!(
             drops[0].position,
-            ryo_core::flow::DropPosition::BlockStart { block } if block == arm_blocks.else_block
+            DropPosition::PreTerminator { block } if block == arm_blocks.else_block
         ),
         "the drop must name the else arm's block {:?}; got {:?}",
         arm_blocks.else_block,

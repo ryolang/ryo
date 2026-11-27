@@ -598,8 +598,7 @@ pub(crate) fn finalize_cleanup(
     optional_optimizations: bool,
     _sink: &mut DiagSink,
 ) {
-    // Convert honored reseat records into block-start DropOps (see the
-    // helper for the honoring rules).
+    // Release the original owner on arm exits that still hold it.
     convert_honored_reseat_drops(
         ctx.tir,
         own,

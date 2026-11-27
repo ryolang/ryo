@@ -14,11 +14,11 @@ use super::super::{
 };
 use super::Walk;
 use ryo_core::diag::DiagSink;
-use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, PlaceId, Terminator};
+use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{Tir, TirData, TirRef, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 /// The `check_use_moved` half of the old `recurse_operands`: operand
 /// steps already ran (block iteration order), so only the parent's
 /// use-safety checks remain. Mirrors the old recursion's shapes.
@@ -273,25 +273,21 @@ pub(super) fn analyze_if_cascade(
         }
     }
 
-    // Record conditional reseats — bindings that SOME arm reseated
-    // while other arms kept the pre-if owner. The dead-store drain
-    // converts a record into block-keyed `ConditionalDeadDrop`s when
-    // the reassigned value is never read afterwards.
+    // Record which edges still carry the entry owner. When the replacement
+    // is dead at the join, cleanup releases the entry owner on these edges.
     {
-        let mut arm_states: Vec<(BlockId, &BranchState, &[BlockId])> =
-            Vec::with_capacity(branch_results.len());
-        for (i, state) in branch_results.iter().enumerate() {
-            // The reseat record keys: then body block, the elif
-            // BRANCH-HOLDER blocks (codegen fires dead drops when it
-            // enters the arm), and the else/fallthrough block.
-            let key = if i == 0 {
-                arms.then_block
-            } else if i <= arms.elif_blocks.len() {
-                arms.elif_blocks[i - 1]
-            } else {
-                arms.else_block
-            };
-            arm_states.push((key, state, &arm_regions[i]));
+        let mut arm_states = Vec::with_capacity(branch_results.len());
+        for (state, region) in branch_results.iter().zip(&arm_regions) {
+            // A replacement before a return still displaces the original
+            // owner. Only the unchanged arms that reach the join need an
+            // exit drop here.
+            let reseats = collect_arm_reseats(w.tir, w.pool, w.flow, region);
+            let exits: Vec<_> = region
+                .iter()
+                .copied()
+                .filter(|&block| matches!(w.flow.term(block), Terminator::Goto { target } if *target == join))
+                .collect();
+            arm_states.push((exits, state, reseats));
         }
         for (home, owner_pre) in &snap.current_owner {
             // Only tracked (Move-typed) locals need drops; Copy values
@@ -306,46 +302,23 @@ pub(super) fn analyze_if_cascade(
             if !needs_tracking(home_ty, w.pool) {
                 continue;
             }
-            let name = w.flow.place(*home).name();
-            let pre_binding = match w.flow.place(*home) {
-                ryo_core::flow::Place::Local { decl, .. } => Some(*decl),
-                ryo_core::flow::Place::Param { index, .. } => Some(TirRef::param(*index as usize)),
-                _ => None,
-            };
-            let mut reseat_owners: HashSet<Owner> = HashSet::new();
-            let mut untouched_arms: Vec<BlockId> = Vec::new();
-            for (block, b, region) in &arm_states {
-                let owner_b = b.current_owner.get(home).copied().unwrap_or(*owner_pre);
-                let binding_b = b.binding_of_name.get(&name).copied().or(pre_binding);
-                if binding_b == pre_binding {
-                    if owner_b == *owner_pre {
-                        untouched_arms.push(*block);
-                    } else {
-                        reseat_owners.insert(owner_b);
-                    }
-                } else {
-                    // The arm shadows `name` with an arm-local binding
-                    // (a different home place). An earlier reseat of
-                    // the PRE-branch binding may hide anywhere in the
-                    // arm (including nested conditionals): scan the
-                    // arm's blocks for Assigns attributed to the
-                    // pre-branch binding.
-                    if let Some(binding) = pre_binding {
-                        collect_arm_reseats(
-                            w.tir,
-                            w.pool,
-                            sidecar,
-                            w.flow,
-                            region,
-                            binding,
-                            &mut reseat_owners,
-                        );
-                    }
+            let mut reseat_owners = HashSet::new();
+            let mut unchanged_exits = Vec::new();
+            for (exits, state, writes) in &arm_states {
+                let owner = state.current_owner.get(home).copied().unwrap_or(*owner_pre);
+                if owner != *owner_pre {
+                    reseat_owners.insert(owner);
+                } else if let Some(owners) = writes.get(home) {
+                    // A nested join can keep the entry owner even if one path
+                    // replaces it. A write to this place makes the arm conditional.
+                    reseat_owners.extend(owners);
+                } else if matches!(state.states.get(owner_pre), Some(OwnerState::Valid)) {
+                    unchanged_exits.extend(exits);
                 }
             }
             // Dedup: loop-convergence re-walks revisit this if.
             if !reseat_owners.is_empty()
-                && !untouched_arms.is_empty()
+                && !unchanged_exits.is_empty()
                 && !own
                     .reseat_drops
                     .iter()
@@ -356,7 +329,7 @@ pub(super) fn analyze_if_cascade(
                     home: *home,
                     pre_owner: *owner_pre,
                     reseat_owners,
-                    untouched_arms,
+                    unchanged_exits,
                 });
             }
         }
@@ -373,35 +346,38 @@ pub(super) fn analyze_if_cascade(
     Ok(Some(join))
 }
 
-/// Collect every `Assign` value in the arm's blocks (including nested
-/// conditionals) that stores into `binding` — the pre-branch binding a
-/// shadowing arm took the name from. Flow IR replacement for the old
-/// statement-recursive `collect_arm_reseats`: block membership covers
-/// exactly the arm's reachable blocks, and `sidecar.assign_binding`
-/// (stamped when each Assign step ran) attributes the reseat.
-pub(crate) fn collect_arm_reseats(
+/// Collect replacements by storage place, including writes in nested arms.
+fn collect_arm_reseats(
     tir: &Tir,
     pool: &InternPool,
-    sidecar: &FunctionSidecar,
     flow: &Flow,
     region: &[BlockId],
-    binding: TirRef,
-    reseat_owners: &mut HashSet<Owner>,
-) {
-    for &b in region {
-        for step in flow.block_steps(b) {
-            if tir.inst(step.inst).tag != TirTag::Assign {
+) -> HashMap<PlaceId, Vec<Owner>> {
+    let mut reseats = HashMap::<_, Vec<_>>::new();
+    for &block in region {
+        for step in flow.block_steps(block) {
+            let Some(write) = step.facts.write else {
+                continue;
+            };
+            if write.kind != WriteKind::Replace || tir.inst(step.inst).tag != TirTag::Assign {
                 continue;
             }
-            let av = tir.assign_view(step.inst);
-            if sidecar.assign_binding[step.inst.index()] == Some(binding)
-                && needs_tracking(tir.inst(av.value).ty, pool)
-                && let Some(p) = flow_owner_place(flow, av.value)
+            let value = tir.assign_view(step.inst).value;
+            let inst = tir.inst(value);
+            if !needs_tracking(inst.ty, pool)
+                || (inst.tag == TirTag::Var
+                    && flow
+                        .step_of(value)
+                        .is_some_and(|rhs| rhs.facts.read == Some(write.place)))
             {
-                reseat_owners.insert(Owner(p));
+                continue;
+            }
+            if let Some(place) = flow_owner_place(flow, value) {
+                reseats.entry(write.place).or_default().push(Owner(place));
             }
         }
     }
+    reseats
 }
 
 /// Seat the value `init` resolves to as the current owner of the

@@ -716,12 +716,10 @@ impl<'a> Walk<'a> {
         dead: bool,
     ) {
         let view = self.tir.var_decl_view(r);
-        let name = self.tir.binding_name(view.id);
         let init = view.initializer;
         let init_ty = self.tir.inst(init).ty;
         // The declaration's write fact names the binding's home place.
         let home = self.step_facts(r).write.expect("VarDecl writes").place;
-        own.binding_of_name.insert(name, r);
         if needs_tracking(init_ty, self.pool) {
             let span = self.tir.span(r);
             let consumed_name = consumed_binding_name(self.tir, init);

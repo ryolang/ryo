@@ -952,6 +952,19 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
+### I-294 — Track ownership through conditional moves and replacements
+
+**Severity:** Correctness / Hygiene
+**Area:** ownership
+
+**Files:** ryo-frontend/src/ownership/walk/cascades.rs; ryo-frontend/src/ownership/exit_frees.rs; ryo-frontend/src/ownership/cleanup_validation/events.rs
+
+**Summary:** A nested conditional that moves a heap-backed local into an outer binding can fail cleanup validation. For example, declare a mutable string, read it, then assign a second owned string to it inside two nested if statements. Leave the destination unread after the assignment. Reseat cleanup can associate the replacement with the source home, and the path validator treats binding moves as staying inside a single ownership group even when the groups differ. Validation also fails when one arm replaces a value and the other arm moves it into a call only on a nested path. The path that skips the call still needs to release the original value.
+
+**Resolution:** Track the current owner on each incoming edge. For an owned assignment, record the source and destination explicitly. Retire the source obligation and install the destination obligation after releasing any displaced value. Preserve the original obligation on paths that skip the move and the replacement. Validate transfers and releases against the same Flow actions. Test each combination with heap-backed strings and cover early exits. Coordinate this change with I-287.
+
+---
+
 ## Cross-References
 
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
@@ -960,4 +973,4 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-<!-- issue-id high-water: 293 -->
+<!-- issue-id high-water: 294 -->

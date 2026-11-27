@@ -276,7 +276,7 @@ struct ConvergedLoop {
 // Operator monotonicity. Each pass merges `entry ⊔ post-body` with
 // `merge_loop_plain`: any-Moved-wins adds Moved-ness and inserts missing
 // keys; projections union; the maps keep the entry side. The four maps
-// (states, current_owner, binding_of_name, live_projections) therefore
+// (states, current_owner, live_projections) therefore
 // ASCEND the product order (never removes a Moved, never shrinks a
 // projection set, never changes a seated home).
 //

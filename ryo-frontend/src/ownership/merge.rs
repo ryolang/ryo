@@ -2,11 +2,9 @@
 
 use super::{Owner, OwnerState, Ownership};
 use ryo_core::flow::PlaceId;
-use ryo_core::tir::TirRef;
-use ryo_core::types::StringId;
 use std::collections::{HashMap, HashSet};
 
-/// The four non-monotone `Ownership` fields, extracted as a unit for
+/// The three non-monotone `Ownership` fields, extracted as a unit for
 /// per-arm / per-loop-pass snapshot and restore. Everything else in
 /// `Ownership` is monotone (arms accumulate it in place and never
 /// restore it) or walk-constant — see the field docs in `mod.rs`.
@@ -17,33 +15,27 @@ pub(crate) struct BranchState {
     /// declaration mints a new place, so same-named bindings in
     /// different scopes never collide).
     pub current_owner: HashMap<PlaceId, Owner>,
-    /// Name → the lexical binding the name currently resolves to (the
-    /// declaring `VarDecl` inst, or a param's virtual ref) — the
-    /// scope-resolution record, seeded from write facts only.
-    pub binding_of_name: HashMap<StringId, TirRef>,
     pub live_projections: HashMap<Owner, Vec<Owner>>,
 }
 
 impl Ownership {
-    /// Clone the four non-monotone fields — the single snapshot taken
+    /// Clone the three non-monotone fields — the single snapshot taken
     /// per branch point / loop.
     pub(crate) fn snapshot_branch(&self) -> BranchState {
         BranchState {
             states: self.states.clone(),
             current_owner: self.current_owner.clone(),
-            binding_of_name: self.binding_of_name.clone(),
             live_projections: self.live_projections.clone(),
         }
     }
 
-    /// Move the four non-monotone fields out (installing `restore`
+    /// Move the three non-monotone fields out (installing `restore`
     /// in their place, without cloning it) so a finished arm / loop
     /// pass can hand its end state to the merge.
     pub(crate) fn take_branch(&mut self, restore: BranchState) -> BranchState {
         BranchState {
             states: std::mem::replace(&mut self.states, restore.states),
             current_owner: std::mem::replace(&mut self.current_owner, restore.current_owner),
-            binding_of_name: std::mem::replace(&mut self.binding_of_name, restore.binding_of_name),
             live_projections: std::mem::replace(
                 &mut self.live_projections,
                 restore.live_projections,
@@ -54,7 +46,7 @@ impl Ownership {
 
 impl Ownership {
     /// Conservatively merge per-branch lattices into `self`. On entry,
-    /// `self`'s four non-monotone fields hold the pre-branch state (the
+    /// `self`'s three non-monotone fields hold the pre-branch state (the
     /// caller's snapshot); each arm's end state merges into them in arm
     /// order. Per-field rules:
     /// - `states`: any branch `Moved` → `Moved`; otherwise first observed
@@ -87,7 +79,7 @@ impl Ownership {
             falls_through.len(),
             "one fall-through flag per branch"
         );
-        // Snapshot pre-branch (name → owner) bindings before we start
+        // Snapshot pre-branch (place → owner) bindings before we start
         // touching `self.states`. After the per-TirRef merge below
         // the binding-aware override (merge_binding_states) revisits
         // each pre-branch binding and recomputes its state through
@@ -107,10 +99,6 @@ impl Ownership {
         }
         for b in &branches {
             merge_current_owner_first_wins(&mut self.current_owner, &b.current_owner);
-            // Binding identity follows the same first-wins rule as
-            // `current_owner`: post-merge, a name resolves to the
-            // pre-branch binding unless every side re-bound it.
-            merge_name_map_first_wins(&mut self.binding_of_name, &b.binding_of_name);
             // P2 freeze ranges: union per root (the caller prunes
             // views whose last use is inside the branch).
             union_live_projections(&mut self.live_projections, &b.live_projections);
@@ -152,26 +140,13 @@ pub(crate) fn merge_states_any_moved_wins(
     }
 }
 
-/// First-write-wins merge of key→owner entries: `dst` keeps its
-/// existing entries, entries present only in `src` are copied over.
-/// Shared by `Ownership::merge_branches` and `merge_non_monotone` for
-/// `current_owner` (home-place keyed), `binding_of_name` (name keyed),
-/// and `binding_of_name`-style maps (same join semantics: a
-/// branch-local rebinding does not survive the join).
+/// Add new binding homes to the map and keep the owners of existing homes.
 pub(crate) fn merge_current_owner_first_wins(
     dst: &mut HashMap<PlaceId, Owner>,
     src: &HashMap<PlaceId, Owner>,
 ) {
-    merge_name_map_first_wins(dst, src);
-}
-
-/// The key-type-generic half of [`merge_current_owner_first_wins`].
-pub(crate) fn merge_name_map_first_wins<K: Copy + Eq + std::hash::Hash, V: Copy>(
-    dst: &mut HashMap<K, V>,
-    src: &HashMap<K, V>,
-) {
-    for (&name, &value) in src {
-        dst.entry(name).or_insert(value);
+    for (&place, &owner) in src {
+        dst.entry(place).or_insert(owner);
     }
 }
 
@@ -347,7 +322,6 @@ fn same_live_views(a: &[Owner], b: &[Owner]) -> bool {
 ///    states_differ_snapshot.
 /// 3. `current_owner` — the binding homes (full key/value comparison);
 ///    a body-local home inserted by the merge requires a re-walk.
-/// 4. `binding_of_name` — the scope-resolution record, same rule.
 pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool {
     if states_differ_snapshot(
         &prev.states,
@@ -358,7 +332,6 @@ pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool 
         return true;
     }
     map_differs(&prev.current_owner, &own.current_owner)
-        || map_differs(&prev.binding_of_name, &own.binding_of_name)
 }
 
 /// Key/value equality of two maps (differ = key-set or value mismatch).
@@ -453,10 +426,6 @@ pub(crate) fn merge_loop_plain(
     let mut merged_current_owner = entry.current_owner;
     merge_current_owner_first_wins(&mut merged_current_owner, &after.current_owner);
 
-    // 2b. Merge binding_of_name: first-wins, same rule.
-    let mut merged_binding_of_name = entry.binding_of_name;
-    merge_name_map_first_wins(&mut merged_binding_of_name, &after.binding_of_name);
-
     // 3. Merge live_projections: union per root (P2 freeze ranges,
     //    final spec §3.2) — a view live on either side of the back-edge
     //    stays live. Monotone (membership grows in one direction only).
@@ -465,7 +434,6 @@ pub(crate) fn merge_loop_plain(
 
     own.states = merged_states;
     own.current_owner = merged_current_owner;
-    own.binding_of_name = merged_binding_of_name;
     own.live_projections = merged_live_projections;
     writes
 }

@@ -217,19 +217,6 @@ pub(crate) struct Ownership {
     /// scope; their places are built first). The `Owner` of a param
     /// value is `Owner(param_places[idx])`.
     pub param_places: Vec<PlaceId>,
-    /// Name → the lexical BINDING the name currently resolves to:
-    /// the `TirRef` of the declaring `VarDecl` (unique per binding —
-    /// one name may denote several bindings via an explicit `mut`
-    /// shadow or sibling-scope declarations), or a param's virtual
-    /// ref for a param binding. The walk stamps every `Assign` with
-    /// its resolved binding into the sidecar's `assign_binding`
-    /// table; the free-scheduling passes group reassignments by that
-    /// identity so a shadow binding's reassigns cannot influence the
-    /// outer binding's cleanup. Non-monotone like `current_owner`:
-    /// snapshotted and restored with `BranchState` at branches and
-    /// loops, first-wins at merges (a shadow does not survive the
-    /// join unless every side took it).
-    pub binding_of_name: HashMap<StringId, TirRef>,
     /// Lazily-built document-rank table (the Flow builder's emission
     /// stamp — see `document_rank`), cached so
     /// `record_return_epilogue` does not rebuild the per-function Vec
@@ -270,7 +257,7 @@ pub(crate) struct Ownership {
     /// the pre-branch owner. Monotone-accumulating (like
     /// `owner_at_read`) — loop convergence re-walks are deduped at push
     /// time. Consumed by the dead-store drain, which converts the
-    /// matching entries into block-keyed `ConditionalDeadDrop`s so the
+    /// matching entries into arm-exit drops so the
     /// pre-branch buffer is also freed on the untouched paths.
     pub reseat_drops: Vec<ReseatDrop>,
 
@@ -448,19 +435,17 @@ pub(crate) fn flow_owner_place(flow: &Flow, r: TirRef) -> Option<PlaceId> {
 }
 
 /// One conditional-reseat observation, recorded by
-/// `analyze_if_stmt` after walking an if's arms. `reseat_owners` is the
+/// `analyze_if_cascade` after walking an if's arms. `reseat_owners` is the
 /// set of owners the binding was reseated TO across the arms;
-/// `untouched_arms` are the arms (by their Flow IR [`BlockId`]s) that kept
-/// the pre-branch owner — including the synthetic fall-through block of
-/// an else-less if. Codegen fires the recorded `ConditionalDeadDrop` at
-/// the start of each listed block.
+/// `unchanged_exits` are blocks that jump to the join with the original
+/// owner still valid. Release it after the arm's last use.
 #[derive(Clone, Debug)]
 pub(crate) struct ReseatDrop {
     pub if_stmt: TirRef,
     pub home: PlaceId,
     pub pre_owner: Owner,
     pub reseat_owners: HashSet<Owner>,
-    pub untouched_arms: Vec<BlockId>,
+    pub unchanged_exits: Vec<BlockId>,
 }
 
 /// A `Slice`/`ToView` instruction whose base is a borrowed `str`/`bytes`
@@ -706,9 +691,6 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
             }
         }
         own.current_owner.insert(own.param_places[idx], owner);
-        // The param is the current binding for its name until a
-        // shadowing `VarDecl` installs a different one.
-        own.binding_of_name.insert(param.name, TirRef::param(idx));
     }
 
     own

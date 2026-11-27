@@ -114,11 +114,7 @@ fn run(flag: bool):
     assert!(sc.free_on_reassign[reseat.index()].is_none());
 
     assert!(sc.drops.iter().any(|drop| {
-        drop.target == pre_owner
-            && matches!(
-                drop.position,
-                ryo_core::flow::DropPosition::BlockStart { .. }
-            )
+        drop.target == pre_owner && matches!(drop.position, DropPosition::PreTerminator { .. })
     }));
     assert!(sc.drops.iter().any(|drop| {
         drop.target == new_owner

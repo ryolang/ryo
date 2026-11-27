@@ -654,17 +654,14 @@ fn run_path_checks(
 
 /// Negative pin: cleanup removed from one branch while the
 /// sibling branch retains its drop. `mut s = "a"; if true: s = "b"` —
-/// the pre-branch buffer's fall-through-path drop (a BlockStart
-/// conditional dead drop) is removed: the fall-through path leaks with
-/// no escape.
+/// removing the fall-through drop leaks the pre-branch buffer.
 #[test]
 fn path_coverage_flags_branch_cleanup_removed() {
     let src = "fn main():\n\tmut s = \"a\"\n\tif s.len() > 0:\n\t\ts = \"b\"\n";
     let (tirs, pool, _main, flow, own, mut sc) = path_check_harness(src, "main");
-    // Remove the BlockStart conditional dead drop (the sibling branch's
-    // fall-through cleanup); keep everything else.
+    // Remove the fall-through release and keep the replacement's release.
     sc.drops
-        .retain(|d| !matches!(d.position, DropPosition::BlockStart { .. }));
+        .retain(|d| !matches!(d.position, DropPosition::PreTerminator { .. }));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_path_checks(&tirs, &pool, &flow, &own, &sc, true);
     }));
@@ -1243,7 +1240,7 @@ fn view_base_coverage_flags_sibling_dead_drop_removed() {
     let (_t, _p, _m, flow, own, mut sc) = path_check_harness(src, "f");
     let before = sc.drops.len();
     sc.drops
-        .retain(|d| !matches!(d.position, DropPosition::BlockStart { .. }));
+        .retain(|d| !matches!(d.position, DropPosition::PreTerminator { .. }));
     assert!(
         sc.drops.len() < before,
         "the corruption must remove the fall-through dead drop"

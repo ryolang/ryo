@@ -414,27 +414,10 @@ pub(crate) fn binding_value_maps(
     )
 }
 
-/// Convert honored reseat records into block-start DropOps (the unified
-/// cleanup schedule): one `DropOp { position: BlockStart { block } }`
-/// per untouched arm block, target = the pre-branch owner.
-/// A record is honored when a pending entry for one of its reseated
-/// owners survived to the drain — i.e. the reassigned value is never
-/// read afterwards — so the pre-branch buffer would leak on the paths
-/// where the reassign did not happen. (Reads-after clear the pending
-/// entry by name, so honored records never collide with the last-use
-/// machinery.) Deduped by record: several pending entries can match one
-/// record.
-///
-/// The pending owner must belong to the SAME binding as the record's
-/// pre-branch owner. A same-named shadow declared inside an arm
-/// re-binds the record's name: the arm-end owner (and its pending
-/// entry) then belongs to the shadow binding, and honoring the
-/// record on it minted a dead drop against the OUTER binding's home
-/// slot — a slot the outer owner's own Free already released, so the
-/// drop double-freed the slot's current buffer on every path where
-/// it fired. The shadow's reseat value needs no fall-through drop
-/// either: the shadow binding does not exist on the arms where its
-/// reassign never ran.
+/// Replace join drops with releases on the edges that still carry the
+/// original owner. A pending dead store must match both the storage
+/// place and the replacement owner. This keeps cleanup for a shadow
+/// independent of cleanup for the outer binding.
 pub(crate) fn convert_honored_reseat_drops(
     tir: &Tir,
     own: &Ownership,
@@ -467,8 +450,8 @@ pub(crate) fn convert_honored_reseat_drops(
     let mut honored: Vec<usize> = honored.into_iter().collect();
     honored.sort_unstable();
     // Honored records take over cleanup on every path: untouched arms receive
-    // block-start drops, while reseated arms consume or displace the old value
-    // and clean up the new value independently. Remove all merge-anchored
+    // drops before they jump to the join. Reseated arms consume or displace
+    // the old value and clean up the new value independently. Remove all merge-anchored
     // old-value frees in one stable pass before appending their replacements.
     let superseded_merge_drops: HashSet<(TirRef, TirRef)> = honored
         .iter()
@@ -487,9 +470,9 @@ pub(crate) fn convert_honored_reseat_drops(
             Some(r) => tir.span(r),
             None => tir.span(drop.if_stmt),
         };
-        for &block in &drop.untouched_arms {
+        for &block in &drop.unchanged_exits {
             sidecar.drops.push(DropOp {
-                position: DropPosition::BlockStart { block },
+                position: DropPosition::PreTerminator { block },
                 target,
                 span,
             });

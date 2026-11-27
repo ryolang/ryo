@@ -9,7 +9,7 @@ use super::{
 use ryo_core::flow::{BlockId, Flow, Place, PlaceId, Terminator};
 use ryo_core::tir::{ParamMode, Tir, TirRef, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BitSet {
@@ -117,19 +117,16 @@ impl DeadStoreAnalysis {
     ) -> Self {
         let (stores, by_home, initial) = collect_stores(tir, flow, pool, nesting);
         let generations = index_generations(tir, &stores);
-        let read_orders = last_read_orders(flow);
-        if stores
-            .iter()
-            .all(|store| read_after_store(flow, &read_orders, *store))
-        {
+        let dominators = Dominators::new(flow);
+        let reads = stores_with_later_reads(tir, flow, &stores, &dominators);
+        if reads.iter().all(|&read| read) {
             return Self::default();
         }
         let transfers = build_transfers(tir, flow, pool, &stores, &by_home, &generations, nesting);
-        let dominators = Dominators::new(flow);
         let outs = propagate(flow, &stores, &transfers, &initial, &dominators);
-        let pending = collect_pending(flow, &stores, &outs, &dominators, &read_orders);
+        let pending = collect_pending(flow, &stores, &outs, &dominators, &reads);
         let (arm_dead, arm_dead_order) =
-            collect_arm_dead(tir, flow, pool, &stores, &generations, &outs, &read_orders);
+            collect_arm_dead(tir, flow, pool, &stores, &generations, &outs, &reads);
         Self {
             pending,
             arm_dead,
@@ -524,7 +521,7 @@ fn collect_pending(
     stores: &[StoreGeneration],
     outs: &[BitSet],
     dominators: &Dominators,
-    read_orders: &[u32],
+    reads: &[bool],
 ) -> HashMap<Owner, DeadStoreEntry> {
     let terminals: Vec<_> = flow
         .forward_order()
@@ -542,7 +539,7 @@ fn collect_pending(
     let mut pending = HashMap::new();
     for id in union.iter() {
         let store = stores[id as usize];
-        if store.arm.is_some() || read_after_store(flow, read_orders, store) {
+        if store.arm.is_some() || reads[id as usize] {
             continue;
         }
         let dominates_all = !live_terminals.is_empty()
@@ -560,8 +557,13 @@ fn collect_pending(
     pending
 }
 
-fn last_read_orders(flow: &Flow) -> Vec<u32> {
-    let mut orders = vec![0; flow.places.len()];
+fn stores_with_later_reads(
+    tir: &Tir,
+    flow: &Flow,
+    stores: &[StoreGeneration],
+    dominators: &Dominators,
+) -> Vec<bool> {
+    let mut reads_by_home = vec![Vec::new(); flow.places.len()];
     for block in flow
         .forward_order()
         .filter(|block| !flow.blocks[block.0 as usize].unreachable)
@@ -569,16 +571,69 @@ fn last_read_orders(flow: &Flow) -> Vec<u32> {
         for step in flow.block_steps(block) {
             if let Some(home) = step.facts.read {
                 let order = flow.order_of(step.inst).unwrap_or(0);
-                let slot = &mut orders[home.0 as usize];
-                *slot = (*slot).max(order);
+                let reads = &mut reads_by_home[home.0 as usize];
+                if let Some((read_block, last)) = reads.last_mut()
+                    && *read_block == block
+                {
+                    *last = order;
+                } else {
+                    reads.push((block, order));
+                }
             }
         }
     }
-    orders
-}
 
-fn read_after_store(flow: &Flow, read_orders: &[u32], store: StoreGeneration) -> bool {
-    read_orders[store.entry.3.0 as usize] > flow.order_of(store.entry.2).unwrap_or(0)
+    let mut targets = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    stores
+        .iter()
+        .map(|store| {
+            let (_, _, site, home) = store.entry;
+            let order = flow.order_of(site).unwrap_or(0);
+            let later = reads_by_home[home.0 as usize]
+                .iter()
+                .filter_map(|&(block, read_order)| (read_order > order).then_some(block));
+            let Some(definition) = store
+                .def_block
+                .filter(|_| tir.inst(site).tag == TirTag::Assign)
+            else {
+                // Binding declarations and arm bindings scope their reads.
+                return later.count() != 0;
+            };
+
+            // A later read in another arm is not a use of this assignment.
+            // Keep conservatively treating reads beyond subsequent writes
+            // as uses, as the original order check did.
+            targets.clear();
+            for block in later {
+                if dominators.dominates(definition, block) {
+                    return true;
+                }
+                targets.insert(block);
+            }
+            if targets.is_empty() {
+                return false;
+            }
+            visited.clear();
+            pending.clear();
+            pending.push(definition);
+            while let Some(block) = pending.pop() {
+                if targets.contains(&block) {
+                    return true;
+                }
+                if visited.insert(block) {
+                    pending.extend(
+                        flow.successors(block)
+                            .iter()
+                            .copied()
+                            .filter(|target| dominators.is_reachable(*target)),
+                    );
+                }
+            }
+            false
+        })
+        .collect()
 }
 
 fn collect_arm_dead(
@@ -588,7 +643,7 @@ fn collect_arm_dead(
     stores: &[StoreGeneration],
     generations: &[Vec<(PlaceId, u32)>],
     outs: &[BitSet],
-    read_orders: &[u32],
+    reads: &[bool],
 ) -> (HashMap<PlaceId, DeadStoreEntry>, Vec<PlaceId>) {
     let mut dead = HashMap::new();
     let mut order = Vec::new();
@@ -633,7 +688,7 @@ fn collect_arm_dead(
                 token_cursor += 1;
                 let id =
                     generation_at(generations, match_inst, home).expect("match binding generation");
-                if read_after_store(flow, read_orders, stores[id as usize]) {
+                if reads[id as usize] {
                     continue;
                 }
                 let pending = if reached_join && !join_exits.is_empty() {
