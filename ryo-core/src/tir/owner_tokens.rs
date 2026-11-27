@@ -14,6 +14,7 @@ fn validate_tokens(
     tir: &Tir,
     instruction: TirRef,
     kind: &str,
+    expected_object: TirRef,
     expected: Vec<OwnerToken>,
 ) -> Result<Vec<OwnerToken>, String> {
     let preceding = instruction.index().saturating_sub(1);
@@ -40,7 +41,11 @@ fn validate_tokens(
                 token.ty, inst.ty
             ));
         }
-        let crate::tir::TirData::FieldAccess { field_index, .. } = inst.data else {
+        let crate::tir::TirData::FieldAccess {
+            object,
+            field_index,
+        } = inst.data
+        else {
             return Err(format!(
                 "{kind} owner token {owner:?} is not a field access"
             ));
@@ -49,6 +54,11 @@ fn validate_tokens(
             return Err(format!(
                 "{kind} owner token field index {field_index} does not match binding field index {}",
                 token.field_index
+            ));
+        }
+        if object != expected_object {
+            return Err(format!(
+                "{kind} owner token {owner:?} projects a different aggregate"
             ));
         }
         token.owner = owner;
@@ -63,8 +73,8 @@ impl Tir {
         r: TirRef,
         pool: &InternPool,
     ) -> Result<Vec<OwnerToken>, String> {
-        let expected = self
-            .match_view(r)
+        let view = self.match_view(r);
+        let expected = view
             .arms()
             .flat_map(|arm| arm.bindings())
             .filter(|binding| !pool.is_copy(binding.ty))
@@ -75,12 +85,12 @@ impl Tir {
                 ty: binding.ty,
             })
             .collect();
-        validate_tokens(self, r, "match", expected)
+        validate_tokens(self, r, "match", view.scrutinee, expected)
     }
 
     pub(crate) fn destructure_owner_tokens(&self, r: TirRef) -> Result<Vec<OwnerToken>, String> {
-        let expected = self
-            .destructure_view(r)
+        let view = self.destructure_view(r);
+        let expected = view
             .fields
             .iter()
             .filter_map(|field| {
@@ -92,6 +102,6 @@ impl Tir {
                 })
             })
             .collect();
-        validate_tokens(self, r, "destructure", expected)
+        validate_tokens(self, r, "destructure", view.rhs, expected)
     }
 }

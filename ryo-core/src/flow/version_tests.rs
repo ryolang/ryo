@@ -256,9 +256,11 @@ enum TokenFailure {
     MatchMissing,
     MatchWrongType,
     MatchTagDataMismatch,
+    MatchWrongReceiver,
     DestructureMissing,
     DestructureWrongType,
     DestructureTagDataMismatch,
+    DestructureWrongReceiver,
 }
 
 fn malformed_token_case(failure: TokenFailure) -> (Tir, InternPool) {
@@ -289,12 +291,17 @@ fn malformed_token_case(failure: TokenFailure) -> (Tir, InternPool) {
         TokenFailure::MatchTagDataMismatch | TokenFailure::DestructureTagDataMismatch => {
             Some(builder.field_access(scrutinee, 0, str_ty, Span::EMPTY))
         }
+        TokenFailure::MatchWrongReceiver | TokenFailure::DestructureWrongReceiver => {
+            let other = builder.struct_lit(pair_ty, &[(0, value)], Span::EMPTY);
+            Some(builder.field_access(other, 0, str_ty, Span::EMPTY))
+        }
         _ => None,
     };
     let instruction = match failure {
         TokenFailure::MatchMissing
         | TokenFailure::MatchWrongType
-        | TokenFailure::MatchTagDataMismatch => builder.match_expr(
+        | TokenFailure::MatchTagDataMismatch
+        | TokenFailure::MatchWrongReceiver => builder.match_expr(
             scrutinee,
             pool.void(),
             &[TypedMatchArm {
@@ -312,7 +319,8 @@ fn malformed_token_case(failure: TokenFailure) -> (Tir, InternPool) {
         ),
         TokenFailure::DestructureMissing
         | TokenFailure::DestructureWrongType
-        | TokenFailure::DestructureTagDataMismatch => {
+        | TokenFailure::DestructureTagDataMismatch
+        | TokenFailure::DestructureWrongReceiver => {
             builder.destructure(scrutinee, &[(0, Some(binding_id), str_ty)], Span::EMPTY)
         }
     };
@@ -425,4 +433,20 @@ fn flow_try_build_accepts_non_copy_parameter_scrutinee_tokens() {
     assert_eq!(tokens.len(), 1);
     assert_eq!(tokens[0].owner, token);
     Flow::try_build(&tir, &pool).expect("parameter-scrutinee match must build Flow");
+}
+
+#[test]
+fn flow_try_build_rejects_match_token_with_wrong_receiver() {
+    let (tir, pool) = malformed_token_case(TokenFailure::MatchWrongReceiver);
+    let error =
+        Flow::try_build(&tir, &pool).expect_err("a match token must project the match scrutinee");
+    assert!(error.contains("different aggregate"), "{error}");
+}
+
+#[test]
+fn flow_try_build_rejects_destructure_token_with_wrong_receiver() {
+    let (tir, pool) = malformed_token_case(TokenFailure::DestructureWrongReceiver);
+    let error = Flow::try_build(&tir, &pool)
+        .expect_err("a destructure token must project the destructure RHS");
+    assert!(error.contains("different aggregate"), "{error}");
 }

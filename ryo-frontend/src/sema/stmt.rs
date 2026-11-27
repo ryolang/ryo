@@ -1472,7 +1472,8 @@ fn fail_destructure_registered(
     }
     let recovery_value = fcx.builder.unreachable(value_ty, span);
     for &(field_index, _, ty) in &recovery_plan {
-        fcx.builder.field_access(value_tir, field_index, ty, span);
+        fcx.builder
+            .field_access(recovery_value, field_index, ty, span);
     }
     fcx.builder
         .destructure(recovery_value, &recovery_plan, span)
