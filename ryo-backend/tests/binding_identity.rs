@@ -11,6 +11,21 @@ use tempfile::TempDir;
 
 const LOOP_INOUT_BINDING_CLEANUP: &str = "fn bump(inout value: int):\n\tvalue += 1\n\nfn main():\n\tmut i = 40\n\tmut counter = 0\n\tvalue = \"outer_012345678901234567890123456789\" + \"!\"\n\tfor i in range(0, 2):\n\t\tmut value = \"inner_012345678901234567890123456789\" + int_to_str(i)\n\t\tmut j = 0\n\t\twhile j < 1:\n\t\t\tprint(value)\n\t\t\tprint(\"\\n\")\n\t\t\tj += 1\n\t\tbump(&counter)\n\tbump(&i)\n\tprint(i)\n\tprint(\"\\n\")\n\tprint(counter)\n\tprint(\"\\n\")\n\tprint(value)\n\tprint(\"\\n\")\n";
 
+const CONDITIONAL_INOUT_CLEANUP: &str = r#"fn update(inout value: str):
+	value = "updated_012345678901234567890123456789" + "!"
+fn run(flag: bool):
+	mut value = "original_012345678901234567890123456789" + "?"
+	update(&value)
+	if flag:
+		print("kept\n")
+	else:
+		value = "other_012345678901234567890123456789" + "?"
+	print("done\n")
+fn main():
+	run(true)
+	run(false)
+"#;
+
 type BindingArtifacts = (
     Vec<Tir>,
     Vec<Flow>,
@@ -323,6 +338,7 @@ fn run_binding_execution_child(case: usize) -> bool {
         2 => LOOP_INOUT_BINDING_CLEANUP,
         3 => DUPLICATE_MOVE_PARAMS,
         4 => DUPLICATE_MOVE_INOUT_PARAMS,
+        5 => CONDITIONAL_INOUT_CLEANUP,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -451,5 +467,59 @@ fn duplicate_parameter_modes_preserve_cleanup_identity() {
         "duplicate_parameter_modes_preserve_cleanup_identity",
         4,
         "second_012345678901234567890123456789?\n",
+    );
+}
+
+#[test]
+fn branch_exit_cleanup_releases_current_inout_storage() {
+    for optimized in [true, false] {
+        let (tirs, flows, pool, mut cleanup, _) =
+            binding_execution_artifacts(CONDITIONAL_INOUT_CLEANUP, optimized);
+        let run = tirs
+            .iter()
+            .position(|tir| pool.str(tir.name) == "run")
+            .expect("run body");
+        let tir = &tirs[run];
+        let flow = &flows[run];
+        let cleanup = &mut cleanup.functions[run];
+        let plan = CleanupPlan::resolve(tir, flow, cleanup, &pool).expect("cleanup plan");
+        let home = flow
+            .steps
+            .iter()
+            .find_map(|step| step.facts.write.map(|write| write.place))
+            .expect("local binding home");
+        let edge_releases: Vec<_> = cleanup
+            .drops
+            .iter()
+            .zip(plan.releases)
+            .filter_map(|(drop, storage)| {
+                matches!(drop.position, DropPosition::PreTerminator { .. }).then_some(storage)
+            })
+            .collect();
+        assert_eq!(edge_releases, [ReleaseStorage::Binding(home)]);
+
+        let flag = flow.resolve(tir.params[0].id).expect("flag binding");
+        let edge = cleanup
+            .drops
+            .iter_mut()
+            .find(|drop| matches!(drop.position, DropPosition::PreTerminator { .. }))
+            .expect("branch exit drop");
+        edge.binding = Some(flag);
+        let error = CleanupPlan::resolve(tir, flow, cleanup, &pool)
+            .err()
+            .expect("a drop may not point to a different binding");
+        assert!(error.contains("does not belong"), "{error}");
+    }
+}
+
+#[test]
+fn branch_exit_cleanup_after_inout_runs_in_jit_and_aot() {
+    if run_binding_execution_child(5) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "branch_exit_cleanup_after_inout_runs_in_jit_and_aot",
+        5,
+        "kept\ndone\ndone\n",
     );
 }

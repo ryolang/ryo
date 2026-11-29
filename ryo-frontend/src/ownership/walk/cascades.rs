@@ -266,6 +266,7 @@ pub(super) fn analyze_if_cascade(
                     sidecar.drops.push(DropOp {
                         position: DropPosition::AfterStep { inst: after },
                         target: owner.tirref(w.flow),
+                        binding: None,
                         span: span_of(own, owner),
                     });
                 }

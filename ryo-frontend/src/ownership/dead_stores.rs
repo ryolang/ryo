@@ -9,7 +9,12 @@ use super::{
 use ryo_core::flow::{BlockId, Flow, Place, PlaceId, Terminator};
 use ryo_core::tir::{ParamMode, Tir, TirRef, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+#[cfg(test)]
+thread_local! {
+    static READ_ANALYSIS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BitSet {
@@ -117,12 +122,12 @@ impl DeadStoreAnalysis {
     ) -> Self {
         let (stores, by_home, initial) = collect_stores(tir, flow, pool, nesting);
         let generations = index_generations(tir, &stores);
-        let dominators = Dominators::new(flow);
-        let reads = stores_with_later_reads(tir, flow, &stores, &dominators);
+        let reads = stores_with_later_reads(tir, flow, &stores);
         if reads.iter().all(|&read| read) {
             return Self::default();
         }
         let transfers = build_transfers(tir, flow, pool, &stores, &by_home, &generations, nesting);
+        let dominators = Dominators::new(flow);
         let outs = propagate(flow, &stores, &transfers, &initial, &dominators);
         let pending = collect_pending(flow, &stores, &outs, &dominators, &reads);
         let (arm_dead, arm_dead_order) =
@@ -557,83 +562,100 @@ fn collect_pending(
     pending
 }
 
-fn stores_with_later_reads(
-    tir: &Tir,
-    flow: &Flow,
-    stores: &[StoreGeneration],
-    dominators: &Dominators,
-) -> Vec<bool> {
-    let mut reads_by_home = vec![Vec::new(); flow.places.len()];
+#[derive(Default)]
+struct ReplacementReads {
+    assignments: Vec<(usize, BlockId, u32)>,
+    reads: Vec<(u32, BlockId)>,
+}
+
+fn stores_with_later_reads(tir: &Tir, flow: &Flow, stores: &[StoreGeneration]) -> Vec<bool> {
+    let mut replacements = HashMap::<PlaceId, ReplacementReads>::new();
+    for (index, store) in stores.iter().enumerate() {
+        let (_, _, site, home) = store.entry;
+        if let Some(block) = store.def_block
+            && tir.inst(site).tag == TirTag::Assign
+        {
+            let order = flow.order_of(site).unwrap_or(0);
+            replacements
+                .entry(home)
+                .or_default()
+                .assignments
+                .push((index, block, order));
+        }
+    }
+
+    let mut last_read_orders = vec![0; flow.places.len()];
     for block in flow
         .forward_order()
         .filter(|block| !flow.blocks[block.0 as usize].unreachable)
     {
+        #[cfg(test)]
+        READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
             if let Some(home) = step.facts.read {
                 let order = flow.order_of(step.inst).unwrap_or(0);
-                let reads = &mut reads_by_home[home.0 as usize];
-                if let Some((read_block, last)) = reads.last_mut()
-                    && *read_block == block
-                {
-                    *last = order;
-                } else {
-                    reads.push((block, order));
+                let last = &mut last_read_orders[home.0 as usize];
+                *last = (*last).max(order);
+                if let Some(replacement) = replacements.get_mut(&home) {
+                    replacement.reads.push((order, block));
                 }
             }
         }
     }
 
-    let mut targets = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut pending = Vec::new();
-    stores
+    let mut reads: Vec<_> = stores
         .iter()
         .map(|store| {
             let (_, _, site, home) = store.entry;
-            let order = flow.order_of(site).unwrap_or(0);
-            let later = reads_by_home[home.0 as usize]
-                .iter()
-                .filter_map(|&(block, read_order)| (read_order > order).then_some(block));
-            let Some(definition) = store
-                .def_block
-                .filter(|_| tir.inst(site).tag == TirTag::Assign)
-            else {
-                // Binding declarations and arm bindings scope their reads.
-                return later.count() != 0;
-            };
-
-            // A later read in another arm is not a use of this assignment.
-            // Keep conservatively treating reads beyond subsequent writes
-            // as uses, as the original order check did.
-            targets.clear();
-            for block in later {
-                if dominators.dominates(definition, block) {
-                    return true;
-                }
-                targets.insert(block);
-            }
-            if targets.is_empty() {
-                return false;
-            }
-            visited.clear();
-            pending.clear();
-            pending.push(definition);
-            while let Some(block) = pending.pop() {
-                if targets.contains(&block) {
-                    return true;
-                }
-                if visited.insert(block) {
-                    pending.extend(
-                        flow.successors(block)
-                            .iter()
-                            .copied()
-                            .filter(|target| dominators.is_reachable(*target)),
-                    );
-                }
-            }
-            false
+            last_read_orders[home.0 as usize] > flow.order_of(site).unwrap_or(0)
         })
-        .collect()
+        .collect();
+
+    if replacements.is_empty() {
+        return reads;
+    }
+    let mut latest = vec![None; flow.blocks.len()];
+    let mut pending = Vec::new();
+    for (home, mut replacement) in replacements {
+        let earliest_assignment = replacement
+            .assignments
+            .iter()
+            .map(|&(_, _, order)| order)
+            .min()
+            .expect("one or more assignments per binding");
+        if last_read_orders[home.0 as usize] <= earliest_assignment {
+            continue;
+        }
+
+        // Visit the latest reads first. The first visit gives a block its
+        // latest reachable read. Later walks for this binding stop there.
+        // Reads beyond a subsequent write still count, as in the document
+        // order check for declarations.
+        replacement.reads.sort_unstable_by_key(|&(order, _)| order);
+        for (order, read_block) in replacement.reads.into_iter().rev() {
+            if order <= earliest_assignment {
+                break;
+            }
+            pending.push(read_block);
+            while let Some(block) = pending.pop() {
+                #[cfg(test)]
+                READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
+                let index = block.0 as usize;
+                if flow.blocks[index].unreachable
+                    || latest[index].is_some_and(|(binding, _)| binding == home)
+                {
+                    continue;
+                }
+                latest[index] = Some((home, order));
+                pending.extend_from_slice(flow.predecessors(block));
+            }
+        }
+        for (index, block, order) in replacement.assignments {
+            reads[index] = latest[block.0 as usize]
+                .is_some_and(|(binding, last)| binding == home && last > order);
+        }
+    }
+    reads
 }
 
 fn collect_arm_dead(
@@ -713,6 +735,32 @@ fn collect_arm_dead(
 mod tests {
     use super::*;
     use crate::ownership::tests::common::check_src_full;
+
+    #[test]
+    fn branch_assignments_share_read_reachability_work() {
+        use std::fmt::Write as _;
+        let mut source = String::from("fn run(flag: bool):\n\tmut value = 0\n");
+        for value in 1..=96 {
+            writeln!(
+                source,
+                "\tif flag:\n\t\tvalue = {value}\n\telse:\n\t\tassert(value >= 0, \"value\")"
+            )
+            .unwrap();
+        }
+        source.push_str("\tassert(value >= 0, \"value\")\n");
+        let (_, _, tirs, pool) = check_src_full(&source);
+        let flow = Flow::build(&tirs[0], &pool);
+
+        READ_ANALYSIS_VISITS.set(0);
+        let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &pool);
+        assert_eq!(analysis.pending().count(), 0, "the final read is reachable");
+        let visits = READ_ANALYSIS_VISITS.get();
+        assert!(
+            visits <= 4 * flow.blocks.len(),
+            "{visits} read-analysis visits for {} blocks",
+            flow.blocks.len()
+        );
+    }
 
     #[test]
     fn unreachable_blocks_have_no_dominators() {

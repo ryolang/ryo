@@ -349,6 +349,8 @@ pub struct BranchArms {
 pub struct DropOp {
     pub position: DropPosition,
     pub target: TirRef,
+    /// Release the value currently stored in this binding when specified.
+    pub binding: Option<PlaceId>,
     pub span: Span,
 }
 

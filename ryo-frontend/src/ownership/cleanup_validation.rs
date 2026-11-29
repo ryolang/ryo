@@ -856,7 +856,9 @@ pub(crate) fn validate_no_duplicate_destruction(
         .iter()
         .map(|fp| {
             (
-                places.place(flow, fp.target).unwrap_or(PlaceId(u32::MAX)),
+                fp.binding
+                    .or_else(|| places.place(flow, fp.target))
+                    .unwrap_or(PlaceId(u32::MAX)),
                 position_key(fp.position),
                 fp.target,
             )

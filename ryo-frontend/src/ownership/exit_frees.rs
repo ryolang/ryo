@@ -171,6 +171,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
             staged.push(DropOp {
                 position: DropPosition::AfterStep { inst: *return_stmt },
                 target: r,
+                binding: None,
                 span: tir.span(*return_stmt),
             });
         }
@@ -474,6 +475,7 @@ pub(crate) fn convert_honored_reseat_drops(
             sidecar.drops.push(DropOp {
                 position: DropPosition::PreTerminator { block },
                 target,
+                binding: Some(drop.home),
                 span,
             });
         }

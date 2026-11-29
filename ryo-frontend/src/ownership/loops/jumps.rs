@@ -431,6 +431,7 @@ fn schedule_break_continue_frees(
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: jump_inst },
                 target: r,
+                binding: None,
                 span: tir.span(jump_inst),
             });
             continue;
@@ -443,6 +444,7 @@ fn schedule_break_continue_frees(
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: jump_inst },
                 target: r,
+                binding: None,
                 span: tir.span(jump_inst),
             });
             continue;
@@ -495,6 +497,7 @@ fn schedule_break_continue_frees(
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: jump_inst },
                 target: r,
+                binding: None,
                 span: tir.span(jump_inst),
             });
         }

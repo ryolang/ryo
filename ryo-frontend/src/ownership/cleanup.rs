@@ -105,6 +105,7 @@ fn instruction_last_use_drop(
     Some(DropOp {
         position: DropPosition::AfterStep { inst: anchor },
         target: r,
+        binding: None,
         span: ctx.tir.span(r),
     })
 }
@@ -202,6 +203,7 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
     Some(DropOp {
         position: DropPosition::AfterStep { inst: after },
         target: TirRef::param(idx),
+        binding: None,
         span: ctx.tir.params[idx].span,
     })
 }
@@ -320,6 +322,7 @@ pub(crate) fn schedule_anonymous_temp_frees(
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: anchor },
                 target: t,
+                binding: None,
                 span: ctx.tir.span(t),
             });
         }
@@ -555,12 +558,14 @@ pub(crate) fn drain_dead_stores(
         sidecar.drops.push(DropOp {
             position: DropPosition::AfterStep { inst: anchor },
             target: owner.tirref(ctx.flow),
+            binding: None,
             span: *span,
         });
         if also_in_body {
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: *decl_inst },
                 target: owner.tirref(ctx.flow),
+                binding: None,
                 span: *span,
             });
         }

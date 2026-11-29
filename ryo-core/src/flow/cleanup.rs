@@ -150,6 +150,16 @@ impl CleanupPlan {
             } else {
                 homes.get(drop.target.index()).copied().flatten()
             };
+            if let Some(binding) = drop.binding {
+                if home != Some(binding) {
+                    return Err(format!(
+                        "release target {:?} does not belong to {binding:?}",
+                        drop.target
+                    ));
+                }
+                releases.push(ReleaseStorage::Binding(binding));
+                continue;
+            }
             let binding = home.filter(|place| {
                 matches!(drop.position, DropPosition::BlockStart { .. })
                     || drop.target.is_param()

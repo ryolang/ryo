@@ -136,7 +136,7 @@ pub(crate) fn collect_events(
     pool: &InternPool,
 ) -> HashMap<PlaceId, Vec<Event>> {
     let storage = ryo_core::flow::cleanup::CleanupPlan::resolve(tir, flow, sidecar, pool)
-        .expect("cleanup positions resolve before event collection");
+        .expect("cleanup storage and positions resolve before event collection");
     let mut collector = EventCollector {
         tir,
         places,

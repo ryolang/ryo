@@ -140,6 +140,7 @@ fn validator_rejects_drop_in_nonexistent_block() {
             block: ryo_core::flow::BlockId(999),
         },
         target: real.target,
+        binding: None,
         span: real.span,
     });
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
@@ -173,6 +174,7 @@ fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
     sc.drops.push(ryo_core::flow::DropOp {
         position: ryo_core::flow::DropPosition::BlockStart { block: flow.entry },
         target: sc.drops[0].target,
+        binding: None,
         span: tirs[0].span(if_stmt),
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -226,11 +228,13 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
     sc.drops.push(DropOp {
         position: pos,
         target: r1,
+        binding: None,
         span,
     });
     sc.drops.push(DropOp {
         position: pos,
         target: r2,
+        binding: None,
         span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -719,6 +723,7 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
     sc.drops.push(DropOp {
         position: DropPosition::BlockStart { block: join },
         target: last_use.target,
+        binding: None,
         span: last_use.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1029,6 +1034,7 @@ fn view_protection_flags_release_before_view_use() {
             block: view_read_block,
         },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1388,6 +1394,7 @@ fn view_protection_flags_release_before_next_iteration_use() {
     sc.drops.push(DropOp {
         position: DropPosition::PreTerminator { block: backedge },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     // The view-protection walk itself proves the UAF direction.
@@ -1429,6 +1436,7 @@ fn view_protection_flags_release_at_continue_before_next_use() {
             block: continue_block,
         },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1559,6 +1567,7 @@ fn unreachable_events_create_no_false_obligations() {
     sc.drops.push(DropOp {
         position: DropPosition::PreTerminator { block: dead },
         target: parked.target,
+        binding: None,
         span: parked.span,
     });
     let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
