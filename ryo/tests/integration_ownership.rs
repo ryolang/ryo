@@ -211,6 +211,66 @@ fn main():
 }
 
 #[test]
+fn unread_break_assignment_is_not_hidden_by_revisit_read() {
+    let source = r#"fn run(flag: bool):
+	mut x = 0
+	mut i = 0
+	while i < 2:
+		if flag:
+			x = 1
+			break
+		else:
+			print(x)
+			x = 2
+		i += 1
+
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_revisit_break.ryo", source);
+    let output = run_ryo_command(&["run", "loop_revisit_break.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("W0001").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("loop_revisit_break.ryo:6:"),
+        "warning must identify the unread `x = 1` assignment: {stderr}"
+    );
+}
+
+#[test]
+fn unread_assignment_after_revisit_read_is_not_hidden() {
+    let source = r#"fn run(flag: bool):
+	mut x = 0
+	mut i = 0
+	while i < 2:
+		if flag:
+			print(x)
+			x = 2
+		else:
+			x = 1
+			break
+		i += 1
+
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_revisit_break_after.ryo", source);
+    let output = run_ryo_command(&["run", "loop_revisit_break_after.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("W0001").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("loop_revisit_break_after.ryo:9:"),
+        "warning must identify the unread `x = 1` assignment: {stderr}"
+    );
+}
+
+#[test]
 fn inout_aliasing_distinct_owners_ok() {
     // M8.3b Rule 7: swap(&a, &b) with distinct owners compiles and the
     // write-back ABI actually swaps the values.

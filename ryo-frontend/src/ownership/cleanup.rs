@@ -492,7 +492,7 @@ pub(crate) fn drain_dead_stores(
         .collect();
 
     sorted_dead.sort_by_key(|(o, _)| owner_sort_key(o));
-    for (owner, (name, span, decl_inst, home)) in &sorted_dead {
+    for (owner, (_, span, decl_inst, home)) in &sorted_dead {
         // Bound to an `inout str` param: the value escapes through the
         // write-back — it IS used, just not by any TIR instruction the
         // pass can see. Checked by parameter home and mode (not by current
@@ -511,11 +511,15 @@ pub(crate) fn drain_dead_stores(
         }
         // Never pile a warning onto an already-failing unit — `check`
         // drops this buffer if any error fired anywhere in the unit.
-        if ctx.dead_stores.warns_for_pending(owner) {
+        if let Some((warning_name, warning_span, _, _)) = ctx.dead_stores.unread_for_pending(owner)
+        {
             warnings.emit(Diag::warning(
-                *span,
+                warning_span,
                 DiagCode::DeadStore,
-                format!("value `{}` is declared but never used", ctx.pool.str(*name)),
+                format!(
+                    "value `{}` is declared but never used",
+                    ctx.pool.str(warning_name)
+                ),
             ));
         }
         if decl_inst.is_param()
