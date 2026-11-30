@@ -565,7 +565,7 @@ fn collect_pending(
 #[derive(Default)]
 struct ReplacementReads {
     assignments: Vec<(usize, BlockId, u32)>,
-    reads: Vec<(u32, BlockId)>,
+    last_reads: HashMap<BlockId, u32>,
 }
 
 fn stores_with_later_reads(tir: &Tir, flow: &Flow, stores: &[StoreGeneration]) -> Vec<bool> {
@@ -597,7 +597,8 @@ fn stores_with_later_reads(tir: &Tir, flow: &Flow, stores: &[StoreGeneration]) -
                 let last = &mut last_read_orders[home.0 as usize];
                 *last = (*last).max(order);
                 if let Some(replacement) = replacements.get_mut(&home) {
-                    replacement.reads.push((order, block));
+                    let last = replacement.last_reads.entry(block).or_default();
+                    *last = (*last).max(order);
                 }
             }
         }
@@ -614,45 +615,62 @@ fn stores_with_later_reads(tir: &Tir, flow: &Flow, stores: &[StoreGeneration]) -
     if replacements.is_empty() {
         return reads;
     }
-    let mut latest = vec![None; flow.blocks.len()];
+    let mut visited = vec![None; flow.blocks.len()];
     let mut pending = Vec::new();
-    for (home, mut replacement) in replacements {
-        let earliest_assignment = replacement
-            .assignments
-            .iter()
-            .map(|&(_, _, order)| order)
-            .min()
-            .expect("one or more assignments per binding");
-        if last_read_orders[home.0 as usize] <= earliest_assignment {
+    let mut unresolved = HashMap::<BlockId, Vec<(usize, u32)>>::new();
+    let mut read_seeds = Vec::new();
+    for (home, replacement) in replacements {
+        unresolved.clear();
+        let mut earliest_assignment = u32::MAX;
+        for (index, block, order) in replacement.assignments {
+            if !reads[index]
+                || replacement
+                    .last_reads
+                    .get(&block)
+                    .is_some_and(|&last| last > order)
+            {
+                continue;
+            }
+            reads[index] = false;
+            unresolved.entry(block).or_default().push((index, order));
+            earliest_assignment = earliest_assignment.min(order);
+        }
+        if unresolved.is_empty() {
             continue;
         }
 
-        // Visit the latest reads first. The first visit gives a block its
-        // latest reachable read. Later walks for this binding stop there.
-        // Reads beyond a subsequent write still count, as in the document
-        // order check for declarations.
-        replacement.reads.sort_unstable_by_key(|&(order, _)| order);
-        for (order, read_block) in replacement.reads.into_iter().rev() {
-            if order <= earliest_assignment {
-                break;
-            }
+        // The first visit gives a block its latest reachable read.
+        // Stop when all assignment blocks have an answer.
+        // Reads beyond a subsequent write still count.
+        read_seeds.clear();
+        read_seeds.extend(
+            replacement
+                .last_reads
+                .into_iter()
+                .filter(|&(_, order)| order > earliest_assignment),
+        );
+        read_seeds.sort_unstable_by_key(|&(_, order)| order);
+        'reads: for &(read_block, order) in read_seeds.iter().rev() {
             pending.push(read_block);
             while let Some(block) = pending.pop() {
                 #[cfg(test)]
                 READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
                 let index = block.0 as usize;
-                if flow.blocks[index].unreachable
-                    || latest[index].is_some_and(|(binding, _)| binding == home)
-                {
+                if flow.blocks[index].unreachable || visited[index] == Some(home) {
                     continue;
                 }
-                latest[index] = Some((home, order));
+                visited[index] = Some(home);
+                if let Some(assignments) = unresolved.remove(&block) {
+                    for (index, assignment_order) in assignments {
+                        reads[index] = order > assignment_order;
+                    }
+                    if unresolved.is_empty() {
+                        pending.clear();
+                        break 'reads;
+                    }
+                }
                 pending.extend_from_slice(flow.predecessors(block));
             }
-        }
-        for (index, block, order) in replacement.assignments {
-            reads[index] = latest[block.0 as usize]
-                .is_some_and(|(binding, last)| binding == home && last > order);
         }
     }
     reads
@@ -760,6 +778,46 @@ mod tests {
             "{visits} read-analysis visits for {} blocks",
             flow.blocks.len()
         );
+    }
+
+    fn assert_independent_assignment_read_work(separate_read_block: bool) {
+        use std::fmt::Write as _;
+        let mut source = String::from("fn noop():\n\treturn\nfn run(flag: bool):\n");
+        for _ in 0..128 {
+            source.push_str("\tif flag:\n\t\tnoop()\n");
+        }
+        for index in 0..128 {
+            writeln!(source, "\tmut x{index} = 0\n\tx{index} = 1").unwrap();
+        }
+        if separate_read_block {
+            source.push_str("\tif flag:\n\t\tnoop()\n");
+        }
+        for index in 0..128 {
+            writeln!(source, "\tprint(x{index})").unwrap();
+        }
+        let (_, _, tirs, pool) = check_src_full(&source);
+        let tir = tirs.iter().find(|tir| pool.str(tir.name) == "run").unwrap();
+        let flow = Flow::build(tir, &pool);
+
+        READ_ANALYSIS_VISITS.set(0);
+        let analysis = DeadStoreAnalysis::analyze(tir, &flow, &pool);
+        assert_eq!(analysis.pending().count(), 0);
+        let visits = READ_ANALYSIS_VISITS.get();
+        assert!(
+            visits <= 4 * flow.blocks.len(),
+            "{visits} read-analysis visits for {} blocks",
+            flow.blocks.len()
+        );
+    }
+
+    #[test]
+    fn independent_assignments_use_same_block_reads() {
+        assert_independent_assignment_read_work(false);
+    }
+
+    #[test]
+    fn independent_assignments_stop_before_the_shared_prefix() {
+        assert_independent_assignment_read_work(true);
     }
 
     #[test]
