@@ -183,6 +183,34 @@ fn main():
 }
 
 #[test]
+fn loop_backedge_read_preserves_heap_cleanup() {
+    let source = r#"fn run(flag: bool):
+	mut value = "initial_012345678901234567890123456789" + "!"
+	if flag:
+		mut i = 0
+		while i < 2:
+			print(value)
+			value = "replacement_012345678901234567890123456789" + "?"
+			i += 1
+	else:
+		print(value)
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_backedge.ryo", source);
+    let output = run_ryo_command(&["run", "loop_backedge.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("W0001"), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "initial_012345678901234567890123456789!replacement_012345678901234567890123456789?initial_012345678901234567890123456789!",
+    );
+}
+
+#[test]
 fn inout_aliasing_distinct_owners_ok() {
     // M8.3b Rule 7: swap(&a, &b) with distinct owners compiles and the
     // write-back ABI actually swaps the values.

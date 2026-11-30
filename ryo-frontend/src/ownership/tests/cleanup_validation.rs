@@ -109,9 +109,7 @@ fn validator_accepts_loop_body_frees() {
     let src =
         "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = \"x\"\n\t\tprint(s)\n\t\ti = i + 1\n";
     let (diags, mut sidecar, tirs, pool) = check_src_full(src);
-    assert_eq!(diags.len(), 1, "got {diags:?}");
-    assert_eq!(diags[0].code, DiagCode::DeadStore);
-    assert_eq!(diags[0].message, "value `i` is declared but never used");
+    assert!(diags.is_empty(), "got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
     let flow = build_flow(&tirs[0], &pool);
     let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);

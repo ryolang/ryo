@@ -479,10 +479,9 @@ pub(crate) fn drain_dead_stores(
     // when the whole unit is error-free, so an error from any function
     // — analyzed before or after this one — silences them all.
 
-    // Dead-store survivors: emit W0001 and, for live owned values,
-    // schedule a Free anchored after the declaring instruction. Skip
-    // owners already covered by `free_on_reassign` to avoid double-frees.
-    // (`reassign_targets` was computed above for the last-use pass.)
+    // Release owned values left at exit. A read on a later iteration
+    // suppresses W0001 and leaves exit cleanup in place. Skip owners
+    // already covered by `free_on_reassign`.
     let mut sorted_dead: Vec<(Owner, super::DeadStoreEntry)> = ctx
         .dead_stores
         .pending()
@@ -512,11 +511,13 @@ pub(crate) fn drain_dead_stores(
         }
         // Never pile a warning onto an already-failing unit — `check`
         // drops this buffer if any error fired anywhere in the unit.
-        warnings.emit(Diag::warning(
-            *span,
-            DiagCode::DeadStore,
-            format!("value `{}` is declared but never used", ctx.pool.str(*name)),
-        ));
+        if ctx.dead_stores.warns_for_pending(owner) {
+            warnings.emit(Diag::warning(
+                *span,
+                DiagCode::DeadStore,
+                format!("value `{}` is declared but never used", ctx.pool.str(*name)),
+            ));
+        }
         if decl_inst.is_param()
             || !matches!(
                 own.states.get(owner),
