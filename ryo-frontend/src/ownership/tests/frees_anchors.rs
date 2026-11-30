@@ -1,6 +1,7 @@
 use super::super::*;
 use super::common::*;
 use ryo_core::declaration::DeclId;
+use ryo_core::flow::DropPosition;
 
 #[test]
 fn conditional_dead_reassign_schedules_fallthrough_drop() {

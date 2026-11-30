@@ -1,5 +1,6 @@
 use super::super::*;
 use super::common::*;
+use ryo_core::flow::DropPosition;
 
 #[test]
 fn complete_reassign_index_is_debug_only() {
