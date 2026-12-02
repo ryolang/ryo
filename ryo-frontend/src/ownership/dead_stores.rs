@@ -581,6 +581,7 @@ fn collect_pending(
                 entry: store.entry,
                 unread,
             });
+            pending.entry = store.entry;
             if pending.unread.is_none() {
                 pending.unread = unread;
             }
