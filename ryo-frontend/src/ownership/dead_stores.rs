@@ -110,6 +110,7 @@ enum StoreRead {
 struct PendingStore {
     entry: DeadStoreEntry,
     unread: Option<DeadStoreEntry>,
+    read_on_revisit: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +164,12 @@ impl DeadStoreAnalysis {
 
     pub(crate) fn unread_for_pending(&self, owner: &Owner) -> Option<DeadStoreEntry> {
         self.pending.get(owner).and_then(|store| store.unread)
+    }
+
+    pub(crate) fn reads_on_revisit(&self, owner: &Owner) -> bool {
+        self.pending
+            .get(owner)
+            .is_some_and(|store| store.read_on_revisit)
     }
 
     pub(crate) fn arm_dead_store(&self, home: PlaceId) -> Option<DeadStoreEntry> {
@@ -580,8 +587,10 @@ fn collect_pending(
             let pending = pending.entry(store.owner).or_insert(PendingStore {
                 entry: store.entry,
                 unread,
+                read_on_revisit: read == StoreRead::Revisit,
             });
             pending.entry = store.entry;
+            pending.read_on_revisit = read == StoreRead::Revisit;
             if pending.unread.is_none() {
                 pending.unread = unread;
             }

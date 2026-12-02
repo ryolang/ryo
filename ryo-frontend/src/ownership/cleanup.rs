@@ -542,8 +542,9 @@ pub(crate) fn drain_dead_stores(
         // leaks the pre-loop buffer. The after-loop anchor emits the
         // binding's CURRENT FatLocals (the init→name map): the final iteration's
         // value on taken paths, the pre-loop value on zero iterations.
-        // When the body may `return`, keep the in-loop Free too — the
-        // after-loop anchor is unreachable on the return path.
+        // A non-revisit store needs an in-loop Free when the body may
+        // return. A revisit store instead uses the return epilogue so a
+        // later iteration can still read it before the loop-exit Free.
         let (anchor, also_in_body) =
             match outermost_loop_of(ctx.tir, *decl_inst) {
                 Some(loop_stmt)
@@ -556,7 +557,10 @@ pub(crate) fn drain_dead_stores(
                         .loop_body_view(loop_stmt)
                         .expect("outermost_loop_of returns loops");
                     let may_return = body_may_return(ctx.tir, &body);
-                    (loop_stmt, may_return)
+                    (
+                        loop_stmt,
+                        may_return && !ctx.dead_stores.reads_on_revisit(owner),
+                    )
                 }
                 _ => (*decl_inst, false),
             };

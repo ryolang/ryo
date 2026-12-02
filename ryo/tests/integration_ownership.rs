@@ -211,6 +211,33 @@ fn main():
 }
 
 #[test]
+fn loop_revisit_value_survives_continue_and_return() {
+    let source = r#"fn run(flag: bool, stop: bool):
+	mut value = "initial_012345678901234567890123456789" + "!"
+	if flag:
+		mut i = 0
+		while i < 2:
+			print(value)
+			value = "replacement_012345678901234567890123456789" + "?"
+			if stop:
+				return
+			i += 1
+	else:
+		print(value)
+
+fn main():
+	run(true, false)
+	run(true, true)
+	run(false, false)
+"#;
+    assert_ryo_output(
+        "loop_revisit_return.ryo",
+        source,
+        "initial_012345678901234567890123456789!replacement_012345678901234567890123456789?initial_012345678901234567890123456789!initial_012345678901234567890123456789!",
+    );
+}
+
+#[test]
 fn unread_break_assignment_is_not_hidden_by_revisit_read() {
     let source = r#"fn run(flag: bool):
 	mut x = 0

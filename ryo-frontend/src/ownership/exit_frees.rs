@@ -19,10 +19,11 @@ use std::collections::{HashMap, HashSet};
 /// Return epilogue: destroy locals still live at an early return.
 /// Runs LAST so every other Free pass has populated the `drops`
 /// schedule and we can dedup against it — a value is skipped when another
-/// Free already fires on the return's path, or the dead-store drain
-/// owns it (its after-decl Free covers every path). Codegen emits
-/// due Frees before every `return_`, so anchoring at the return
-/// statement itself fires exactly on that exit path.
+/// Free already fires on the return's path, or an unread dead-store drop
+/// covers it. Revisit-read values use this epilogue because their
+/// loop-exit drop cannot run on this path. Codegen emits due Frees before
+/// every `return_`, so anchoring at the return statement itself fires
+/// exactly on that exit path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
     tir: &Tir,
@@ -56,7 +57,10 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
         let mut staged: Vec<DropOp> = Vec::new();
         for owner in owners {
             let r = owner.tirref(flow);
-            if !r.is_param() && dead_stores.is_pending(owner) {
+            if !r.is_param()
+                && dead_stores.is_pending(owner)
+                && !dead_stores.reads_on_revisit(owner)
+            {
                 continue;
             }
             // A return that moves a binding's value hands the home
