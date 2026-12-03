@@ -96,7 +96,7 @@ fn analyze_using_pool(
 
 #[test]
 fn same_named_declarations_emit_distinct_symbols_and_calls() {
-    let src = "fn main():\n\tassert(helper() == 42, \"helper result\")\n\nfn helper() -> int:\n\treturn 42\n";
+    let src = "fn main():\n\tassert(helper(2) == 42, \"helper result\")\n\nfn helper(n: int) -> int:\n\tif n == 0:\n\t\treturn 42\n\treturn helper(n - 1)\n";
     let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
     assert_eq!(pool.str(tirs[0].name), "main");
     let helper_decl = tirs[1].decl;
@@ -109,23 +109,27 @@ fn same_named_declarations_emit_distinct_symbols_and_calls() {
     let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
     assert!(!sink.has_errors(), "ownership should succeed");
 
-    let mut jit = Codegen::new_jit().expect("JIT codegen should initialize");
-    let (main, _) = jit
-        .compile(&tirs, &flows, &pool, &sidecar, false)
-        .expect("equal source names must not collide");
-    assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
+    for optimized in [true, false] {
+        let mut jit =
+            Codegen::new_jit_with_optimizations(optimized).expect("JIT codegen should initialize");
+        let (main, _) = jit
+            .compile(&tirs, &flows, &pool, &sidecar, false)
+            .expect("equal source names must not collide");
+        assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
 
-    let mut aot = Codegen::new_aot(Triple::host()).expect("AOT codegen should initialize");
-    aot.compile(&tirs, &flows, &pool, &sidecar, false)
-        .expect("AOT compilation should accept equal source names");
-    let object = aot.finish().expect("object emission should succeed");
-    let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
-    assert!(
-        object
-            .windows(symbol.len())
-            .any(|window| window == symbol.as_bytes()),
-        "object must contain the declaration-derived helper symbol {symbol}"
-    );
+        let mut aot = Codegen::new_aot_with_optimizations(Triple::host(), optimized)
+            .expect("AOT codegen should initialize");
+        aot.compile(&tirs, &flows, &pool, &sidecar, false)
+            .expect("AOT compilation should accept equal source names");
+        let object = aot.finish().expect("object emission should succeed");
+        let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
+        assert!(
+            object
+                .windows(symbol.len())
+                .any(|window| window == symbol.as_bytes()),
+            "object must contain the declaration-derived helper symbol {symbol}"
+        );
+    }
 }
 
 #[test]

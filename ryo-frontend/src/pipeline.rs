@@ -241,10 +241,7 @@ impl CleanupProgram {
                 ));
             }
             if !body_ids.insert(tir.decl) {
-                return Err(format!(
-                    "duplicate backend declaration for {:?}",
-                    tir.decl
-                ));
+                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
             }
         }
         for tir in &self.built.tirs {
