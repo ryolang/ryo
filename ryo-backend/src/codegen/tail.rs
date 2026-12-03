@@ -6,13 +6,14 @@
 use super::{Codegen, FunctionContext};
 use cranelift::prelude::*;
 use cranelift_module::Module;
+use ryo_core::declaration::DeclId;
 use ryo_core::extra::ExtraList;
 use ryo_core::tir::{ParamMode, Tir, TirData, TirRef, TirTag};
-use ryo_core::types::{StringId, TypeKind};
+use ryo_core::types::TypeKind;
 use std::collections::HashSet;
 
 /// Syntactic pre-pass for tail-call emission, run over every TIR body before
-/// declaration: collect the names of functions whose bodies contain a
+/// declaration: collect the IDs of functions whose bodies contain a
 /// tail-position self-call, so `lower_abi` compiles scalar-returning
 /// candidates with `CallConv::Tail` — the only convention from which
 /// Cranelift allows `return_call`. Deliberately cheap and conservative:
@@ -22,9 +23,9 @@ use std::collections::HashSet;
 /// under-marking would forgo a tail call. `main` is never marked (the
 /// C runtime enters it with the C ABI) and neither is any function
 /// with `inout` params (a tail call skips the write-back chokepoint).
-pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<StringId>) -> HashSet<StringId> {
-    fn is_self_call(tir: &Tir, r: TirRef, name: StringId) -> bool {
-        tir.inst(r).tag == TirTag::Call && tir.call_view(r).name == name
+pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<DeclId>) -> HashSet<DeclId> {
+    fn is_self_call(tir: &Tir, r: TirRef) -> bool {
+        tir.inst(r).tag == TirTag::Call && tir.call_view(r).callee == Some(tir.decl)
     }
 
     // A statement list qualifies when its LAST statement is an ExprStmt
@@ -34,7 +35,7 @@ pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<StringId>) ->
     // bodies are scanned for Return shapes only: a trailing ExprStmt
     // there is not in tail position (the loop may iterate again), and
     // over-marking a qualifying Return shape is harmless.
-    fn list_qualifies(tir: &Tir, stmts: ExtraList<'_, TirRef>, name: StringId) -> bool {
+    fn list_qualifies(tir: &Tir, stmts: ExtraList<'_, TirRef>) -> bool {
         if let Some(last) = stmts.iter().next_back()
             && tir.inst(last).tag == TirTag::ExprStmt
         {
@@ -42,7 +43,7 @@ pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<StringId>) ->
                 TirData::UnOp(o) => o,
                 _ => unreachable!("ExprStmt must carry TirData::UnOp"),
             };
-            if is_self_call(tir, operand, name) {
+            if is_self_call(tir, operand) {
                 return true;
             }
         }
@@ -52,38 +53,38 @@ pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<StringId>) ->
                     TirData::UnOp(o) => o,
                     _ => unreachable!("Return must carry TirData::UnOp"),
                 };
-                is_self_call(tir, operand, name)
+                is_self_call(tir, operand)
             }
             TirTag::IfStmt => {
                 let view = tir.if_stmt_view(r);
-                if list_qualifies(tir, view.then_stmts, name) {
+                if list_qualifies(tir, view.then_stmts) {
                     return true;
                 }
                 if view
                     .elif_branches
                     .iter()
-                    .any(|elif| list_qualifies(tir, elif.body, name))
+                    .any(|elif| list_qualifies(tir, elif.body))
                 {
                     return true;
                 }
                 match view.else_stmts {
-                    Some(else_stmts) => list_qualifies(tir, else_stmts, name),
+                    Some(else_stmts) => list_qualifies(tir, else_stmts),
                     None => false,
                 }
             }
-            TirTag::WhileLoop => list_qualifies(tir, tir.while_loop_body_view(r), name),
-            TirTag::ForRange => list_qualifies(tir, tir.for_range_body_view(r), name),
+            TirTag::WhileLoop => list_qualifies(tir, tir.while_loop_body_view(r)),
+            TirTag::ForRange => list_qualifies(tir, tir.for_range_body_view(r)),
             _ => false,
         })
     }
 
     tirs.iter()
         .filter(|tir| {
-            main != Some(tir.name)
+            main != Some(tir.decl)
                 && !tir.params.iter().any(|p| p.mode == ParamMode::Inout)
-                && list_qualifies(tir, tir.body_stmts(), tir.name)
+                && list_qualifies(tir, tir.body_stmts())
         })
-        .map(|tir| tir.name)
+        .map(|tir| tir.decl)
         .collect()
 }
 
@@ -92,8 +93,7 @@ impl<M: Module> Codegen<M> {
     /// Cranelift `return_call`. True iff ALL hold:
     ///
     /// 1. `call_ref` is a call to the function currently being
-    ///    compiled (`func_ids` is keyed by interned name, so a name
-    ///    match is a `FuncId` match).
+    ///    compiled (`func_ids` is keyed by declaration identity).
     /// 2. The current function is not `main` and has no `inout` params
     ///    (the tail path skips `emit_return`'s write-back chokepoint).
     /// 3. Call args and the return are scalar-only (i64/f64/bool by
@@ -128,7 +128,7 @@ impl<M: Module> Codegen<M> {
             return false;
         }
         let view = ctx.tir.call_view(call_ref);
-        if view.name != ctx.tir.name {
+        if view.callee != Some(ctx.tir.decl) {
             return false;
         }
         if ctx.is_main {
@@ -266,7 +266,7 @@ impl<M: Module> Codegen<M> {
         let view = ctx.tir.call_view(call_ref);
         let callee_id = ctx
             .func_ids
-            .get(&view.name)
+            .get(&ctx.tir.decl)
             .map(|(id, _)| *id)
             .ok_or_else(|| format!("Undefined function: '{}'", ctx.pool.str(view.name)))?;
         let marshalled = Self::marshal_user_call_args(builder, ctx, call_ref, None)?;

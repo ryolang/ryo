@@ -1368,9 +1368,12 @@ impl<M: Module> Codegen<M> {
             return Ok(addr);
         }
 
+        let callee = view
+            .callee
+            .ok_or_else(|| format!("Undefined function: '{}'", name_str))?;
         let (callee_id, return_abi) = ctx
             .func_ids
-            .get(&name_id)
+            .get(&callee)
             .map(|(id, abi)| (*id, abi.result))
             .ok_or_else(|| format!("Undefined function: '{}'", name_str))?;
 
@@ -1379,7 +1382,7 @@ impl<M: Module> Codegen<M> {
         )?;
         // Guard recursive (call-graph cycle) calls with the
         // stack-limit check, right before the call instruction.
-        Self::maybe_emit_stack_check(builder, ctx, name_id)?;
+        Self::maybe_emit_stack_check(builder, ctx, callee)?;
         let callee_ref = ctx.module.declare_func_in_func(callee_id, builder.func);
         let ret_ty = ctx.tir.inst(r).ty;
 
@@ -1509,13 +1512,16 @@ impl<M: Module> Codegen<M> {
         let view = ctx.tir.call_view(r);
         let name_id = view.name;
         let name_str = ctx.pool.str(name_id);
+        let callee = view
+            .callee
+            .ok_or_else(|| format!("Undefined function: '{}'", name_str))?;
         // Defensive duplicate of the undefined-function check: the
         // tail path (try_emit_tail_call) marshals before its own
         // func_ids lookup, so the error must surface here, with the
         // same message. emit_call_slot also checks beforehand.
         let abi = &ctx
             .func_ids
-            .get(&name_id)
+            .get(&callee)
             .map(|(_, abi)| abi)
             .ok_or_else(|| format!("Undefined function: '{}'", name_str))?;
 

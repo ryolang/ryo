@@ -94,6 +94,73 @@ fn analyze_using_pool(
     (tirs, flows, sidecar, context)
 }
 
+#[test]
+fn same_named_declarations_emit_distinct_symbols_and_calls() {
+    let src = "fn main():\n\tassert(helper() == 42, \"helper result\")\n\nfn helper() -> int:\n\treturn 42\n";
+    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    assert_eq!(pool.str(tirs[0].name), "main");
+    let helper_decl = tirs[1].decl;
+    tirs[1].name = tirs[0].name;
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    let mut jit = Codegen::new_jit().expect("JIT codegen should initialize");
+    let (main, _) = jit
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect("equal source names must not collide");
+    assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
+
+    let mut aot = Codegen::new_aot(Triple::host()).expect("AOT codegen should initialize");
+    aot.compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect("AOT compilation should accept equal source names");
+    let object = aot.finish().expect("object emission should succeed");
+    let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
+    assert!(
+        object
+            .windows(symbol.len())
+            .any(|window| window == symbol.as_bytes()),
+        "object must contain the declaration-derived helper symbol {symbol}"
+    );
+}
+
+#[test]
+fn backend_rejects_duplicate_declaration_ids() {
+    let (tirs, flows, pool, mut sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let tirs = vec![tirs[0].clone(), tirs[0].clone()];
+    let flows = vec![flows[0].clone(), flows[0].clone()];
+    sidecar.functions = vec![sidecar.functions[0].clone(), sidecar.functions[0].clone()];
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("one declaration identity cannot have two backend bodies");
+    assert!(error.contains("duplicate declaration identity"), "{error}");
+}
+
+#[test]
+fn recursion_and_tail_metadata_use_declaration_identity() {
+    let src = "fn count_down(n: int) -> int:\n\tif n == 0:\n\t\treturn 0\n\treturn count_down(n - 1)\n\nfn main():\n\tassert(count_down(1) == 0, \"base case\")\n";
+    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    let recursive = tirs[0].decl;
+    let entry = tirs[1].decl;
+    assert_ne!(recursive, entry);
+    tirs[1].name = tirs[0].name;
+
+    let sccs = super::recursion::scan_recursive_sccs(&tirs);
+    assert!(sccs.contains_key(&recursive));
+    assert!(!sccs.contains_key(&entry));
+
+    let candidates = super::tail::scan_tail_call_candidates(&tirs, Some(entry));
+    assert!(candidates.contains(&recursive));
+    assert!(!candidates.contains(&entry));
+    assert_eq!(pool.str(tirs[0].name), pool.str(tirs[1].name));
+}
+
 /// (a) `EnumLit` emits an i32 tag store at offset 0 followed by
 /// field-wise payload stores at the pool-computed absolute offsets.
 /// The 16-byte `Rectangle` payload sits at offset 8 (natural alignment)

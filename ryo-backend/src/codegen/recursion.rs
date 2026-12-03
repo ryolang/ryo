@@ -14,8 +14,8 @@
 //! no per-call cost) and off the non-calling paths of recursive ones
 //! (e.g. the base case of `fibonacci`).
 
+use ryo_core::declaration::DeclId;
 use ryo_core::tir::{Tir, TirRef, TirTag};
-use ryo_core::types::StringId;
 use std::collections::HashMap;
 
 /// Map each function that lies on a call-graph cycle to the id of its
@@ -25,11 +25,11 @@ use std::collections::HashMap;
 /// share an id. Calls to non-user functions (builtins, runtime) are
 /// ignored. Over-approximating (e.g. counting a call in dead code) only
 /// adds checks, never removes a needed one.
-pub(crate) fn scan_recursive_sccs(tirs: &[Tir]) -> HashMap<StringId, u32> {
-    let index_of: HashMap<StringId, usize> = tirs
+pub(crate) fn scan_recursive_sccs(tirs: &[Tir]) -> HashMap<DeclId, u32> {
+    let index_of: HashMap<DeclId, usize> = tirs
         .iter()
         .enumerate()
-        .map(|(i, tir)| (tir.name, i))
+        .map(|(i, tir)| (tir.decl, i))
         .collect();
 
     // Adjacency list (deduplicated per caller) plus self-loop flags.
@@ -42,7 +42,10 @@ pub(crate) fn scan_recursive_sccs(tirs: &[Tir]) -> HashMap<StringId, u32> {
                 continue;
             }
             let r = TirRef::from_raw(idx as u32);
-            let Some(&callee) = index_of.get(&tir.call_view(r).name) else {
+            let Some(callee) = tir.call_view(r).callee else {
+                continue;
+            };
+            let Some(&callee) = index_of.get(&callee) else {
                 continue;
             };
             if callee == caller {
@@ -107,7 +110,7 @@ pub(crate) fn scan_recursive_sccs(tirs: &[Tir]) -> HashMap<StringId, u32> {
                 }
                 if members.len() > 1 || self_loop[v] {
                     for m in members {
-                        result.insert(tirs[m].name, next_scc);
+                        result.insert(tirs[m].decl, next_scc);
                     }
                     next_scc += 1;
                 }

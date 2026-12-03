@@ -263,19 +263,21 @@ pub struct Codegen<M: Module> {
     /// valid for the duration of that compilation; `Default` (all
     /// `None`) only until the first compile.
     name_ids: CodegenNameIds,
-    /// Names of functions whose bodies contain a syntactic
+    /// Selected hosted entry declaration, resolved once per compilation.
+    main_decl: Option<ryo_core::declaration::DeclId>,
+    /// IDs of functions whose bodies contain a syntactic
     /// tail-position self-call, collected by the pre-pass in
     /// `prepare_compilation`. `lower_abi` compiles marked
     /// functions with `CallConv::Tail` — the only convention from
     /// which Cranelift allows `return_call`. Recomputed per
     /// compilation; empty before the first one.
-    tail_candidates: HashSet<StringId>,
+    tail_candidates: HashSet<ryo_core::declaration::DeclId>,
     /// Strongly-connected-component id of every function on a
     /// call-graph cycle, from `recursion::scan_recursive_sccs`
     /// in `prepare_compilation`. Calls between two functions sharing
     /// an id are the only ones that get the stack-limit check.
     /// Recomputed per compilation; empty before the first one.
-    recursive_sccs: HashMap<StringId, u32>,
+    recursive_sccs: HashMap<ryo_core::declaration::DeclId, u32>,
 }
 
 /// The drop fire map (see `build_drop_fire_map`): the three
@@ -296,7 +298,7 @@ const OVERFLOW_MSG: &str = "integer overflow\n";
 /// Declared functions: `FuncId` plus the `Signature` built at
 /// declaration time, so `compile_function` can install it into
 /// `ctx.func` instead of rebuilding it.
-type DeclaredFunctions = HashMap<StringId, (FuncId, LoweredAbi)>;
+type DeclaredFunctions = HashMap<ryo_core::declaration::DeclId, (FuncId, LoweredAbi)>;
 
 /// Undo-log marks for the four binding slot tables (`locals`,
 /// `fat_locals`, `view_locals`, `struct_locals`), captured when a
@@ -504,6 +506,7 @@ impl<M: Module> Codegen<M> {
             guard_msg_data: HashMap::new(),
             runtime_fns: HashMap::new(),
             name_ids: CodegenNameIds::default(),
+            main_decl: None,
             tail_candidates: HashSet::new(),
             recursive_sccs: HashMap::new(),
         }
@@ -586,12 +589,16 @@ impl<M: Module> Codegen<M> {
         tirs: &[Tir],
         pool: &InternPool,
     ) -> Result<DeclaredFunctions, String> {
+        self.main_decl = self
+            .name_ids
+            .main
+            .and_then(|main| tirs.iter().find(|tir| tir.name == main).map(|tir| tir.decl));
         // Tail-call pre-pass: mark functions whose bodies contain a
         // syntactic tail-position self-call, so `lower_abi`
         // compiles them with CallConv::Tail (see
         // `tail::scan_tail_call_candidates` for the scope).
         self.tail_candidates = if self.optional_optimizations {
-            tail::scan_tail_call_candidates(tirs, self.name_ids.main)
+            tail::scan_tail_call_candidates(tirs, self.main_decl)
         } else {
             HashSet::new()
         };
@@ -637,17 +644,11 @@ impl<M: Module> Codegen<M> {
     ) -> Result<(FuncId, String), String> {
         let (func_ids, ir_output) = self.compile_all(tirs, flows, pool, sidecar, dump_ir)?;
 
-        // Resolve "main" through the id cache `compile_all` built.
-        // `astgen` always interns the string "main" (it does so
-        // explicitly when synthesising implicit-main and when checking
-        // for an explicit-main collision), so the read-only `find_str`
-        // probe is guaranteed to hit if the program declares one.
-        let main_id = self
-            .name_ids
-            .main
+        let main_decl = self
+            .main_decl
             .ok_or_else(|| "No main function defined".to_string())?;
         let main = func_ids
-            .get(&main_id)
+            .get(&main_decl)
             .map(|(id, _)| *id)
             .ok_or_else(|| "No main function defined".to_string())?;
         Ok((main, ir_output))
@@ -704,7 +705,10 @@ impl<M: Module> Codegen<M> {
                 }));
             for inst in calls {
                 let call = tir.call_view(inst);
-                if let Some((_, abi)) = func_ids.get(&call.name) {
+                if let Some(callee) = call.callee {
+                    let (_, abi) = func_ids
+                        .get(&callee)
+                        .ok_or_else(|| format!("Undefined function: '{}'", pool.str(call.name)))?;
                     abi.require_call(tir, inst)?;
                 }
             }
@@ -730,12 +734,17 @@ impl<M: Module> Codegen<M> {
     ) -> Result<DeclaredFunctions, String> {
         let mut func_ids = HashMap::new();
         for tir in tirs {
-            let is_main = self.name_ids.main == Some(tir.name);
+            let is_main = self.main_decl == Some(tir.decl);
             let abi = self.lower_abi(tir, pool, is_main);
             debug_assert_eq!(&abi.target, self.module.isa().triple());
             debug_assert_eq!(abi.pointer_type, self.module.isa().pointer_type());
             debug_assert_eq!(abi.layout_context, pool.identity());
-            let name_str = pool.str(tir.name);
+            let name = pool.str(tir.name);
+            let symbol = if is_main {
+                name.to_owned()
+            } else {
+                format!("__ryo_fn_{}_{}", tir.decl.index(), name)
+            };
             let linkage = if is_main {
                 Linkage::Export
             } else {
@@ -743,11 +752,11 @@ impl<M: Module> Codegen<M> {
             };
             let func_id = self
                 .module
-                .declare_function(name_str, linkage, &abi.signature)
-                .map_err(|e| format!("Failed to declare function '{}': {}", name_str, e))?;
+                .declare_function(&symbol, linkage, &abi.signature)
+                .map_err(|e| format!("Failed to declare function '{}': {}", symbol, e))?;
             // Keep the signature: `compile_function` installs it into
             // `ctx.func` instead of rebuilding it.
-            func_ids.insert(tir.name, (func_id, abi));
+            func_ids.insert(tir.decl, (func_id, abi));
         }
         Ok(func_ids)
     }
@@ -906,7 +915,7 @@ impl<M: Module> Codegen<M> {
         // while `builder` holds mutable borrows of `self`.
         let ids = self.name_ids;
         let (func_id, abi) = func_ids
-            .get(&tir.name)
+            .get(&tir.decl)
             .ok_or_else(|| format!("Function '{}' not declared", pool.str(tir.name)))?;
         let func_id = *func_id;
 
@@ -1133,7 +1142,7 @@ impl<M: Module> Codegen<M> {
                 pool,
                 tir,
                 is_main,
-                tail_conv_candidate: self.tail_candidates.contains(&tir.name),
+                tail_conv_candidate: self.tail_candidates.contains(&tir.decl),
                 name_ids: ids,
                 scalar_param_storage,
                 locals,

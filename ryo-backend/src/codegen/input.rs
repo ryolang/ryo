@@ -30,7 +30,11 @@ pub(super) fn require_backend_input<'a>(
     if !no_unreachable_in(tirs) {
         return Err("backend requires typed bodies without error placeholders".into());
     }
+    let mut declarations = std::collections::HashSet::with_capacity(tirs.len());
     for ((tir, flow), cleanup) in tirs.iter().zip(flows).zip(&sidecar.functions) {
+        if !declarations.insert(tir.decl) {
+            return Err(format!("duplicate declaration identity for {:?}", tir.decl));
+        }
         tir.require_layout(pool)?;
         flow.require_layout(pool)?;
         tir.require_bindings()

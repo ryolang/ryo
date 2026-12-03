@@ -346,7 +346,7 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// SCC ids of the recursive functions (`Codegen::recursive_sccs`):
     /// a user call gets the stack-limit check iff caller and callee
     /// share an id (a call-graph cycle edge).
-    pub(super) recursive_sccs: &'a HashMap<StringId, u32>,
+    pub(super) recursive_sccs: &'a HashMap<ryo_core::declaration::DeclId, u32>,
     /// Block the last stack-limit check fell through into. The stack
     /// pointer is fixed for the whole function body, so a check that
     /// already ran earlier in the current block covers every later
