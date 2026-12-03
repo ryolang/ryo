@@ -753,7 +753,7 @@ impl<M: Module> Codegen<M> {
             let func_id = self
                 .module
                 .declare_function(&symbol, linkage, &abi.signature)
-                .map_err(|e| format!("Failed to declare function '{}': {}", symbol, e))?;
+                .map_err(|e| format!("Failed to declare function '{}': {}", name, e))?;
             // Keep the signature: `compile_function` installs it into
             // `ctx.func` instead of rebuilding it.
             func_ids.insert(tir.decl, (func_id, abi));

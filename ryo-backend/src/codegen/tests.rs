@@ -119,10 +119,31 @@ fn same_named_declarations_emit_distinct_symbols_and_calls() {
 
         let mut aot = Codegen::new_aot_with_optimizations(Triple::host(), optimized)
             .expect("AOT codegen should initialize");
-        aot.compile(&tirs, &flows, &pool, &sidecar, false)
+        let (entry, _) = aot
+            .compile(&tirs, &flows, &pool, &sidecar, false)
             .expect("AOT compilation should accept equal source names");
-        let object = aot.finish().expect("object emission should succeed");
         let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
+        let declarations = aot.module.declarations();
+        let entry_declaration = declarations.get_function_decl(entry);
+        assert_eq!(entry_declaration.name.as_deref(), Some("main"));
+        assert_eq!(entry_declaration.linkage, Linkage::Export);
+        let helper_declaration = declarations
+            .get_functions()
+            .find(|(_, declaration)| declaration.name.as_deref() == Some(symbol.as_str()))
+            .expect("helper declaration")
+            .1;
+        assert_eq!(helper_declaration.linkage, Linkage::Local);
+        assert_ne!(entry_declaration.signature, helper_declaration.signature);
+        let exported_main = declarations
+            .get_functions()
+            .filter(|(_, declaration)| {
+                declaration.name.as_deref() == Some("main")
+                    && declaration.linkage == Linkage::Export
+            })
+            .count();
+        assert_eq!(exported_main, 1);
+
+        let object = aot.finish().expect("object emission should succeed");
         assert!(
             object
                 .windows(symbol.len())
@@ -130,6 +151,48 @@ fn same_named_declarations_emit_distinct_symbols_and_calls() {
             "object must contain the declaration-derived helper symbol {symbol}"
         );
     }
+}
+
+#[test]
+fn declaration_errors_use_compatibility_names() {
+    let src = "fn first() -> int:\n\treturn 1\n\nfn second(n: int) -> int:\n\treturn n\n\nfn main():\n\tprint(first())\n";
+    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    tirs.truncate(2);
+    let helper = pool.intern_str("helper");
+    tirs[0].name = helper;
+    tirs[1].name = helper;
+
+    let mut foreign_context = ryo_core::compilation::CompilationContext::new();
+    let source = foreign_context.register_source("foreign.ryo".into(), "fn helper".into());
+    let mut uir = ryo_core::uir::Uir::new().with_layout_context(&pool);
+    uir.func_bodies.push(ryo_core::uir::FuncBody {
+        name: helper,
+        params: vec![],
+        return_type: None,
+        body: ryo_core::extra::ExtraRange { offset: 0, len: 0 },
+        span: ryo_core::span::Span::in_source(source, 0, 4),
+    });
+    let foreign = foreign_context.register_functions(&uir, &pool).unwrap()[0];
+    assert_eq!(tirs[0].decl.index(), foreign.index());
+    assert_ne!(tirs[0].decl, foreign);
+    tirs[1].decl = foreign;
+
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .expect_err("incompatible signatures for one generated symbol must fail");
+    assert!(
+        error.starts_with("Failed to declare function 'helper':"),
+        "{error}"
+    );
 }
 
 #[test]

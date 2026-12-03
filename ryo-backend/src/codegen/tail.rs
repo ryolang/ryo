@@ -20,9 +20,10 @@ use std::collections::HashSet;
 /// over-marking is harmless (indirect returns keep the ordinary calling
 /// convention, and a marked function that turns out ineligible at emission
 /// still compiles correctly as a plain Tail-conv function), only
-/// under-marking would forgo a tail call. `main` is never marked (the
-/// C runtime enters it with the C ABI) and neither is any function
-/// with `inout` params (a tail call skips the write-back chokepoint).
+/// under-marking would forgo a tail call. The selected hosted entry is
+/// never marked (the C runtime enters it with the C ABI) and neither is
+/// any function with `inout` params (a tail call skips the write-back
+/// chokepoint). Other declarations labeled `main` use ordinary rules.
 pub(crate) fn scan_tail_call_candidates(tirs: &[Tir], main: Option<DeclId>) -> HashSet<DeclId> {
     fn is_self_call(tir: &Tir, r: TirRef) -> bool {
         tir.inst(r).tag == TirTag::Call && tir.call_view(r).callee == Some(tir.decl)

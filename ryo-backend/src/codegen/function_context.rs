@@ -28,12 +28,12 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     pub(super) int_type: types::Type,
     pub(super) pool: &'a InternPool,
     pub(super) tir: &'a Tir,
-    /// Whether the function being lowered is `main`, resolved by
-    /// `compile_function` from [`CodegenNameIds`]. The ReturnVoid arm
-    /// needs it to emit the C ABI's int-0 return.
+    /// Whether the function being lowered is the selected hosted entry,
+    /// as recorded by its lowered ABI. The ReturnVoid arm needs it to
+    /// emit the C ABI's int-0 return.
     pub(super) is_main: bool,
     /// Whether the function being lowered was compiled with
-    /// `CallConv::Tail`: its name was in `Codegen`'s
+    /// `CallConv::Tail`: its declaration ID was in `Codegen`'s
     /// `tail_candidates` when `lower_abi` ran. `return_call` is
     /// only legal from a `tail`-convention function, so the tail path
     /// consults this before attempting one.
