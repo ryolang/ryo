@@ -5,8 +5,8 @@ use super::{
     UNTRACKED_PLACE, anchored_after, body_may_return, branch_may_not_return,
     convert_honored_reseat_drops, declared_before_stmt, enclosing_if_main_cond,
     if_may_fall_through, inout_escape_owner, last_use_anchor, outermost_branch_of,
-    outermost_loop_of, owner_sort_key, param_idx, schedule_loop_exit_frees_in,
-    schedule_return_epilogue_frees, suppress_redundant_exit_frees,
+    outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in, schedule_return_epilogue_frees,
+    suppress_redundant_exit_frees,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::fire_points::FirePoints;
@@ -105,6 +105,7 @@ fn instruction_last_use_drop(
     Some(DropOp {
         position: DropPosition::AfterStep { inst: anchor },
         target: r,
+        binding: None,
         span: ctx.tir.span(r),
     })
 }
@@ -160,11 +161,13 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
     // through the write-back pointer — never freed by the
     // callee, even if a branch merge left its owner stamped
     // Valid.
-    let name = ctx.flow.place(owner.0).name();
-    if own.inout_str_params.contains(&name) {
+    let ryo_core::flow::Place::Param { index, .. } = ctx.flow.place(owner.0) else {
+        return None;
+    };
+    let idx = *index as usize;
+    if ctx.tir.params[idx].mode == ryo_core::tir::ParamMode::Inout {
         return None;
     }
-    let idx = param_idx(&own.param_index, name);
     // Anchor the Free after the param's last read — the
     // same policy locals get — so later statements that
     // never touch the param don't keep its buffer alive.
@@ -200,6 +203,7 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
     Some(DropOp {
         position: DropPosition::AfterStep { inst: after },
         target: TirRef::param(idx),
+        binding: None,
         span: ctx.tir.params[idx].span,
     })
 }
@@ -318,6 +322,7 @@ pub(crate) fn schedule_anonymous_temp_frees(
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: anchor },
                 target: t,
+                binding: None,
                 span: ctx.tir.span(t),
             });
         }
@@ -474,10 +479,9 @@ pub(crate) fn drain_dead_stores(
     // when the whole unit is error-free, so an error from any function
     // — analyzed before or after this one — silences them all.
 
-    // Dead-store survivors: emit W0001 and, for live owned values,
-    // schedule a Free anchored after the declaring instruction. Skip
-    // owners already covered by `free_on_reassign` to avoid double-frees.
-    // (`reassign_targets` was computed above for the last-use pass.)
+    // Release owned values left at exit. A read on a later iteration
+    // suppresses W0001 and leaves exit cleanup in place. Skip owners
+    // already covered by `free_on_reassign`.
     let mut sorted_dead: Vec<(Owner, super::DeadStoreEntry)> = ctx
         .dead_stores
         .pending()
@@ -488,14 +492,18 @@ pub(crate) fn drain_dead_stores(
         .collect();
 
     sorted_dead.sort_by_key(|(o, _)| owner_sort_key(o));
-    for (owner, (name, span, decl_inst, home)) in &sorted_dead {
+    for (owner, (_, span, decl_inst, home)) in &sorted_dead {
         // Bound to an `inout str` param: the value escapes through the
         // write-back — it IS used, just not by any TIR instruction the
-        // pass can see. Checked by binding home (not by current owner): a
-        // rebind inside a branch is discarded by the merge, leaving the
-        // entry keyed by a branch-local owner the exit-time escape set
+        // pass can see. Checked by parameter home and mode (not by current
+        // owner): a rebind inside a branch is discarded by the merge, leaving
+        // the entry keyed by a branch-local owner the exit-time escape set
         // can't see. Same-named shadow bindings still warn. No W0001, no Free.
-        if own.inout_str_params.contains(name) && own.param_places[own.param_index[name]] == *home {
+        if matches!(
+            ctx.flow.place(*home),
+            ryo_core::flow::Place::Param { index, .. }
+                if ctx.tir.params[*index as usize].mode == ryo_core::tir::ParamMode::Inout
+        ) {
             continue;
         }
         if ctx.inout_escape_owners.contains(owner) {
@@ -503,11 +511,17 @@ pub(crate) fn drain_dead_stores(
         }
         // Never pile a warning onto an already-failing unit — `check`
         // drops this buffer if any error fired anywhere in the unit.
-        warnings.emit(Diag::warning(
-            *span,
-            DiagCode::DeadStore,
-            format!("value `{}` is declared but never used", ctx.pool.str(*name)),
-        ));
+        if let Some((warning_name, warning_span, _, _)) = ctx.dead_stores.unread_for_pending(owner)
+        {
+            warnings.emit(Diag::warning(
+                warning_span,
+                DiagCode::DeadStore,
+                format!(
+                    "value `{}` is declared but never used",
+                    ctx.pool.str(warning_name)
+                ),
+            ));
+        }
         if decl_inst.is_param()
             || !matches!(
                 own.states.get(owner),
@@ -528,28 +542,39 @@ pub(crate) fn drain_dead_stores(
         // leaks the pre-loop buffer. The after-loop anchor emits the
         // binding's CURRENT FatLocals (the init→name map): the final iteration's
         // value on taken paths, the pre-loop value on zero iterations.
-        // When the body may `return`, keep the in-loop Free too — the
-        // after-loop anchor is unreachable on the return path.
-        let (anchor, also_in_body) = match outermost_loop_of(ctx.tir, *decl_inst) {
-            Some(loop_stmt) if declared_before_stmt(ctx.tir, *name, loop_stmt) => {
-                let body = ctx
-                    .tir
-                    .loop_body_view(loop_stmt)
-                    .expect("outermost_loop_of returns loops");
-                let may_return = body_may_return(ctx.tir, &body);
-                (loop_stmt, may_return)
-            }
-            _ => (*decl_inst, false),
-        };
+        // A non-revisit store needs an in-loop Free when the body may
+        // return. A revisit store instead uses the return epilogue so a
+        // later iteration can still read it before the loop-exit Free.
+        let (anchor, also_in_body) =
+            match outermost_loop_of(ctx.tir, *decl_inst) {
+                Some(loop_stmt)
+                    if ctx.flow.place(*home).binding_id().is_some_and(|binding| {
+                        declared_before_stmt(ctx.tir, binding, loop_stmt)
+                    }) =>
+                {
+                    let body = ctx
+                        .tir
+                        .loop_body_view(loop_stmt)
+                        .expect("outermost_loop_of returns loops");
+                    let may_return = body_may_return(ctx.tir, &body);
+                    (
+                        loop_stmt,
+                        may_return && !ctx.dead_stores.reads_on_revisit(owner),
+                    )
+                }
+                _ => (*decl_inst, false),
+            };
         sidecar.drops.push(DropOp {
             position: DropPosition::AfterStep { inst: anchor },
             target: owner.tirref(ctx.flow),
+            binding: None,
             span: *span,
         });
         if also_in_body {
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: *decl_inst },
                 target: owner.tirref(ctx.flow),
+                binding: None,
                 span: *span,
             });
         }
@@ -587,8 +612,7 @@ pub(crate) fn finalize_cleanup(
     optional_optimizations: bool,
     _sink: &mut DiagSink,
 ) {
-    // Convert honored reseat records into block-start DropOps (see the
-    // helper for the honoring rules).
+    // Release the original owner on arm exits that still hold it.
     convert_honored_reseat_drops(
         ctx.tir,
         own,

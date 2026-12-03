@@ -11,6 +11,11 @@ use ryo_core::tir::{ParamMode, Tir, TirRef, TirTag};
 use ryo_core::types::InternPool;
 use std::collections::HashMap;
 
+#[cfg(test)]
+thread_local! {
+    static READ_ANALYSIS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BitSet {
     words: Vec<u64>,
@@ -95,9 +100,22 @@ struct BlockTransfer {
     generated: BitSet,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreRead {
+    None,
+    Later,
+    Revisit,
+}
+
+struct PendingStore {
+    entry: DeadStoreEntry,
+    unread: Option<DeadStoreEntry>,
+    read_on_revisit: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct DeadStoreAnalysis {
-    pending: HashMap<Owner, DeadStoreEntry>,
+    pending: HashMap<Owner, PendingStore>,
     arm_dead: HashMap<PlaceId, DeadStoreEntry>,
     arm_dead_order: Vec<PlaceId>,
 }
@@ -117,19 +135,16 @@ impl DeadStoreAnalysis {
     ) -> Self {
         let (stores, by_home, initial) = collect_stores(tir, flow, pool, nesting);
         let generations = index_generations(tir, &stores);
-        let read_orders = last_read_orders(flow);
-        if stores
-            .iter()
-            .all(|store| read_after_store(flow, &read_orders, *store))
-        {
+        let reads = stores_with_later_reads(tir, flow, &stores, nesting);
+        if reads.iter().all(|&read| read == StoreRead::Later) {
             return Self::default();
         }
         let transfers = build_transfers(tir, flow, pool, &stores, &by_home, &generations, nesting);
         let dominators = Dominators::new(flow);
         let outs = propagate(flow, &stores, &transfers, &initial, &dominators);
-        let pending = collect_pending(flow, &stores, &outs, &dominators, &read_orders);
+        let pending = collect_pending(flow, &stores, &outs, &dominators, &reads);
         let (arm_dead, arm_dead_order) =
-            collect_arm_dead(tir, flow, pool, &stores, &generations, &outs, &read_orders);
+            collect_arm_dead(tir, flow, pool, &stores, &generations, &outs, &reads);
         Self {
             pending,
             arm_dead,
@@ -138,11 +153,23 @@ impl DeadStoreAnalysis {
     }
 
     pub(crate) fn pending(&self) -> impl Iterator<Item = (&Owner, &DeadStoreEntry)> {
-        self.pending.iter()
+        self.pending
+            .iter()
+            .map(|(owner, store)| (owner, &store.entry))
     }
 
     pub(crate) fn is_pending(&self, owner: &Owner) -> bool {
         self.pending.contains_key(owner)
+    }
+
+    pub(crate) fn unread_for_pending(&self, owner: &Owner) -> Option<DeadStoreEntry> {
+        self.pending.get(owner).and_then(|store| store.unread)
+    }
+
+    pub(crate) fn reads_on_revisit(&self, owner: &Owner) -> bool {
+        self.pending
+            .get(owner)
+            .is_some_and(|store| store.read_on_revisit)
     }
 
     pub(crate) fn arm_dead_store(&self, home: PlaceId) -> Option<DeadStoreEntry> {
@@ -241,7 +268,12 @@ fn collect_stores(
                         &mut stores,
                         &mut by_home,
                         Owner(home),
-                        (binding.name, tir.span(match_inst), match_inst, home),
+                        (
+                            tir.binding_name(binding.id),
+                            tir.span(match_inst),
+                            match_inst,
+                            home,
+                        ),
                         Some(arm_block),
                         Some((match_inst, arm_index)),
                     );
@@ -256,7 +288,7 @@ fn collect_stores(
                 let token_places = flow.token_places(r);
                 let mut token_cursor = 0;
                 for field in &view.fields {
-                    let Some(name) = field.bind else {
+                    let Some(id) = field.bind else {
                         continue;
                     };
                     let home = token_places[token_cursor];
@@ -266,7 +298,7 @@ fn collect_stores(
                             &mut stores,
                             &mut by_home,
                             Owner(home),
-                            (name, tir.span(r), r, home),
+                            (tir.binding_name(id), tir.span(r), r, home),
                             Some(block),
                             None,
                         );
@@ -519,8 +551,8 @@ fn collect_pending(
     stores: &[StoreGeneration],
     outs: &[BitSet],
     dominators: &Dominators,
-    read_orders: &[u32],
-) -> HashMap<Owner, DeadStoreEntry> {
+    reads: &[StoreRead],
+) -> HashMap<Owner, PendingStore> {
     let terminals: Vec<_> = flow
         .forward_order()
         .filter(|&block| flow.successors(block).is_empty())
@@ -537,7 +569,8 @@ fn collect_pending(
     let mut pending = HashMap::new();
     for id in union.iter() {
         let store = stores[id as usize];
-        if store.arm.is_some() || read_after_store(flow, read_orders, store) {
+        let read = reads[id as usize];
+        if store.arm.is_some() || read == StoreRead::Later {
             continue;
         }
         let dominates_all = !live_terminals.is_empty()
@@ -549,31 +582,165 @@ fn collect_pending(
                 .iter()
                 .all(|block| outs[block.0 as usize].contains(id));
         if survives {
-            pending.insert(store.owner, store.entry);
+            // The final iteration can still leave a value to release.
+            let unread = (read == StoreRead::None).then_some(store.entry);
+            let pending = pending.entry(store.owner).or_insert(PendingStore {
+                entry: store.entry,
+                unread,
+                read_on_revisit: read == StoreRead::Revisit,
+            });
+            pending.entry = store.entry;
+            pending.read_on_revisit = read == StoreRead::Revisit;
+            if pending.unread.is_none() {
+                pending.unread = unread;
+            }
         }
     }
     pending
 }
 
-fn last_read_orders(flow: &Flow) -> Vec<u32> {
-    let mut orders = vec![0; flow.places.len()];
+#[derive(Default)]
+struct ReplacementReads {
+    assignments: Vec<(usize, BlockId, u32)>,
+    last_reads: HashMap<BlockId, u32>,
+}
+
+fn stores_with_later_reads(
+    tir: &Tir,
+    flow: &Flow,
+    stores: &[StoreGeneration],
+    nesting: &LoopNesting,
+) -> Vec<StoreRead> {
+    let mut replacements = HashMap::<PlaceId, ReplacementReads>::new();
+    for (index, store) in stores.iter().enumerate() {
+        let (_, _, site, home) = store.entry;
+        if let Some(block) = store.def_block
+            && tir.inst(site).tag == TirTag::Assign
+        {
+            let order = flow.order_of(site).unwrap_or(0);
+            replacements
+                .entry(home)
+                .or_default()
+                .assignments
+                .push((index, block, order));
+        }
+    }
+
+    let mut last_read_orders = vec![0; flow.places.len()];
     for block in flow
         .forward_order()
         .filter(|block| !flow.blocks[block.0 as usize].unreachable)
     {
+        #[cfg(test)]
+        READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
             if let Some(home) = step.facts.read {
                 let order = flow.order_of(step.inst).unwrap_or(0);
-                let slot = &mut orders[home.0 as usize];
-                *slot = (*slot).max(order);
+                let last = &mut last_read_orders[home.0 as usize];
+                *last = (*last).max(order);
+                if let Some(replacement) = replacements.get_mut(&home) {
+                    let last = replacement.last_reads.entry(block).or_default();
+                    *last = (*last).max(order);
+                }
             }
         }
     }
-    orders
-}
 
-fn read_after_store(flow: &Flow, read_orders: &[u32], store: StoreGeneration) -> bool {
-    read_orders[store.entry.3.0 as usize] > flow.order_of(store.entry.2).unwrap_or(0)
+    let mut reads: Vec<_> = stores
+        .iter()
+        .map(|store| {
+            let (_, _, site, home) = store.entry;
+            if last_read_orders[home.0 as usize] > flow.order_of(site).unwrap_or(0) {
+                StoreRead::Later
+            } else {
+                StoreRead::None
+            }
+        })
+        .collect();
+
+    if replacements.is_empty() {
+        return reads;
+    }
+    let mut visited = vec![None; flow.blocks.len()];
+    let mut pending = Vec::new();
+    let mut unresolved = HashMap::<BlockId, Vec<(usize, u32)>>::new();
+    let mut read_seeds = Vec::new();
+    for (home, replacement) in replacements {
+        unresolved.clear();
+        let mut read_floor = u32::MAX;
+        for (index, block, order) in replacement.assignments {
+            if replacement
+                .last_reads
+                .get(&block)
+                .is_some_and(|&last| last > order)
+            {
+                continue;
+            }
+            reads[index] = StoreRead::None;
+            let site = stores[index].entry.2;
+            let floor = if nesting.depth_of(site) == 0 {
+                order
+            } else {
+                // A loop can revisit reads emitted before the assignment.
+                flow.order_of(nesting.ancestor_at_depth(site, 0))
+                    .unwrap_or(0)
+                    .min(order)
+            };
+            if last_read_orders[home.0 as usize] > floor {
+                unresolved.entry(block).or_default().push((index, order));
+                read_floor = read_floor.min(floor);
+            }
+        }
+        if unresolved.is_empty() {
+            continue;
+        }
+
+        let declaration_block = match flow.place(home) {
+            Place::Local { decl, .. } => flow.step_block_of(*decl),
+            _ => None,
+        };
+        read_seeds.clear();
+        read_seeds.extend(
+            replacement
+                .last_reads
+                .into_iter()
+                .filter(|&(block, order)| Some(block) != declaration_block && order > read_floor),
+        );
+        read_seeds.sort_unstable_by_key(|&(_, order)| order);
+        'reads: for &(read_block, order) in read_seeds.iter().rev() {
+            // Start at a predecessor. An earlier read in the same block
+            // needs a path around the loop to follow the assignment.
+            pending.extend_from_slice(flow.predecessors(read_block));
+            while let Some(block) = pending.pop() {
+                #[cfg(test)]
+                READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
+                let index = block.0 as usize;
+                if flow.blocks[index].unreachable || visited[index] == Some(home) {
+                    continue;
+                }
+                visited[index] = Some(home);
+                if let Some(assignments) = unresolved.remove(&block) {
+                    for (index, assignment_order) in assignments {
+                        reads[index] = if order > assignment_order {
+                            StoreRead::Later
+                        } else {
+                            StoreRead::Revisit
+                        };
+                    }
+                    if unresolved.is_empty() {
+                        pending.clear();
+                        break 'reads;
+                    }
+                }
+                // A declaration starts a new lifetime for this binding.
+                // Keep the conservative search across replacement writes.
+                if Some(block) != declaration_block {
+                    pending.extend_from_slice(flow.predecessors(block));
+                }
+            }
+        }
+    }
+    reads
 }
 
 fn collect_arm_dead(
@@ -583,7 +750,7 @@ fn collect_arm_dead(
     stores: &[StoreGeneration],
     generations: &[Vec<(PlaceId, u32)>],
     outs: &[BitSet],
-    read_orders: &[u32],
+    reads: &[StoreRead],
 ) -> (HashMap<PlaceId, DeadStoreEntry>, Vec<PlaceId>) {
     let mut dead = HashMap::new();
     let mut order = Vec::new();
@@ -628,7 +795,7 @@ fn collect_arm_dead(
                 token_cursor += 1;
                 let id =
                     generation_at(generations, match_inst, home).expect("match binding generation");
-                if read_after_store(flow, read_orders, stores[id as usize]) {
+                if reads[id as usize] != StoreRead::None {
                     continue;
                 }
                 let pending = if reached_join && !join_exits.is_empty() {
@@ -653,6 +820,105 @@ fn collect_arm_dead(
 mod tests {
     use super::*;
     use crate::ownership::tests::common::check_src_full;
+    use ryo_core::diag::DiagCode;
+
+    #[test]
+    fn read_on_next_iteration_keeps_assignment_live() {
+        let source = "fn run(flag: bool):\n\tmut value = 0\n\tif flag:\n\t\tmut i = 0\n\t\twhile i < 2:\n\t\t\tprint(value)\n\t\t\tvalue = 1\n\t\t\ti += 1\n\telse:\n\t\tprint(value)\n";
+        let (diags, _, _, _) = check_src_full(source);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn continue_reaches_read_on_next_iteration() {
+        let source = "fn run():\n\tmut value = 0\n\tfor i in range(0, 2):\n\t\tprint(i)\n\t\tprint(value)\n\t\tvalue = 1\n\t\tcontinue\n";
+        let (diags, _, _, _) = check_src_full(source);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn earlier_read_and_sibling_read_do_not_keep_assignment_live_after_break() {
+        let source = "fn run(flag: bool):\n\tmut value = 0\n\tif flag:\n\t\twhile true:\n\t\t\tprint(value)\n\t\t\tvalue = 1\n\t\t\tbreak\n\telse:\n\t\tprint(value)\n";
+        let (diags, _, _, _) = check_src_full(source);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagCode::DeadStore);
+        assert_eq!(&source[diags[0].span.start..diags[0].span.end], "value = 1");
+    }
+
+    #[test]
+    fn loop_local_is_initialized_before_the_next_read() {
+        let source = "fn run():\n\tfor i in range(0, 2):\n\t\tmut value = 0\n\t\tprint(i)\n\t\tprint(value)\n\t\tvalue = 1\n";
+        let (diags, _, _, _) = check_src_full(source);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagCode::DeadStore);
+        assert_eq!(&source[diags[0].span.start..diags[0].span.end], "value = 1");
+    }
+
+    #[test]
+    fn branch_assignments_share_read_reachability_work() {
+        use std::fmt::Write as _;
+        let mut source = String::from("fn run(flag: bool):\n\tmut value = 0\n");
+        for value in 1..=96 {
+            writeln!(
+                source,
+                "\tif flag:\n\t\tvalue = {value}\n\telse:\n\t\tassert(value >= 0, \"value\")"
+            )
+            .unwrap();
+        }
+        source.push_str("\tassert(value >= 0, \"value\")\n");
+        let (_, _, tirs, pool) = check_src_full(&source);
+        let flow = Flow::build(&tirs[0], &pool);
+
+        READ_ANALYSIS_VISITS.set(0);
+        let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &pool);
+        assert_eq!(analysis.pending().count(), 0, "the final read is reachable");
+        let visits = READ_ANALYSIS_VISITS.get();
+        assert!(
+            visits <= 4 * flow.blocks.len(),
+            "{visits} read-analysis visits for {} blocks",
+            flow.blocks.len()
+        );
+    }
+
+    fn assert_independent_assignment_read_work(separate_read_block: bool) {
+        use std::fmt::Write as _;
+        let mut source = String::from("fn noop():\n\treturn\nfn run(flag: bool):\n");
+        for _ in 0..128 {
+            source.push_str("\tif flag:\n\t\tnoop()\n");
+        }
+        for index in 0..128 {
+            writeln!(source, "\tmut x{index} = 0\n\tx{index} = 1").unwrap();
+        }
+        if separate_read_block {
+            source.push_str("\tif flag:\n\t\tnoop()\n");
+        }
+        for index in 0..128 {
+            writeln!(source, "\tprint(x{index})").unwrap();
+        }
+        let (_, _, tirs, pool) = check_src_full(&source);
+        let tir = tirs.iter().find(|tir| pool.str(tir.name) == "run").unwrap();
+        let flow = Flow::build(tir, &pool);
+
+        READ_ANALYSIS_VISITS.set(0);
+        let analysis = DeadStoreAnalysis::analyze(tir, &flow, &pool);
+        assert_eq!(analysis.pending().count(), 0);
+        let visits = READ_ANALYSIS_VISITS.get();
+        assert!(
+            visits <= 4 * flow.blocks.len(),
+            "{visits} read-analysis visits for {} blocks",
+            flow.blocks.len()
+        );
+    }
+
+    #[test]
+    fn independent_assignments_use_same_block_reads() {
+        assert_independent_assignment_read_work(false);
+    }
+
+    #[test]
+    fn independent_assignments_stop_before_the_shared_prefix() {
+        assert_independent_assignment_read_work(true);
+    }
 
     #[test]
     fn unreachable_blocks_have_no_dominators() {

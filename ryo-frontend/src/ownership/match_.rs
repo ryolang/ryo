@@ -141,7 +141,6 @@ pub(crate) fn analyze_match_switch(
         // their owner tokens — arm-local. Copy binds need no owner.
         let mut arm_binds: Vec<(TirRef, PlaceId)> = Vec::new();
         for b in arm.bindings() {
-            own.binding_of_name.insert(b.name, match_inst);
             if w.pool.is_copy(b.ty) {
                 continue;
             }
@@ -205,6 +204,7 @@ pub(crate) fn analyze_match_switch(
                     block: arm_blocks[arm_index],
                 },
                 target: scrutinee,
+                binding: None,
                 span: w.tir.span(scrutinee),
             });
         }
@@ -283,6 +283,7 @@ pub(crate) fn analyze_match_switch(
                     sidecar.drops.push(DropOp {
                         position,
                         target: *token_ref,
+                        binding: None,
                         span,
                     });
                 }
@@ -340,6 +341,7 @@ pub(crate) fn analyze_match_switch(
                     sidecar.drops.push(DropOp {
                         position: DropPosition::PreTerminator { block },
                         target,
+                        binding: None,
                         span: owner.span(w.flow, w.tir),
                     });
                 }
@@ -628,6 +630,7 @@ fn schedule_arm_divergence_frees(
                 sidecar.drops.push(DropOp {
                     position: DropPosition::AfterStep { inst: after },
                     target: owner.tirref(flow),
+                    binding: None,
                     span: owner.span(flow, tir),
                 });
             }

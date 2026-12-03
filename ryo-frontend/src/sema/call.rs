@@ -225,6 +225,8 @@ pub(crate) fn finish_call(
     // conversion inst (M8.4 §3.4), so the call is built from this
     // copy rather than the incoming slice.
     let mut converted: Vec<TirRef> = arg_tirs.to_vec();
+    let errors_before = sema.sink.error_count();
+    let mut has_error_arg = false;
 
     if view.args.len() != expected.len() {
         // arity must match the signature — no variadic parameters (spec §6.1.2)
@@ -311,6 +313,7 @@ pub(crate) fn finish_call(
                 *arg_tir
             };
             let actual = fcx.builder.ty_of(arg_tir);
+            has_error_arg |= sema.pool.is_error(actual);
             if !sema.pool.compatible(actual, exp_ty) {
                 sema.sink.emit(with_struct_shape_notes(
                     Diag::error(
@@ -328,6 +331,17 @@ pub(crate) fn finish_call(
                     exp_ty,
                     actual,
                 ));
+            }
+
+            if modes[idx] == ParamMode::Move && sema.pool.is_view(actual) {
+                sema.sink.emit(
+                    Diag::error(
+                        span,
+                        DiagCode::ViewEscape,
+                        "cannot pass a slice to a `move` parameter",
+                    )
+                    .with_help("slices are non-escaping; pass by default (borrow), or take an owned `str` parameter"),
+                );
             }
 
             // --- M8.3: `&`/`inout` agreement + mutable-lvalue validation ---
@@ -374,6 +388,9 @@ pub(crate) fn finish_call(
             }
         }
     }
+    if has_error_arg || sema.sink.error_count() != errors_before {
+        return fcx.builder.unreachable(sema.pool.error_type(), span);
+    }
     let call = fcx
         .builder
         .call(callee, name_id, &converted, &modes, return_type, span);
@@ -401,10 +418,8 @@ pub(crate) fn borrow_target_reason(
             InstData::FieldAccess { object, .. } => root = object,
             InstData::Var(name) => {
                 return match scope.lookup_full(name) {
-                    Some((_, true)) => None, // mutable binding (mut local or inout param)
-                    Some((_, false)) => {
-                        Some(format!("`{}` is not declared `mut`", sema.pool.str(name)))
-                    }
+                    Some(binding) if binding.mutable => None,
+                    Some(_) => Some(format!("`{}` is not declared `mut`", sema.pool.str(name))),
                     None => Some(format!("`{}` is not defined", sema.pool.str(name))),
                 };
             }

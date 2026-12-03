@@ -109,9 +109,7 @@ fn validator_accepts_loop_body_frees() {
     let src =
         "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = \"x\"\n\t\tprint(s)\n\t\ti = i + 1\n";
     let (diags, mut sidecar, tirs, pool) = check_src_full(src);
-    assert_eq!(diags.len(), 1, "got {diags:?}");
-    assert_eq!(diags[0].code, DiagCode::DeadStore);
-    assert_eq!(diags[0].message, "value `i` is declared but never used");
+    assert!(diags.is_empty(), "got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
     let flow = build_flow(&tirs[0], &pool);
     let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
@@ -140,6 +138,7 @@ fn validator_rejects_drop_in_nonexistent_block() {
             block: ryo_core::flow::BlockId(999),
         },
         target: real.target,
+        binding: None,
         span: real.span,
     });
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
@@ -173,6 +172,7 @@ fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
     sc.drops.push(ryo_core::flow::DropOp {
         position: ryo_core::flow::DropPosition::BlockStart { block: flow.entry },
         target: sc.drops[0].target,
+        binding: None,
         span: tirs[0].span(if_stmt),
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -226,11 +226,13 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
     sc.drops.push(DropOp {
         position: pos,
         target: r1,
+        binding: None,
         span,
     });
     sc.drops.push(DropOp {
         position: pos,
         target: r2,
+        binding: None,
         span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -242,13 +244,11 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
     );
 }
 
-/// Positive pin (duplicates): the ownership pass's deliberate
-/// double-anchor (consumer + return epilogue naming the SAME target at
-/// the SAME position) is deduped by codegen's per-bucket `freed_targets`
-/// check — `codegen/frees.rs` documents it as a no-op by design, so the
-/// validator must accept it. Fixture: an unconsumed move param — the
-/// param policy Free and the return epilogue both anchor after the
-/// return statement.
+/// Positive pin (duplicates): a same-target double-anchor is deduped by
+/// codegen's per-bucket `freed_targets` check — `codegen/frees.rs`
+/// documents it as a no-op by design, so the validator must accept it.
+/// Inject the pair explicitly; the production scheduler need not emit
+/// redundant drops for this validator contract to hold.
 #[test]
 fn validator_accepts_same_target_double_anchor_by_design() {
     use ryo_core::span::Span;
@@ -262,6 +262,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
     let mut tb = TirBuilder::new(
         consume,
         vec![TirParam {
+            id: ryo_core::tir::BindingId::from_index(0),
             name: s_name,
             ty: str_ty,
             mode: ParamMode::Move,
@@ -283,9 +284,13 @@ fn validator_accepts_same_target_double_anchor_by_design() {
     assert_eq!(diags.len(), 1, "got {diags:?}");
     assert_eq!(diags[0].code, DiagCode::DeadStore);
     assert_eq!(diags[0].message, "value `s` is declared but never used");
-    let sc = take_function_sidecar(&mut sidecar, 0);
-    // The fixture's whole point: the schedule really does contain the
-    // same-target same-position pair.
+    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let param_drop = *sc
+        .drops
+        .iter()
+        .find(|drop| drop.target == ryo_core::tir::TirRef::param(0))
+        .expect("unconsumed move parameter cleanup");
+    sc.drops.push(param_drop);
     let anchors: Vec<_> = sc
         .drops
         .iter()
@@ -651,17 +656,14 @@ fn run_path_checks(
 
 /// Negative pin: cleanup removed from one branch while the
 /// sibling branch retains its drop. `mut s = "a"; if true: s = "b"` —
-/// the pre-branch buffer's fall-through-path drop (a BlockStart
-/// conditional dead drop) is removed: the fall-through path leaks with
-/// no escape.
+/// removing the fall-through drop leaks the pre-branch buffer.
 #[test]
 fn path_coverage_flags_branch_cleanup_removed() {
     let src = "fn main():\n\tmut s = \"a\"\n\tif s.len() > 0:\n\t\ts = \"b\"\n";
     let (tirs, pool, _main, flow, own, mut sc) = path_check_harness(src, "main");
-    // Remove the BlockStart conditional dead drop (the sibling branch's
-    // fall-through cleanup); keep everything else.
+    // Remove the fall-through release and keep the replacement's release.
     sc.drops
-        .retain(|d| !matches!(d.position, DropPosition::BlockStart { .. }));
+        .retain(|d| !matches!(d.position, DropPosition::PreTerminator { .. }));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_path_checks(&tirs, &pool, &flow, &own, &sc, true);
     }));
@@ -719,6 +721,7 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
     sc.drops.push(DropOp {
         position: DropPosition::BlockStart { block: join },
         target: last_use.target,
+        binding: None,
         span: last_use.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -917,9 +920,8 @@ fn path_checks_accept_sibling_arm_drops() {
     run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
 }
 
-/// Positive pin: the designed same-target double-anchor (consumer +
-/// return epilogue at the same position) is not flagged by the path
-/// checks.
+/// Positive pin: an injected same-target double-anchor is not flagged
+/// by the path checks.
 #[test]
 fn path_checks_accept_by_design_double_anchor() {
     use ryo_core::span::Span;
@@ -933,6 +935,7 @@ fn path_checks_accept_by_design_double_anchor() {
     let mut tb = TirBuilder::new(
         consume,
         vec![TirParam {
+            id: ryo_core::tir::BindingId::from_index(0),
             name: s_name,
             ty: str_ty,
             mode: ParamMode::Move,
@@ -951,7 +954,13 @@ fn path_checks_accept_by_design_double_anchor() {
     assert_eq!(diags[0].code, DiagCode::DeadStore);
     assert_eq!(diags[0].message, "value `s` is declared but never used");
     let own = cv::take_test_ownership(tir.name).expect("captured ownership");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let param_drop = *sc
+        .drops
+        .iter()
+        .find(|drop| drop.target == ryo_core::tir::TirRef::param(0))
+        .expect("unconsumed move parameter cleanup");
+    sc.drops.push(param_drop);
     let flow = build_flow(&tir, &pool);
     run_path_checks(std::slice::from_ref(&tir), &pool, &flow, &own, &sc, false);
 }
@@ -1023,6 +1032,7 @@ fn view_protection_flags_release_before_view_use() {
             block: view_read_block,
         },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1234,7 +1244,7 @@ fn view_base_coverage_flags_sibling_dead_drop_removed() {
     let (_t, _p, _m, flow, own, mut sc) = path_check_harness(src, "f");
     let before = sc.drops.len();
     sc.drops
-        .retain(|d| !matches!(d.position, DropPosition::BlockStart { .. }));
+        .retain(|d| !matches!(d.position, DropPosition::PreTerminator { .. }));
     assert!(
         sc.drops.len() < before,
         "the corruption must remove the fall-through dead drop"
@@ -1382,6 +1392,7 @@ fn view_protection_flags_release_before_next_iteration_use() {
     sc.drops.push(DropOp {
         position: DropPosition::PreTerminator { block: backedge },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     // The view-protection walk itself proves the UAF direction.
@@ -1423,6 +1434,7 @@ fn view_protection_flags_release_at_continue_before_next_use() {
             block: continue_block,
         },
         target: base_free.target,
+        binding: None,
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1553,6 +1565,7 @@ fn unreachable_events_create_no_false_obligations() {
     sc.drops.push(DropOp {
         position: DropPosition::PreTerminator { block: dead },
         target: parked.target,
+        binding: None,
         span: parked.span,
     });
     let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);

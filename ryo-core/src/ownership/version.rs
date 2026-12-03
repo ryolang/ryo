@@ -17,6 +17,7 @@ impl FunctionSidecar {
         for drop in &self.drops {
             drop.position.hash(&mut hash);
             drop.target.hash(&mut hash);
+            drop.binding.hash(&mut hash);
             drop.span.source.hash(&mut hash);
             (drop.span.start, drop.span.end).hash(&mut hash);
         }
@@ -48,11 +49,26 @@ impl FunctionSidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{BlockId, DropOp, DropPosition};
+    use crate::flow::{BlockId, DropOp, DropPosition, PlaceId};
     use crate::source::SourceId;
     use crate::span::Span;
     use crate::tir::TirRef;
     use crate::types::StringId;
+
+    #[test]
+    fn changing_a_drop_binding_invalidates_published_cleanup() {
+        let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
+        sidecar.drops.push(DropOp {
+            position: DropPosition::PreTerminator { block: BlockId(0) },
+            target: TirRef::from_raw(1),
+            binding: Some(PlaceId(0)),
+            span: Span::EMPTY,
+        });
+        sidecar.seal();
+        assert!(sidecar.require_unchanged().is_ok());
+        sidecar.drops[0].binding = Some(PlaceId(1));
+        assert!(sidecar.require_unchanged().is_err());
+    }
 
     #[test]
     fn source_identity_changes_cleanup_representation_stamp() {
@@ -60,6 +76,7 @@ mod tests {
         sidecar.drops.push(DropOp {
             position: DropPosition::BlockStart { block: BlockId(0) },
             target: TirRef::from_raw(1),
+            binding: None,
             span: Span::in_source(SourceId::from_raw_parts(1, 0), 0, 1),
         });
         let first = sidecar.representation_stamp();

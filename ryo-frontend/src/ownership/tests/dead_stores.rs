@@ -1,5 +1,6 @@
 use super::super::*;
 use super::common::*;
+use ryo_core::flow::DropPosition;
 
 #[test]
 fn nested_control_dead_store_pass_uses_binding_generations() {
@@ -308,4 +309,103 @@ fn dead_terminal_does_not_replace_live_dead_store_diagnostic() {
         })
         .expect("dead-store diagnostic");
     assert_eq!(dead.span, tirs[0].span(decl), "diagnostics: {diags:?}");
+}
+
+#[test]
+fn revisit_read_uses_return_epilogue_instead_of_in_body_drop() {
+    let src = concat!(
+        "fn run(stop: bool):\n",
+        "\tmut value = \"initial_012345678901234567890123456789\" + \"!\"\n",
+        "\tmut i = 0\n",
+        "\twhile i < 2:\n",
+        "\t\tprint(value)\n",
+        "\t\tvalue = \"replacement_012345678901234567890123456789\" + \"?\"\n",
+        "\t\tif stop:\n",
+        "\t\t\treturn\n",
+        "\t\ti += 1\n",
+        "\n",
+        "fn main():\n",
+        "\trun(false)\n",
+        "\trun(true)\n",
+    );
+    let (_diags, mut sidecar, tirs, _pool) = check_src_full(src);
+    let assignment = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tirs[0].inst(r).tag == TirTag::Assign)
+        .expect("loop assignment");
+    let return_stmt = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tirs[0].inst(r).tag == TirTag::ReturnVoid)
+        .expect("early return");
+    let loop_stmt = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tirs[0].inst(r).tag == TirTag::WhileLoop)
+        .expect("loop");
+    let replacement = tirs[0].assign_view(assignment).value;
+    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    assert!(
+        !sidecar.drops.iter().any(|drop| {
+            drop.target == replacement
+                && matches!(drop.position, DropPosition::AfterStep { inst } if inst == assignment)
+        }),
+        "a revisit value must remain alive for the next iteration: {sidecar:?}"
+    );
+    assert!(
+        sidecar.drops.iter().any(|drop| {
+            drop.target == replacement
+                && matches!(drop.position, DropPosition::AfterStep { inst } if inst == loop_stmt)
+        }),
+        "continuing iterations must release at loop exit: {sidecar:?}"
+    );
+    assert!(
+        sidecar.drops.iter().any(|drop| {
+            drop.target == replacement
+                && matches!(drop.position, DropPosition::AfterStep { inst } if inst == return_stmt)
+        }),
+        "the return path must release through its epilogue: {sidecar:?}"
+    );
+}
+
+// The debug proof rejects this fixture in both revisions; pin the generated schedule in release.
+#[cfg(not(debug_assertions))]
+#[test]
+fn revisit_merge_preserves_last_cleanup_generation() {
+    let src = concat!(
+        "fn run(flag: bool):\n",
+        "\tmut value = \"seed_012345678901234567890123456789\" + \"!\"\n",
+        "\tif flag:\n",
+        "\t\tmut i = 0\n",
+        "\t\twhile i < 2:\n",
+        "\t\t\tvalue = match i:\n",
+        "\t\t\t\t0: \"first_012345678901234567890123456789\" + \"a\"\n",
+        "\t\t\t\t_: \"first_012345678901234567890123456789\" + \"b\"\n",
+        "\t\t\tbreak\n",
+        "\t\t\ti += 1\n",
+        "\telse:\n",
+        "\t\tmut j = 0\n",
+        "\t\twhile j < 2:\n",
+        "\t\t\tprint(value)\n",
+        "\t\t\tvalue = match j:\n",
+        "\t\t\t\t0: \"second_012345678901234567890123456789\" + \"a\"\n",
+        "\t\t\t\t_: \"second_012345678901234567890123456789\" + \"b\"\n",
+        "\t\t\tj += 1\n",
+        "\n",
+        "fn main():\n",
+        "\trun(true)\n",
+        "\trun(false)\n",
+    );
+    let (_diags, _sidecar, tirs, _pool) = check_src_full(src);
+    let assignments: Vec<_> = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&r| tirs[0].inst(r).tag == TirTag::Assign)
+        .collect();
+    assert_eq!(assignments.len(), 2);
+    let flow = Flow::build(&tirs[0], &_pool);
+    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &_pool);
+    let pending: Vec<_> = analysis.pending().map(|(_, entry)| entry).collect();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(
+        pending[0].2, assignments[1],
+        "cleanup must retain the last surviving generation, independently of diagnostics"
+    );
 }

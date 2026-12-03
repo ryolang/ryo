@@ -97,7 +97,7 @@ fn conditional_enum_reassign_schedules_fallthrough_drop() {
     // (c, reassign shape) `mut o = ...; if c: o = Opt.Empty` with `o`
     // never read after: the taken arm drops the pre-reassign buffer via
     // `free_on_reassign`; the NOT-taken path must free it too — via an
-    // arm-gated block-start dead drop for the pre-branch owner.
+    // arm-gated arm-exit drop for the pre-branch owner.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\tmut o = Opt.Some(\"alice\")\n\tc = true\n\tif c:\n\t\to = Opt.Empty\n";
     let (diags, mut sidecar, _tirs, _pool) = check_src_full(src);
     assert!(
@@ -107,19 +107,12 @@ fn conditional_enum_reassign_schedules_fallthrough_drop() {
         "no errors expected; got {diags:?}"
     );
     let f = take_function_sidecar(&mut sidecar, 0);
-    let block_start = block_start_drops(&f);
+    let arm_exit = pre_terminator_drops(&f);
     assert_eq!(
-        block_start.len(),
+        arm_exit.len(),
         1,
-        "expected one block-start dead drop for the pre-branch enum owner; got {:?}",
+        "expected one arm-exit drop for the pre-branch enum owner; got {:?}",
         f.drops
-    );
-    assert!(
-        matches!(
-            block_start[0].position,
-            ryo_core::flow::DropPosition::BlockStart { .. }
-        ),
-        "the drop must fire at an untouched arm block (the fall-through)"
     );
 }
 
@@ -215,7 +208,7 @@ fn outer() -> (A | B)!str:
     let local_init = refs()
         .find(|&r| {
             outer.inst(r).tag == ryo_core::tir::TirTag::VarDecl
-                && pool.str(outer.var_decl_view(r).name) == "local"
+                && pool.str(outer.binding_name(outer.var_decl_view(r).id)) == "local"
         })
         .map(|r| outer.var_decl_view(r).initializer)
         .expect("local initializer");

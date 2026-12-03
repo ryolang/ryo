@@ -69,6 +69,235 @@ fn inout_aliasing_same_owner_rejected() {
 }
 
 #[test]
+fn invalid_inout_arguments_report_source_errors() {
+    let temp_dir = TempDir::new().expect("temp");
+    let cases = [
+        ("bump(1)", "`inout` parameter 1 requires `&`"),
+        ("bump(&missing)", "undefined variable: 'missing'"),
+        ("value = 1\n\tbump(&value)", "`value` is not declared `mut`"),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let name = format!("invalid_inout_{index}.ryo");
+        let code = format!("fn bump(inout x: int):\n\tx += 1\nfn main():\n\t{body}\n");
+        let file = create_test_file(temp_dir.path(), &name, &code);
+        let output = run_ryo_command(&["run", &name], &file).expect("run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{body} must fail");
+        assert!(stderr.contains(expected), "{body}: {stderr}");
+        assert!(
+            !stderr.contains("internal compiler error"),
+            "{body}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn shadow_only_arm_keeps_outer_cleanup_when_sibling_reassigns() {
+    let source = r#"fn choose(a: bool, b: bool):
+	mut value = "outer_012345678901234567890123456789" + "!"
+	if a:
+		mut value = "inner_012345678901234567890123456789" + "?"
+		print(value)
+	elif b:
+		value = "replacement_012345678901234567890123456789" + "?"
+	print("done")
+fn main():
+	choose(true, false)
+	choose(false, true)
+	choose(false, false)
+"#;
+    assert_ryo_output(
+        "shadow_only_arm.ryo",
+        source,
+        "inner_012345678901234567890123456789?donedonedone",
+    );
+}
+
+#[test]
+fn outer_cleanup_follows_last_read_before_shadowing() {
+    let source = r#"fn choose(a: bool, b: bool):
+	mut value = "outer_012345678901234567890123456789" + "!"
+	if a:
+		print(value)
+		mut value = "inner_012345678901234567890123456789" + "?"
+		print(value)
+	elif b:
+		value = "replacement_012345678901234567890123456789" + "?"
+	print("done")
+fn main():
+	choose(true, false)
+	choose(false, true)
+	choose(false, false)
+"#;
+    assert_ryo_output(
+        "read_before_shadow.ryo",
+        source,
+        "outer_012345678901234567890123456789!inner_012345678901234567890123456789?donedonedone",
+    );
+}
+
+#[test]
+fn nested_reseat_before_return_keeps_cleanup_on_other_paths() {
+    let source = r#"fn choose(a: bool, b: bool):
+	mut value = "outer_012345678901234567890123456789" + "!"
+	if a:
+		if b:
+			value = "inner_012345678901234567890123456789" + "?"
+			return
+		print("then")
+	elif b:
+		value = "replacement_012345678901234567890123456789" + "?"
+	print("done")
+fn main():
+	choose(true, true)
+	choose(true, false)
+	choose(false, true)
+	choose(false, false)
+"#;
+    assert_ryo_output("nested_reseat_return.ryo", source, "thendonedonedone");
+}
+
+#[test]
+fn read_in_nested_sibling_arm_does_not_keep_replacement_live() {
+    let source = r#"fn choose(a: bool, b: bool):
+	mut value = "outer_012345678901234567890123456789" + "!"
+	if a:
+		if b:
+			value = "inner_012345678901234567890123456789" + "?"
+		else:
+			print(value)
+	elif b:
+		value = "replacement_012345678901234567890123456789" + "?"
+	print("done")
+fn main():
+	choose(true, true)
+	choose(true, false)
+	choose(false, true)
+	choose(false, false)
+"#;
+    assert_ryo_output(
+        "nested_sibling_read.ryo",
+        source,
+        "doneouter_012345678901234567890123456789!donedonedone",
+    );
+}
+
+#[test]
+fn loop_backedge_read_preserves_heap_cleanup() {
+    let source = r#"fn run(flag: bool):
+	mut value = "initial_012345678901234567890123456789" + "!"
+	if flag:
+		mut i = 0
+		while i < 2:
+			print(value)
+			value = "replacement_012345678901234567890123456789" + "?"
+			i += 1
+	else:
+		print(value)
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_backedge.ryo", source);
+    let output = run_ryo_command(&["run", "loop_backedge.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("W0001"), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "initial_012345678901234567890123456789!replacement_012345678901234567890123456789?initial_012345678901234567890123456789!",
+    );
+}
+
+#[test]
+fn loop_revisit_value_survives_continue_and_return() {
+    let source = r#"fn run(flag: bool, stop: bool):
+	mut value = "initial_012345678901234567890123456789" + "!"
+	if flag:
+		mut i = 0
+		while i < 2:
+			print(value)
+			value = "replacement_012345678901234567890123456789" + "?"
+			if stop:
+				return
+			i += 1
+	else:
+		print(value)
+
+fn main():
+	run(true, false)
+	run(true, true)
+	run(false, false)
+"#;
+    assert_ryo_output(
+        "loop_revisit_return.ryo",
+        source,
+        "initial_012345678901234567890123456789!replacement_012345678901234567890123456789?initial_012345678901234567890123456789!initial_012345678901234567890123456789!",
+    );
+}
+
+#[test]
+fn unread_break_assignment_is_not_hidden_by_revisit_read() {
+    let source = r#"fn run(flag: bool):
+	mut x = 0
+	mut i = 0
+	while i < 2:
+		if flag:
+			x = 1
+			break
+		else:
+			print(x)
+			x = 2
+		i += 1
+
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_revisit_break.ryo", source);
+    let output = run_ryo_command(&["run", "loop_revisit_break.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("W0001").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("loop_revisit_break.ryo:6:"),
+        "warning must identify the unread `x = 1` assignment: {stderr}"
+    );
+}
+
+#[test]
+fn unread_assignment_after_revisit_read_is_not_hidden() {
+    let source = r#"fn run(flag: bool):
+	mut x = 0
+	mut i = 0
+	while i < 2:
+		if flag:
+			print(x)
+			x = 2
+		else:
+			x = 1
+			break
+		i += 1
+
+fn main():
+	run(true)
+	run(false)
+"#;
+    let temp = TempDir::new().expect("temp");
+    let file = create_test_file(temp.path(), "loop_revisit_break_after.ryo", source);
+    let output = run_ryo_command(&["run", "loop_revisit_break_after.ryo"], &file).expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("W0001").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("loop_revisit_break_after.ryo:9:"),
+        "warning must identify the unread `x = 1` assignment: {stderr}"
+    );
+}
+
+#[test]
 fn inout_aliasing_distinct_owners_ok() {
     // M8.3b Rule 7: swap(&a, &b) with distinct owners compiles and the
     // write-back ABI actually swaps the values.
