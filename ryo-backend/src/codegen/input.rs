@@ -17,6 +17,44 @@ pub(crate) fn no_unreachable_in(tirs: &[Tir]) -> bool {
     true
 }
 
+fn call_payloads_decodable(tir: &Tir, pool: &ryo_core::types::InternPool) -> bool {
+    tir.instructions
+        .iter()
+        .skip(1)
+        .filter(|inst| inst.tag == TirTag::Call)
+        .all(|inst| {
+            let ryo_core::tir::TirData::Extra(range) = inst.data else {
+                return false;
+            };
+            let Some(words) = tir.extra.get(range.as_range()) else {
+                return false;
+            };
+            let Some(&argc) = words.get(3) else {
+                return false;
+            };
+            let argc = argc as usize;
+            let Some(expected_len) = argc
+                .checked_mul(2)
+                .and_then(|payload| payload.checked_add(4))
+            else {
+                return false;
+            };
+            if words.len() != expected_len {
+                return false;
+            }
+            let name = ryo_core::types::StringId::from_raw(words[2]);
+            if (name.raw() as usize) >= pool.string_count()
+                || std::str::from_utf8(pool.bytes_payload(name)).is_err()
+            {
+                return false;
+            }
+            let (args, modes) = words[4..].split_at(argc);
+            args.iter()
+                .all(|arg| *arg != 0 && (*arg as usize) < tir.instructions.len())
+                && modes.iter().all(|mode| *mode <= 2)
+        })
+}
+
 /// Release builds enforce association and supported transitions too.
 pub(super) fn require_backend_input<'a>(
     tirs: &'a [Tir],
@@ -39,6 +77,22 @@ pub(super) fn require_backend_input<'a>(
         flow.require_layout(pool)?;
         tir.require_bindings()
             .map_err(|error| format!("backend binding validation: {error}"))?;
+        if let Err(error) = flow.require_bindings(tir, pool) {
+            // Rebuild only decodable bodies on this error path to expose lexical
+            // scope violations; valid inputs pay no second Flow construction.
+            let error = if call_payloads_decodable(tir, pool) {
+                match ryo_core::flow::Flow::try_build(tir, pool) {
+                    Err(scope_error) => scope_error,
+                    Ok(_) => error,
+                }
+            } else {
+                error
+            };
+            return Err(format!("backend binding validation: {error}"));
+        }
+        if !call_payloads_decodable(tir, pool) {
+            return Err("backend binding validation: malformed call payload".into());
+        }
         for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
             if inst.tag != TirTag::Call {
                 continue;
@@ -54,16 +108,6 @@ pub(super) fn require_backend_input<'a>(
                     "direct call to {callee:?} conflicts with backend runtime dispatch"
                 ));
             }
-        }
-        if let Err(error) = flow.require_bindings(tir, pool) {
-            // A malformed TIR body cannot have a matching published Flow.
-            // Rebuild only on this error path to expose lexical scope
-            // violations; valid inputs pay no second Flow construction.
-            let error = match ryo_core::flow::Flow::try_build(tir, pool) {
-                Err(scope_error) => scope_error,
-                Ok(_) => error,
-            };
-            return Err(format!("backend binding validation: {error}"));
         }
         cleanup.require_flow(tir, flow)?;
         if cleanup

@@ -198,6 +198,27 @@ fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
 }
 
 #[test]
+fn backend_rejects_stale_call_payload_before_decoding() {
+    let (mut tirs, flows, pool, sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let call = tirs[0]
+        .instructions
+        .iter_mut()
+        .find(|inst| inst.tag == ryo_core::tir::TirTag::Call)
+        .expect("call instruction");
+    match &mut call.data {
+        ryo_core::tir::TirData::Extra(range) => range.offset = u32::MAX,
+        _ => unreachable!("calls carry an extra range"),
+    }
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("a stale call payload must fail validation without being decoded");
+    assert!(error.contains("backend binding validation"), "{error}");
+    assert!(error.contains("different typed body"), "{error}");
+}
+
+#[test]
 fn declaration_errors_use_compatibility_names() {
     let src = "fn first() -> int:\n\treturn 1\n\nfn second(n: int) -> int:\n\treturn n\n\nfn main():\n\tprint(first())\n";
     let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
