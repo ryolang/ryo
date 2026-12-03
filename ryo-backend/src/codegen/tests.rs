@@ -154,6 +154,50 @@ fn same_named_declarations_emit_distinct_symbols_and_calls() {
 }
 
 #[test]
+fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
+    let src = "fn emit(text: str):\n\tprint(text)\n\nfn main():\n\temit(\"user\")\n";
+    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    let emit = tirs[0].decl;
+    let print = pool.intern_str("print");
+    tirs[0].name = print;
+    let mut renamed_call = false;
+    for index in 1..tirs[1].instructions.len() {
+        let r = ryo_core::tir::TirRef::from_raw(u32::try_from(index).unwrap());
+        if tirs[1].inst(r).tag == ryo_core::tir::TirTag::Call
+            && tirs[1].call_view(r).callee == Some(emit)
+        {
+            let range = match tirs[1].inst(r).data {
+                ryo_core::tir::TirData::Extra(range) => range,
+                _ => unreachable!("calls carry an extra range"),
+            };
+            tirs[1].extra[range.offset as usize + 2] = print.raw();
+            renamed_call = true;
+            break;
+        }
+    }
+    assert!(
+        renamed_call,
+        "the fixture must retain its resolved callee ID"
+    );
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("a resolved user call must not be intercepted by runtime name dispatch");
+    assert!(
+        error.contains("conflicts with backend runtime dispatch"),
+        "{error}"
+    );
+}
+
+#[test]
 fn declaration_errors_use_compatibility_names() {
     let src = "fn first() -> int:\n\treturn 1\n\nfn second(n: int) -> int:\n\treturn n\n\nfn main():\n\tprint(first())\n";
     let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);

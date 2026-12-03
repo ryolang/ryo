@@ -39,6 +39,22 @@ pub(super) fn require_backend_input<'a>(
         flow.require_layout(pool)?;
         tir.require_bindings()
             .map_err(|error| format!("backend binding validation: {error}"))?;
+        for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
+            if inst.tag != TirTag::Call {
+                continue;
+            }
+            let r = ryo_core::tir::TirRef::from_raw(
+                u32::try_from(index).expect("TIR instruction index exceeds u32"),
+            );
+            let call = tir.call_view(r);
+            if let Some(callee) = call.callee
+                && ryo_core::builtins::is_runtime_callee(call.name, pool)
+            {
+                return Err(format!(
+                    "direct call to {callee:?} conflicts with backend runtime dispatch"
+                ));
+            }
+        }
         if let Err(error) = flow.require_bindings(tir, pool) {
             // A malformed TIR body cannot have a matching published Flow.
             // Rebuild only on this error path to expose lexical scope

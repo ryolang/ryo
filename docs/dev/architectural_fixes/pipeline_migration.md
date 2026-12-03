@@ -249,8 +249,8 @@ Backend scalar, fat, view, struct, range, and `inout` slot tables use dense `Bin
 from the current TIR binding table. Free-target tables carry `BindingId` labels from Flow places in
 dense arrays sized from current TIR instruction or parameter metadata. Cleanup resolves releases
 through Flow places and binding identities rather than active names. Required join restoration for
-scoped slots and range facts remains. Direct backend input validation repeats TIR/Flow binding and
-artifact checks before Cranelift emission.
+scoped slots and range facts remains. Direct backend input validation repeats TIR/Flow binding,
+artifact, and direct-call/runtime-dispatch checks before Cranelift emission.
 
 The concrete loop-carried declaration-rank scan is keyed by `BindingId`. The broader ownership-pass
 split remains I-287. This body-local slice does not complete I-286 self-contained Flow.
