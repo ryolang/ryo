@@ -228,7 +228,6 @@ impl CleanupProgram {
             flow.require_bindings(tir, pool)?;
         }
         let mut body_ids = std::collections::HashSet::with_capacity(self.built.tirs.len());
-        let mut body_names = std::collections::HashSet::with_capacity(self.built.tirs.len());
         for tir in &self.built.tirs {
             require_current_declaration(context, pool, tir.decl, tir.name)?;
             let declaration = context
@@ -241,13 +240,9 @@ impl CleanupProgram {
                     tir.decl
                 ));
             }
-            if !body_names.insert(tir.name) {
-                return Err(format!(
-                    "duplicate backend name for declaration {:?}",
-                    tir.decl
-                ));
+            if !body_ids.insert(tir.decl) {
+                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
             }
-            body_ids.insert(tir.decl);
         }
         for tir in &self.built.tirs {
             for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
@@ -802,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_rejects_duplicate_symbol_names() {
+    fn backend_accepts_same_named_declarations_with_distinct_ids() {
         let mut pool = InternPool::new();
         let mut context = CompilationContext::new();
         let declarations = register_declarations(&mut context, &mut pool, &["main", "main"]);
@@ -814,10 +809,28 @@ mod tests {
             .analyze(&pool, &mut DiagSink::new())
             .expect("compatible artifacts");
 
+        let _ready = analyzed
+            .require_backend_transition(&context, &pool)
+            .expect("declaration identity, not source spelling, disambiguates backend bodies");
+    }
+
+    #[test]
+    fn backend_rejects_duplicate_declaration_ids() {
+        let mut pool = InternPool::new();
+        let mut context = CompilationContext::new();
+        let declarations = register_declarations(&mut context, &mut pool, &["main"]);
+        let tirs = vec![
+            body_with_decl(&context, &mut pool, declarations[0]),
+            body_with_decl(&context, &mut pool, declarations[0]),
+        ];
+        let analyzed = BuiltProgram::build(tirs, &pool)
+            .analyze(&pool, &mut DiagSink::new())
+            .expect("compatible artifacts");
+
         let error = analyzed
             .require_backend_transition(&context, &pool)
-            .expect_err("name-based backend symbols must be unambiguous");
-        assert!(error.contains("duplicate backend name"), "{error}");
+            .expect_err("one declaration identity cannot have two backend bodies");
+        assert!(error.contains("duplicate backend declaration"), "{error}");
     }
 
     #[test]

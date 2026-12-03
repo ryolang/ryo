@@ -28,12 +28,12 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     pub(super) int_type: types::Type,
     pub(super) pool: &'a InternPool,
     pub(super) tir: &'a Tir,
-    /// Whether the function being lowered is `main`, resolved by
-    /// `compile_function` from [`CodegenNameIds`]. The ReturnVoid arm
-    /// needs it to emit the C ABI's int-0 return.
+    /// Whether the function being lowered is the selected hosted entry,
+    /// as recorded by its lowered ABI. The ReturnVoid arm needs it to
+    /// emit the C ABI's int-0 return.
     pub(super) is_main: bool,
     /// Whether the function being lowered was compiled with
-    /// `CallConv::Tail`: its name was in `Codegen`'s
+    /// `CallConv::Tail`: its declaration ID was in `Codegen`'s
     /// `tail_candidates` when `lower_abi` ran. `return_call` is
     /// only legal from a `tail`-convention function, so the tail path
     /// consults this before attempting one.
@@ -346,7 +346,7 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// SCC ids of the recursive functions (`Codegen::recursive_sccs`):
     /// a user call gets the stack-limit check iff caller and callee
     /// share an id (a call-graph cycle edge).
-    pub(super) recursive_sccs: &'a HashMap<StringId, u32>,
+    pub(super) recursive_sccs: &'a HashMap<ryo_core::declaration::DeclId, u32>,
     /// Block the last stack-limit check fell through into. The stack
     /// pointer is fixed for the whole function body, so a check that
     /// already ran earlier in the current block covers every later

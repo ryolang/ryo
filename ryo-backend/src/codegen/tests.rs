@@ -94,6 +94,205 @@ fn analyze_using_pool(
     (tirs, flows, sidecar, context)
 }
 
+#[test]
+fn same_named_declarations_emit_distinct_symbols_and_calls() {
+    let src = "fn main():\n\tassert(helper(2) == 42, \"helper result\")\n\nfn helper(n: int) -> int:\n\tif n == 0:\n\t\treturn 42\n\treturn helper(n - 1)\n";
+    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    assert_eq!(pool.str(tirs[0].name), "main");
+    let helper_decl = tirs[1].decl;
+    tirs[1].name = tirs[0].name;
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    for optimized in [true, false] {
+        let mut jit =
+            Codegen::new_jit_with_optimizations(optimized).expect("JIT codegen should initialize");
+        let (main, _) = jit
+            .compile(&tirs, &flows, &pool, &sidecar, false)
+            .expect("equal source names must not collide");
+        assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
+
+        let mut aot = Codegen::new_aot_with_optimizations(Triple::host(), optimized)
+            .expect("AOT codegen should initialize");
+        let (entry, _) = aot
+            .compile(&tirs, &flows, &pool, &sidecar, false)
+            .expect("AOT compilation should accept equal source names");
+        let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
+        let declarations = aot.module.declarations();
+        let entry_declaration = declarations.get_function_decl(entry);
+        assert_eq!(entry_declaration.name.as_deref(), Some("main"));
+        assert_eq!(entry_declaration.linkage, Linkage::Export);
+        let helper_declaration = declarations
+            .get_functions()
+            .find(|(_, declaration)| declaration.name.as_deref() == Some(symbol.as_str()))
+            .expect("helper declaration")
+            .1;
+        assert_eq!(helper_declaration.linkage, Linkage::Local);
+        assert_ne!(entry_declaration.signature, helper_declaration.signature);
+        let exported_main = declarations
+            .get_functions()
+            .filter(|(_, declaration)| {
+                declaration.name.as_deref() == Some("main")
+                    && declaration.linkage == Linkage::Export
+            })
+            .count();
+        assert_eq!(exported_main, 1);
+
+        let object = aot.finish().expect("object emission should succeed");
+        assert!(
+            object
+                .windows(symbol.len())
+                .any(|window| window == symbol.as_bytes()),
+            "object must contain the declaration-derived helper symbol {symbol}"
+        );
+    }
+}
+
+#[test]
+fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
+    let src = "fn emit(text: str):\n\tprint(text)\n\nfn main():\n\temit(\"user\")\n";
+    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    let emit = tirs[0].decl;
+    let print = pool.intern_str("print");
+    tirs[0].name = print;
+    let mut renamed_call = false;
+    for index in 1..tirs[1].instructions.len() {
+        let r = ryo_core::tir::TirRef::from_raw(u32::try_from(index).unwrap());
+        if tirs[1].inst(r).tag == ryo_core::tir::TirTag::Call
+            && tirs[1].call_view(r).callee == Some(emit)
+        {
+            let range = match tirs[1].inst(r).data {
+                ryo_core::tir::TirData::Extra(range) => range,
+                _ => unreachable!("calls carry an extra range"),
+            };
+            tirs[1].extra[range.offset as usize + 2] = print.raw();
+            renamed_call = true;
+            break;
+        }
+    }
+    assert!(
+        renamed_call,
+        "the fixture must retain its resolved callee ID"
+    );
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("a resolved user call must not be intercepted by runtime name dispatch");
+    assert!(
+        error.contains("conflicts with backend runtime dispatch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn backend_rejects_stale_call_payload_before_decoding() {
+    let (mut tirs, flows, pool, sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let call = tirs[0]
+        .instructions
+        .iter_mut()
+        .find(|inst| inst.tag == ryo_core::tir::TirTag::Call)
+        .expect("call instruction");
+    match &mut call.data {
+        ryo_core::tir::TirData::Extra(range) => range.offset = u32::MAX,
+        _ => unreachable!("calls carry an extra range"),
+    }
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("a stale call payload must fail validation without being decoded");
+    assert!(error.contains("backend binding validation"), "{error}");
+    assert!(error.contains("different typed body"), "{error}");
+}
+
+#[test]
+fn declaration_errors_use_compatibility_names() {
+    let src = "fn first() -> int:\n\treturn 1\n\nfn second(n: int) -> int:\n\treturn n\n\nfn main():\n\tprint(first())\n";
+    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    tirs.truncate(2);
+    let helper = pool.intern_str("helper");
+    tirs[0].name = helper;
+    tirs[1].name = helper;
+
+    let mut foreign_context = ryo_core::compilation::CompilationContext::new();
+    let source = foreign_context.register_source("foreign.ryo".into(), "fn helper".into());
+    let mut uir = ryo_core::uir::Uir::new().with_layout_context(&pool);
+    uir.func_bodies.push(ryo_core::uir::FuncBody {
+        name: helper,
+        params: vec![],
+        return_type: None,
+        body: ryo_core::extra::ExtraRange { offset: 0, len: 0 },
+        span: ryo_core::span::Span::in_source(source, 0, 4),
+    });
+    let foreign = foreign_context.register_functions(&uir, &pool).unwrap()[0];
+    assert_eq!(tirs[0].decl.index(), foreign.index());
+    assert_ne!(tirs[0].decl, foreign);
+    tirs[1].decl = foreign;
+
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "ownership should succeed");
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .expect_err("incompatible signatures for one generated symbol must fail");
+    assert!(
+        error.starts_with("Failed to declare function 'helper':"),
+        "{error}"
+    );
+}
+
+#[test]
+fn backend_rejects_duplicate_declaration_ids() {
+    let (tirs, flows, pool, mut sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let tirs = vec![tirs[0].clone(), tirs[0].clone()];
+    let flows = vec![flows[0].clone(), flows[0].clone()];
+    sidecar.functions = vec![sidecar.functions[0].clone(), sidecar.functions[0].clone()];
+
+    let error = Codegen::new_jit()
+        .expect("JIT codegen should initialize")
+        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .expect_err("one declaration identity cannot have two backend bodies");
+    assert!(error.contains("duplicate declaration identity"), "{error}");
+}
+
+#[test]
+fn recursion_and_tail_metadata_use_declaration_identity() {
+    let src = "fn count_down(n: int) -> int:\n\tif n == 0:\n\t\treturn 0\n\treturn count_down(n - 1)\n\nfn main():\n\tassert(count_down(1) == 0, \"base case\")\n";
+    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    let recursive = tirs[0].decl;
+    let entry = tirs[1].decl;
+    assert_ne!(recursive, entry);
+    tirs[1].name = tirs[0].name;
+
+    let sccs = super::recursion::scan_recursive_sccs(&tirs);
+    assert!(sccs.contains_key(&recursive));
+    assert!(!sccs.contains_key(&entry));
+
+    let candidates = super::tail::scan_tail_call_candidates(&tirs, Some(entry));
+    assert!(candidates.contains(&recursive));
+    assert!(!candidates.contains(&entry));
+    assert_eq!(pool.str(tirs[0].name), pool.str(tirs[1].name));
+}
+
 /// (a) `EnumLit` emits an i32 tag store at offset 0 followed by
 /// field-wise payload stores at the pool-computed absolute offsets.
 /// The 16-byte `Rectangle` payload sits at offset 8 (natural alignment)

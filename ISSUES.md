@@ -965,6 +965,19 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
+### I-295 — Carry an explicit entry DeclId through backend compilation
+
+**Severity:** Correctness / Hygiene
+**Area:** codegen
+
+**Files:** ryo-backend/src/codegen/mod.rs:587; ryo-driver/src/pipeline/run.rs:65; ryo-driver/src/pipeline/build.rs:78; ryo-frontend/src/pipeline.rs:218
+
+**Summary:** Backend entry selection currently chooses the first TIR body whose compatibility name is main. Real source rejects duplicate function names, so this is limited to synthetic/raw artifacts today, but body order can select an unintended hosted entry and future modules make the ambiguity architectural.
+
+**Resolution:** Add an explicit optional entry DeclId to the backend compilation input and have drivers supply it through the validated frontend transition. Validate that an execution build has exactly one entry, that its declaration and body are present in the same context and batch, and that only that body receives the hosted main ABI and exported main symbol. Keep dump-only compilation entry-optional and emit local declaration-derived symbols for all other same-named bodies. State machine: absent entry for inspection, present and validated for execution, or rejected for missing, duplicate, foreign-context, or missing-body identities; failed validation must not reach declaration or publication. Preserve first-wins behavior until callers migrate. Add reordered same-name JIT/AOT tests plus missing, duplicate, foreign-context, and absent-entry rejection coverage. Do not add module syntax or language semantics.
+
+---
+
 ## Cross-References
 
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
@@ -973,4 +986,6 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-<!-- issue-id high-water: 294 -->
+---
+
+<!-- issue-id high-water: 295 -->

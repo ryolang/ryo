@@ -10,7 +10,6 @@ use cranelift::prelude::*;
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use ryo_core::ast::CompoundOp;
 use ryo_core::tir::TirTag;
-use ryo_core::types::StringId;
 use std::collections::HashMap;
 
 /// Zero-divisor guard messages, written verbatim by `ryo_panic`
@@ -364,9 +363,9 @@ impl<M: Module> Codegen<M> {
     pub(crate) fn maybe_emit_stack_check(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,
-        callee: StringId,
+        callee: ryo_core::declaration::DeclId,
     ) -> Result<(), String> {
-        let Some(&caller_scc) = ctx.recursive_sccs.get(&ctx.tir.name) else {
+        let Some(&caller_scc) = ctx.recursive_sccs.get(&ctx.tir.decl) else {
             return Ok(());
         };
         if ctx.recursive_sccs.get(&callee) != Some(&caller_scc) {

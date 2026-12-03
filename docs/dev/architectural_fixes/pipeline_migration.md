@@ -178,9 +178,12 @@ rejected there and remain usable only in low-level
 tests outside this transition. A direct user-call payload starts with the callee's
 context and local ID, then retains the compatibility name, argument count, arguments, and
 parameter modes. Builtin and lowered runtime calls use a separate declaration-free marker;
-`DeclId::NONE` remains synthetic-test-only and invalid in executable artifacts. Backend symbol
-generation still uses the compatibility name in this migration stage. Nominal identity and
-declaration-derived backend symbols remain separate I-284 work.
+`DeclId::NONE` remains synthetic-test-only and invalid in executable artifacts. Backend
+declarations, direct calls, recursion metadata, and tail-call metadata are keyed by `DeclId`.
+Only the selected hosted entry retains the exported `main` symbol and ABI. Every other function
+symbol is `__ryo_fn_<declaration-index>_<name>`: deterministic within the compilation and
+independent of the process-local context number. Compatibility names remain diagnostic labels
+and entry-point lookup inputs. Nominal identity remains separate I-284 work.
 
 Declared Flow places carry their `BindingId`, but `PlaceId` remains distinct storage identity for
 temporaries, views, match results, and bindings. Flow publishes a dense `BindingId -> PlaceId` lookup
@@ -214,9 +217,9 @@ Flow must match the supplied pool's layout context, and every body span must car
 source revision as its declaration. Source-backed declarations must refer to a current source
 revision; source-less
 synthetic declarations have no revision currency to check. Every direct callee must have its
-body in the backend batch, and duplicate backend names are rejected while symbol generation
-remains name-based. Direct calls to names dispatched as runtime callees are rejected so validation
-and emission select the same target. Declaration-free calls must name an executable builtin or
+body in the backend batch, and duplicate declaration identities are rejected before emission.
+Equal compatibility names are valid when their declaration IDs differ. Direct calls to names
+dispatched as runtime callees are rejected so validation and emission select the same target. Declaration-free calls must name an executable builtin or
 synthesized runtime callee; source-only `assert` and `panic` are excluded. Missing, unknown,
 stale, wrong-context, and name-mismatched identities are rejected
 before Cranelift. Equal names, arena lengths, or valid local indices do not establish
@@ -246,8 +249,8 @@ Backend scalar, fat, view, struct, range, and `inout` slot tables use dense `Bin
 from the current TIR binding table. Free-target tables carry `BindingId` labels from Flow places in
 dense arrays sized from current TIR instruction or parameter metadata. Cleanup resolves releases
 through Flow places and binding identities rather than active names. Required join restoration for
-scoped slots and range facts remains. Direct backend input validation repeats TIR/Flow binding and
-artifact checks before Cranelift emission.
+scoped slots and range facts remains. Direct backend input validation repeats TIR/Flow binding,
+artifact, and direct-call/runtime-dispatch checks before Cranelift emission.
 
 The concrete loop-carried declaration-rank scan is keyed by `BindingId`. The broader ownership-pass
 split remains I-287. This body-local slice does not complete I-286 self-contained Flow.
