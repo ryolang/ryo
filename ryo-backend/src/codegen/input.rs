@@ -55,6 +55,14 @@ fn call_payloads_decodable(tir: &Tir, pool: &ryo_core::types::InternPool) -> boo
         })
 }
 
+fn require_call_payloads(tir: &Tir, pool: &ryo_core::types::InternPool) -> Result<(), String> {
+    if call_payloads_decodable(tir, pool) {
+        Ok(())
+    } else {
+        Err("malformed call payload".into())
+    }
+}
+
 /// Release builds enforce association and supported transitions too.
 pub(super) fn require_backend_input<'a>(
     tirs: &'a [Tir],
@@ -90,9 +98,8 @@ pub(super) fn require_backend_input<'a>(
             };
             return Err(format!("backend binding validation: {error}"));
         }
-        if !call_payloads_decodable(tir, pool) {
-            return Err("backend binding validation: malformed call payload".into());
-        }
+        require_call_payloads(tir, pool)
+            .map_err(|error| format!("backend binding validation: {error}"))?;
         for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
             if inst.tag != TirTag::Call {
                 continue;
@@ -167,5 +174,62 @@ impl<'a> BackendReadyBody<'a> {
         ryo_core::flow::cleanup::CleanupPlan,
     ) {
         (self.tir, self.flow, self.cleanup, self.plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryo_core::extra::ExtraRange;
+    use ryo_core::tir::{ParamMode, TirBuilder, TirData};
+    use ryo_core::types::InternPool;
+
+    fn body_with_call(pool: &mut InternPool) -> (Tir, ExtraRange) {
+        let span = ryo_core::span::Span::EMPTY;
+        let mut builder = TirBuilder::new(pool.intern_str("main"), vec![], pool.void(), span)
+            .with_layout_context(pool);
+        let arg = builder.int_const(1, pool.int(), span);
+        let call = builder.builtin_call(
+            pool.intern_str("print"),
+            &[arg],
+            &[ParamMode::Borrow],
+            pool.void(),
+            span,
+        );
+        let statement = builder.unary(TirTag::ExprStmt, pool.void(), call, span);
+        let end = builder.return_void(pool.void(), span);
+        let tir = builder.finish(&[statement, end]);
+        let range = match tir.inst(call).data {
+            TirData::Extra(range) => range,
+            _ => unreachable!("calls carry an extra range"),
+        };
+        (tir, range)
+    }
+
+    #[test]
+    fn malformed_call_payloads_are_rejected() {
+        type CorruptPayload = fn(&mut Tir, ExtraRange, &mut InternPool);
+        let cases: [(&str, CorruptPayload); 4] = [
+            ("wrong length", |tir, range, _| {
+                tir.extra[range.offset as usize + 3] = 2;
+            }),
+            ("out-of-range name", |tir, range, pool| {
+                tir.extra[range.offset as usize + 2] = pool.string_count() as u32;
+            }),
+            ("out-of-range argument", |tir, range, _| {
+                tir.extra[range.offset as usize + 4] = u32::MAX;
+            }),
+            ("mode above 2", |tir, range, _| {
+                tir.extra[range.offset as usize + 5] = 3;
+            }),
+        ];
+        let mut pool = InternPool::new();
+        for (name, corrupt) in cases {
+            let (mut tir, range) = body_with_call(&mut pool);
+            assert!(require_call_payloads(&tir, &pool).is_ok(), "{name}");
+            corrupt(&mut tir, range, &mut pool);
+            let error = require_call_payloads(&tir, &pool).expect_err(name);
+            assert_eq!(error, "malformed call payload", "{name}");
+        }
     }
 }
