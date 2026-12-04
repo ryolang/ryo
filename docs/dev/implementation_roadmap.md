@@ -4,6 +4,7 @@
 
 Compiler architecture: [current pipeline, target Flow IR, and migration steps](architectural_fixes/pipeline_migration.md).
 This design note does not change milestone completion or feature sequencing.
+Nominal identity: [temporary implementation plan](architectural_fixes/nominal_identity_plan.md).
 Migration validation: [regression checks and acceptance gates](architectural_fixes/pipeline_regression_checks.md).
 View design reference: [Hylo projections and the differences from Ryo views](pl_references/hylo.md).
 
