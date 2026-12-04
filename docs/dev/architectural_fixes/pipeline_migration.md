@@ -275,6 +275,128 @@ Backend preconditions live in `codegen/input.rs`. Frontend ownership transfers l
 aggregate analysis in `aggregates.rs`, cleanup scheduling in `cleanup.rs`,
 and materialization diagnostics in `materialization.rs`.
 
+## Nominal declaration identity design
+
+### Intent and scope
+
+The next PR closes the nominal part of I-284. A nominal type must derive its identity from a
+compilation-owned declaration, not from its source spelling. Names remain inputs to initial lookup
+and labels in diagnostics. This change preserves language syntax, accepted programs, diagnostics,
+and execution behavior.
+
+The PR includes structs, enums, declared errors, error families, and the compiler-known `Utf8Error`.
+Error families receive declaration identities for resolution but do not receive `TypeId`s. Structural
+error sets, error unions, anonymous structs, and primitive types keep their current interning rules.
+
+The PR does not add modules, generic syntax, generic instances, self-contained Flow IR, or ownership
+pass separation. It does not change I-286 or I-287. Generic instances can use the resulting
+`(DeclId, type arguments)` identity in their own design.
+
+### Considered approaches
+
+The selected approach uses one declaration table and requires a `DeclId` for every nominal `TypeId`.
+This approach removes the name-based identity mechanism and gives every declaration one lifecycle.
+The test migration is larger, but no alternate production path remains.
+
+A separate nominal declaration table would leave function allocation unchanged. It would also create
+two allocation models, two lookup rules, and two validation boundaries. Future generic identity would
+need both models. This approach was rejected.
+
+A production `DeclId` API with name-based synthetic APIs would reduce fixture changes. It would keep
+the original conflation and make tests exercise different identity rules from production. This
+approach was rejected as a patch rather than a structural fix.
+
+### Declaration storage and registration
+
+`DeclarationTable` stores functions and nominal declarations in one context-global ID space. Each
+entry has a declaration kind, canonical name bytes, source span, and origin metadata. Kind-specific
+accessors reject a nominal ID where a function is required. `DeclId::index` never selects a UIR body
+or nominal side-table entry without a lookup.
+
+`CompilationContext::register_declarations` replaces separate production registration calls. It
+returns function, struct, enum, error, and error-family IDs in their respective UIR orders. Function
+IDs allocate first in current UIR order. Nominal IDs then allocate in source order across nominal
+kinds. Consumers must not depend on those numeric indices for identity or body lookup.
+
+Registration keys include the declaration kind. Source-backed keys also include the source revision
+and the index in the declaration's UIR side table. Source-less keys include stable UIR identity and
+the side-table index. Thus equal indices for a function, struct, and error cannot collide. Independent
+source-less UIRs receive distinct IDs, and replay of one UIR preserves its IDs.
+
+`Utf8Error` uses a reserved intrinsic registration key because it has no source UIR declaration. Its
+metadata uses the canonical `Utf8Error` name and a source-less span. Registration occurs lazily on
+first name resolution through the same atomic registration path. An intrinsic registration failure
+emits an internal diagnostic and returns the error sentinel. A source declaration with that name
+retains its current duplicate-declaration diagnostic.
+
+Registration validates pool identity, source handles, declaration kinds, and UTF-8 names before table
+mutation. Each nominal declaration also stores a canonical metadata fingerprint. The fingerprint
+covers attributes, fields, variants, payload forms, family links, and type-expression structure. It
+hashes names by text rather than pool-local `StringId`s. A changed fingerprint for the same
+registration key is a conflict, even when the name and span are unchanged. This guard rejects a
+mutated UIR instead of pairing an old layout with new semantic artifacts.
+
+Registration stages entries, name ranges, canonical bytes, fingerprints, and mappings for the whole
+batch. A conflict or invalid handle returns an error without changing the table or consuming IDs.
+The next successful registration uses the next unused ID. Replaying a revision through another intern
+pool compares names and metadata by canonical content and returns the original IDs.
+
+Sema keeps an explicit `DeclId -> current body slot` map. Body arrays, result slots, inference state,
+and call resolution use that map. They never index directly with the context-global declaration
+index. Backend symbols may continue to display the numeric declaration index as an internal label.
+
+### Nominal interning and resolution
+
+`InternPool` replaces `struct_names`, `enum_names`, and `error_names` with one `DeclId -> TypeId`
+map. Its struct, enum, and declared-error constructors require a `DeclId` and a diagnostic name.
+Repeating the same declaration and kind returns the same `TypeId`. Equal names with different
+declaration IDs produce different types and layouts. A declaration ID cannot acquire types of two
+different kinds. The pool remains a trusted-producer API, while context registration validates the
+identity before Sema uses it.
+
+Low-level tests use explicit synthetic declaration IDs instead of name-only constructors. Synthetic
+IDs do not resolve through a `CompilationContext`. Production Sema never creates them. Structural
+types do not need declaration IDs.
+
+Sema keeps name-to-declaration maps only for first-wins source lookup and duplicate diagnostics. Each
+accepted `NominalEntry` carries its `DeclId`. Definition states, dependency links, field progress,
+cycle records, and error-family member links use declaration IDs. Error families use these IDs for
+resolution without interning a family `TypeId`. Layouts and typed instructions continue to carry
+`TypeId`s, which now derive from declaration identity.
+
+### Resolution states, replay, and failure
+
+UIR verification finishes before registration. A failed verification returns no declaration IDs and
+no executable TIR. Registration is one atomic transition from an unregistered batch to a registered
+batch. A mutable `&mut CompilationContext` prevents nested registration through the safe API.
+
+Each accepted nominal declaration follows `Pending -> InProgress -> Defined` or
+`Pending -> InProgress -> Failed`. An `InProgress` dependency identifies a cycle and keeps the current
+diagnostic behavior. Failed declarations publish no defined layout and use the error sentinel during
+recovery. Existing source errors continue to block backend publication.
+
+Replaying a UIR with the same pool returns the existing declaration IDs and `TypeId`s. The resolver
+recognizes an already-defined layout and does not define it again. Replaying through another pool
+reuses declaration IDs and creates that pool's corresponding types. A new source revision allocates
+new declaration IDs and new nominal types even when every name is unchanged. Old declarations and
+layouts remain available to old diagnostic artifacts, but stale executable artifacts remain invalid.
+
+### Acceptance coverage
+
+Add table tests for mixed declaration kinds, equal names, source revisions, independent source-less
+UIRs, wrong contexts, wrong-kind access, and rollback. Include replay through another pool, same-key
+metadata mutations, and checks that a failed batch does not consume an ID. Add pool tests proving
+that equal names with distinct IDs produce distinct struct, enum, and error types.
+
+Add Sema tests for identity-keyed dependency progress, duplicate first-wins behavior, intrinsic error
+identity, and replay without layout redefinition. Recompile changed same-named nominal declarations
+through one context and pool. Check that the new TIR uses the new type and layout. Preserve existing
+diagnostics and JIT/AOT execution tests.
+
+Run workspace tests, formatting, Clippy, and the file-length gate. Run the frontend simulation
+benchmarks for tiny inputs, nominal-heavy inputs, and large inputs. Use CodSpeed as the compile-time
+performance gate. Keep the no-nominal fast path free of nominal resolver allocation.
+
 ## Why these contracts are required
 
 Structural reachability does not establish execution-path behavior.
