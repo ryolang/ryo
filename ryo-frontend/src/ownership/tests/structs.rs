@@ -5,7 +5,7 @@ use super::common::*;
 fn move_struct_classified() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Person");
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(ryo_core::declaration::DeclId::synthetic(0), name);
     let field_name = pool.intern_str("name");
     let str_ty = pool.str_();
     pool.define_struct(
@@ -17,7 +17,7 @@ fn move_struct_classified() {
     assert!(is_move_type(id, &pool));
 
     let point_name = pool.intern_str("Point");
-    let point = pool.declare_struct(point_name);
+    let point = pool.declare_struct(ryo_core::declaration::DeclId::synthetic(1), point_name);
     let x = pool.intern_str("x");
     let float_ty = pool.float();
     pool.define_struct(

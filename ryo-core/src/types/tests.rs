@@ -398,7 +398,7 @@ fn struct_declare_define_round_trip() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Point");
     let (x, y) = (pool.intern_str("x"), pool.intern_str("y"));
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     assert!(!pool.is_defined_struct(id));
     pool.define_struct(
         id,
@@ -424,7 +424,7 @@ fn struct_layout_mixed_alignment_and_copy_inference() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Person");
     let (n, a) = (pool.intern_str("name"), pool.intern_str("age"));
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(
         id,
         name,
@@ -456,7 +456,7 @@ fn named_struct_zero_alignment_field_does_not_panic() {
     let name = pool.intern_str("Holder");
     let field = pool.intern_str("errors");
     let empty_errors = pool.error_set(&[]);
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(id, name, &[(field, empty_errors)], StructFlags::default());
     let view = pool.struct_view(id);
     assert_eq!(view.fields[0].offset, 0);
@@ -474,7 +474,7 @@ fn struct_flags_round_trip() {
         pool.intern_str("b"),
         pool.intern_str("c"),
     );
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(
         id,
         name,
@@ -494,12 +494,12 @@ fn struct_flags_round_trip() {
 }
 
 #[test]
-fn struct_names_dedup_and_nested_layout() {
+fn struct_declarations_dedup_and_nested_layout() {
     let mut pool = InternPool::new();
     let p = pool.intern_str("Point");
     let (x, y) = (pool.intern_str("x"), pool.intern_str("y"));
-    let a = pool.declare_struct(p);
-    assert_eq!(a, pool.declare_struct(p)); // same name, same TypeId
+    let a = pool.declare_struct(DeclId::synthetic(0), p);
+    assert_eq!(a, pool.declare_struct(DeclId::synthetic(0), p)); // same declaration, same TypeId
     pool.define_struct(
         a,
         p,
@@ -508,7 +508,7 @@ fn struct_names_dedup_and_nested_layout() {
     );
     let line = pool.intern_str("Line");
     let (s, e) = (pool.intern_str("start"), pool.intern_str("end"));
-    let b = pool.declare_struct(line);
+    let b = pool.declare_struct(DeclId::synthetic(1), line);
     pool.define_struct(b, line, &[(s, a), (e, a)], StructFlags::default());
     let view = pool.struct_view(b);
     assert_eq!(view.fields[1].offset, 16);
@@ -553,8 +553,8 @@ fn enum_unit_variants_layout_copy_nominal_and_eq_flag() {
     let red = pool.intern_str("Red");
     let green = pool.intern_str("Green");
     let blue = pool.intern_str("Blue");
-    let id = pool.declare_enum(color);
-    assert_eq!(id, pool.declare_enum(color)); // nominal dedup
+    let id = pool.declare_enum(DeclId::synthetic(0), color);
+    assert_eq!(id, pool.declare_enum(DeclId::synthetic(0), color)); // declaration dedup
     let r = unit_variant(red);
     let g = unit_variant(green);
     let b = unit_variant(blue);
@@ -564,7 +564,7 @@ fn enum_unit_variants_layout_copy_nominal_and_eq_flag() {
     assert_eq!(pool.display(id).to_string(), "Color");
     // Same variant shape under a different name: nominal identity.
     let shade = pool.intern_str("Shade");
-    let other = pool.declare_enum(shade);
+    let other = pool.declare_enum(DeclId::synthetic(1), shade);
     pool.define_enum(other, shade, &[r], EQ_FLAGS);
     assert_ne!(id, other);
     assert!(pool.enum_view(other).is_eq());
@@ -579,7 +579,7 @@ fn enum_mixed_payload_layout_offsets() {
     let (success, error) = (pool.intern_str("Success"), pool.intern_str("Error"));
     let f0 = pool.intern_str("0");
     let (int, str_) = (pool.int(), pool.str_());
-    let id = pool.declare_enum(result);
+    let id = pool.declare_enum(DeclId::synthetic(0), result);
     let s = tuple_variant(success, vec![(f0, int)]);
     let e = tuple_variant(error, vec![(f0, str_)]);
     pool.define_enum(id, result, &[s, e], StructFlags::default());
@@ -601,7 +601,7 @@ fn enum_view_iterates_variants_offsets_and_tuple_index_names() {
     let (w, h) = (pool.intern_str("w"), pool.intern_str("h"));
     let (n0, n1) = (pool.intern_str("0"), pool.intern_str("1"));
     let (int, str_, float) = (pool.int(), pool.str_(), pool.float());
-    let id = pool.declare_enum(shape);
+    let id = pool.declare_enum(DeclId::synthetic(0), shape);
     let rv = named_variant(rect, vec![(w, float), (h, float)]);
     let pv = tuple_variant(pair, vec![(n0, int), (n1, str_)]);
     pool.define_enum(id, shape, &[rv, pv], StructFlags::default());
@@ -621,6 +621,42 @@ fn enum_view_iterates_variants_offsets_and_tuple_index_names() {
 fn enum_define_with_zero_variants_panics() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Empty");
-    let id = pool.declare_enum(name);
+    let id = pool.declare_enum(DeclId::synthetic(0), name);
     pool.define_enum(id, name, &[], StructFlags::default());
+}
+
+use crate::declaration::DeclId;
+
+#[test]
+fn nominal_constructors_use_declaration_identity() {
+    let mut pool = InternPool::new();
+    let point = pool.intern_str("Point");
+    let first = pool.declare_struct(DeclId::synthetic(0), point);
+    let second = pool.declare_struct(DeclId::synthetic(1), point);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_struct(DeclId::synthetic(0), point), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(1)), Some(second));
+
+    let color = pool.intern_str("Color");
+    let first = pool.declare_enum(DeclId::synthetic(2), color);
+    let second = pool.declare_enum(DeclId::synthetic(3), color);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_enum(DeclId::synthetic(2), color), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(3)), Some(second));
+
+    let failure = pool.intern_str("Failure");
+    let first = pool.declare_error(DeclId::synthetic(4), failure);
+    let second = pool.declare_error(DeclId::synthetic(5), failure);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_error(DeclId::synthetic(4), failure), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(5)), Some(second));
+}
+
+#[test]
+#[should_panic]
+fn nominal_declaration_cannot_change_kind() {
+    let mut pool = InternPool::new();
+    let name = pool.intern_str("Same");
+    let _ = pool.declare_struct(DeclId::synthetic(0), name);
+    let _ = pool.declare_enum(DeclId::synthetic(0), name);
 }

@@ -18,6 +18,14 @@ impl DeclId {
         index: u32::MAX,
     };
 
+    pub const fn synthetic(index: u32) -> Self {
+        assert!(index != u32::MAX, "synthetic declaration index is reserved");
+        Self {
+            context: CompilationContextId::NONE,
+            index,
+        }
+    }
+
     pub fn index(self) -> usize {
         self.index as usize
     }

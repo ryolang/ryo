@@ -1211,7 +1211,7 @@ fn destructure_round_trips_and_owner_tokens() {
 fn enum_lit_round_trips_through_extra() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1247,7 +1247,7 @@ fn enum_lit_round_trips_through_extra() {
 fn enum_lit_positional_flag_round_trips() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1264,7 +1264,7 @@ fn enum_lit_positional_flag_round_trips() {
 fn enum_lit_unit_variant_round_trips_empty_args() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
     let lit = b.enum_lit(enum_ty, 0, false, &[], sp());
@@ -1281,7 +1281,7 @@ fn enum_lit_unit_variant_round_trips_empty_args() {
 fn walk_operands_visits_enum_lit_fields_and_enum_eq_ne_operands() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1520,7 +1520,7 @@ fn enum_lit_dump_lists_variant_and_fields() {
     let int_ty = pool.int();
     let shape = pool.intern_str("Shape");
     let pair = pool.intern_str("Pair");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     pool.define_enum(
         enum_ty,
         shape,

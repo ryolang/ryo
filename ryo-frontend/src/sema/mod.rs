@@ -1065,6 +1065,8 @@ impl FuncCtx {
 #[cfg(test)]
 mod declaration_identity_tests;
 #[cfg(test)]
+mod nominal_identity_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_borrows;

@@ -110,17 +110,32 @@ pub(super) fn utf8_error(sema: &mut Sema<'_>) -> TypeId {
     if let Some(&ty) = sema.error_types.get(&name) {
         return ty;
     }
-    let ty = sema.pool.declare_error(name);
-    let field = sema.pool.intern_str("0");
-    let str_ty = sema.pool.str_();
-    sema.pool.define_error(
-        ty,
-        EnumVariantDef {
-            name,
-            kind: ryo_core::types::VariantKind::Tuple,
-            fields: vec![(field, str_ty)],
-        },
-    );
+    let decl = match sema.context.register_utf8_error(sema.pool) {
+        Ok(decl) => decl,
+        Err(error) => {
+            sema.sink.emit(Diag::error(
+                Span::EMPTY,
+                DiagCode::InternalError,
+                format!("declaration registration failed: {error}"),
+            ));
+            let ty = sema.pool.error_type();
+            sema.error_types.insert(name, ty);
+            return ty;
+        }
+    };
+    let ty = sema.pool.declare_error(decl, name);
+    if !sema.pool.is_defined_nominal(ty) {
+        let field = sema.pool.intern_str("0");
+        let str_ty = sema.pool.str_();
+        sema.pool.define_error(
+            ty,
+            EnumVariantDef {
+                name,
+                kind: ryo_core::types::VariantKind::Tuple,
+                fields: vec![(field, str_ty)],
+            },
+        );
+    }
     sema.error_types.insert(name, ty);
     sema.defined_layouts.insert(ty);
     ty
@@ -250,10 +265,17 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         if self.reject_cross_kind(name, decl.name_span) {
             return;
         }
-        let ty = self.sema.pool.declare_struct(name);
+        let decl_id = self.sema.declaration_ids.structs[index];
+        let ty = self.sema.pool.declare_struct(decl_id, name);
         self.sema.struct_types.insert(name, ty);
         self.entries.insert(name, NominalEntry::Struct(index));
-        self.states.insert(name, DefState::Pending);
+        let state = if self.sema.pool.is_defined_nominal(ty) {
+            self.sema.defined_layouts.insert(ty);
+            DefState::Defined
+        } else {
+            DefState::Pending
+        };
+        self.states.insert(name, state);
         self.occupied_names.insert(name);
     }
 
@@ -274,10 +296,17 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         if self.reject_cross_kind(name, decl.name_span) {
             return;
         }
-        let ty = self.sema.pool.declare_enum(name);
+        let decl_id = self.sema.declaration_ids.enums[index];
+        let ty = self.sema.pool.declare_enum(decl_id, name);
         self.sema.enum_types.insert(name, ty);
         self.entries.insert(name, NominalEntry::Enum(index));
-        self.states.insert(name, DefState::Pending);
+        let state = if self.sema.pool.is_defined_nominal(ty) {
+            self.sema.defined_layouts.insert(ty);
+            DefState::Defined
+        } else {
+            DefState::Pending
+        };
+        self.states.insert(name, state);
         self.occupied_names.insert(name);
     }
 
@@ -398,10 +427,17 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn insert_error(&mut self, index: usize, name: StringId) -> TypeId {
-        let ty = self.sema.pool.declare_error(name);
+        let decl_id = self.sema.declaration_ids.errors[index];
+        let ty = self.sema.pool.declare_error(decl_id, name);
         self.sema.error_types.insert(name, ty);
         self.entries.insert(name, NominalEntry::Error(index));
-        self.states.insert(name, DefState::Pending);
+        let state = if self.sema.pool.is_defined_nominal(ty) {
+            self.sema.defined_layouts.insert(ty);
+            DefState::Defined
+        } else {
+            DefState::Pending
+        };
+        self.states.insert(name, state);
         self.occupied_names.insert(name);
         ty
     }
