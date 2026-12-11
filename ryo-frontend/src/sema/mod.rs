@@ -443,7 +443,7 @@ pub struct Sema<'a> {
     error_families: HashMap<StringId, Vec<TypeId>>,
     error_family_members: HashMap<StringId, Vec<StringId>>,
     error_family_owners: HashMap<StringId, Vec<StringId>>,
-    error_family_member_decls: HashMap<StringId, Vec<StringId>>,
+    error_family_member_decls: HashMap<StringId, Vec<DeclId>>,
     defined_layouts: HashSet<TypeId>,
     /// Interned ids for the names compared on hot paths (builtin
     /// dispatch, materialize intercepts, reserved names). Built once
@@ -753,6 +753,17 @@ impl<'a> Sema<'a> {
     #[inline]
     fn body_index(&self, decl: DeclId) -> usize {
         self.body_slots[&decl]
+    }
+
+    fn declaration_name(&self, decl: DeclId) -> StringId {
+        let name = self
+            .context
+            .declarations()
+            .name(decl)
+            .expect("declaration must be registered");
+        self.pool
+            .find_str(name)
+            .expect("declaration name must be interned in the producer pool")
     }
 
     /// Ensure a callee's analysis state is consistent with its use
