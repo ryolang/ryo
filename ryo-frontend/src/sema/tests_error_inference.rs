@@ -212,16 +212,18 @@ fn failed_inferred_component_preserves_caller_recovery() {
         for name in ["a", "b"] {
             let name_id = sema.pool.find_str(name).expect("SCC member name");
             let decl = sema.name_to_decl[&name_id];
-            assert_eq!(sema.decl_state[decl.index()], DeclState::Failed, "{name}");
-            assert!(sema.results[decl.index()].is_none(), "{name}");
-            assert!(sema.inference[decl.index()].final_union.is_none(), "{name}");
+            let body = sema.body_index(decl);
+            assert_eq!(sema.decl_state[body], DeclState::Failed, "{name}");
+            assert!(sema.results[body].is_none(), "{name}");
+            assert!(sema.inference[body].final_union.is_none(), "{name}");
         }
 
         for name in ["explicit", "main"] {
             let name_id = sema.pool.find_str(name).expect("caller name");
             let decl = sema.name_to_decl[&name_id];
-            assert_eq!(sema.decl_state[decl.index()], DeclState::Resolved, "{name}");
-            let tir = sema.results[decl.index()]
+            let body = sema.body_index(decl);
+            assert_eq!(sema.decl_state[body], DeclState::Resolved, "{name}");
+            let tir = sema.results[body]
                 .as_ref()
                 .unwrap_or_else(|| panic!("{name} recovery TIR"));
             assert!(

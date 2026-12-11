@@ -96,7 +96,7 @@ pub(crate) fn prepare_call(sema: &mut Sema<'_>, view: &CallView<'_>, span: Span)
             return CallPlan::UndefinedFunction { name_id, carriers };
         }
     };
-    if let Err(error) = sema.context.declarations().get(callee) {
+    if let Err(error) = sema.context.declarations().function(callee) {
         sema.sink.emit(Diag::error(
             span,
             DiagCode::InternalError,

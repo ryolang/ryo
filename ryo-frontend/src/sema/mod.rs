@@ -44,7 +44,7 @@
 //! stage.
 
 use ryo_core::compilation::CompilationContext;
-use ryo_core::declaration::{DeclId, DeclarationError};
+use ryo_core::declaration::{DeclId, DeclarationError, DeclarationIds};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::tir::{
     BindingId, BindingInfo, BindingKind, BindingTable, ParamMode, ScopeId, Tir, TirBuilder,
@@ -412,7 +412,8 @@ pub struct Sema<'a> {
     file_path: &'a Path,
     /// Resolution status, parallel to `uir.func_bodies`.
     decl_state: Vec<DeclState>,
-    declaration_ids: Vec<DeclId>,
+    declaration_ids: DeclarationIds,
+    body_slots: HashMap<DeclId, usize>,
     registration_error: Option<DeclarationError>,
     body_map: Option<UirBodyMap>,
     /// Function name → decl id. Built once at the top of `run` and
@@ -547,7 +548,7 @@ impl<'a> Sema<'a> {
             }
         };
         let (declaration_ids, registration_error) = if body_map.is_some() {
-            match context.register_functions(uir, pool) {
+            match context.register_declarations(uir, pool) {
                 Ok(ids) => (ids, None),
                 Err(error) => {
                     sink.emit(Diag::error(
@@ -555,14 +556,20 @@ impl<'a> Sema<'a> {
                         DiagCode::InternalError,
                         format!("declaration registration failed: {error}"),
                     ));
-                    (Vec::new(), Some(error))
+                    (DeclarationIds::default(), Some(error))
                 }
             }
         } else {
-            (Vec::new(), None)
+            (DeclarationIds::default(), None)
         };
+        let body_slots = declaration_ids
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, &decl)| (decl, index))
+            .collect();
         let mut name_to_decl = HashMap::with_capacity(n);
-        for (body, &decl) in uir.func_bodies.iter().zip(&declaration_ids) {
+        for (body, &decl) in uir.func_bodies.iter().zip(&declaration_ids.functions) {
             // First definition wins on duplicates: calls bind to the
             // first declaration and the duplicate still gets analyzed
             // (so its own errors surface), but the redefinition itself
@@ -604,6 +611,7 @@ impl<'a> Sema<'a> {
             file_path,
             decl_state: vec![DeclState::Unresolved; n],
             declaration_ids,
+            body_slots,
             registration_error,
             name_to_decl,
             signatures: HashMap::with_capacity(n),
@@ -651,7 +659,7 @@ impl<'a> Sema<'a> {
                 .collect();
             let return_type =
                 return_expr.map_or(self.pool.void(), |id| self.resolve_type_expr(id, true));
-            let decl = self.declaration_ids[index];
+            let decl = self.declaration_ids.functions[index];
             self.signatures.insert(
                 decl,
                 FunctionSig {
@@ -665,12 +673,13 @@ impl<'a> Sema<'a> {
     fn drive(&mut self) {
         let has_inferred = self
             .declaration_ids
+            .functions
             .iter()
             .copied()
             .any(|decl| error_inference::is_inferred(self, decl));
         if !has_inferred {
             for index in 0..self.uir.func_bodies.len() {
-                let decl = self.declaration_ids[index];
+                let decl = self.declaration_ids.functions[index];
                 self.resolve_decl(decl);
             }
             return;
@@ -689,7 +698,7 @@ impl<'a> Sema<'a> {
             .collect();
         let mut scheduler = scheduler::DeclarationScheduler::new(&dependencies, &failed);
         while let Some(body) = scheduler.next() {
-            let decl = self.declaration_ids[body as usize];
+            let decl = self.declaration_ids.functions[body as usize];
             self.resolve_decl(decl);
             scheduler.complete(body);
         }
@@ -743,22 +752,7 @@ impl<'a> Sema<'a> {
     /// Return the current-UIR body slot for a declaration registered by this Sema.
     #[inline]
     fn body_index(&self, decl: DeclId) -> usize {
-        let index = decl.index();
-        if self.declaration_ids.get(index) == Some(&decl) {
-            index
-        } else {
-            self.body_index_fallback(decl)
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn body_index_fallback(&self, decl: DeclId) -> usize {
-        self.context
-            .declarations()
-            .get(decl)
-            .expect("Sema declaration must be registered")
-            .uir_index
+        self.body_slots[&decl]
     }
 
     /// Ensure a callee's analysis state is consistent with its use

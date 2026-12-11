@@ -237,7 +237,10 @@ fn declaration_errors_use_compatibility_names() {
         body: ryo_core::extra::ExtraRange { offset: 0, len: 0 },
         span: ryo_core::span::Span::in_source(source, 0, 4),
     });
-    let foreign = foreign_context.register_functions(&uir, &pool).unwrap()[0];
+    let foreign = foreign_context
+        .register_declarations(&uir, &pool)
+        .unwrap()
+        .functions[0];
     assert_eq!(tirs[0].decl.index(), foreign.index());
     assert_ne!(tirs[0].decl, foreign);
     tirs[1].decl = foreign;

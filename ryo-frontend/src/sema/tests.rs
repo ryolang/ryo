@@ -746,7 +746,7 @@ fn require_decl_reports_cycle_when_in_progress() {
     sema.resolve_signatures();
     // Pretend we're mid-resolving `main`.
     sema.decl_state[0] = DeclState::InProgress;
-    let decl = sema.declaration_ids[0];
+    let decl = sema.declaration_ids.functions[0];
     let ok = sema.require_decl(decl, sp(), main_id);
     assert!(!ok, "require_decl must reject an InProgress decl");
     let diags = sink.into_diags();
@@ -1850,8 +1850,8 @@ fn invalid_body_map_blocks_declaration_registration() {
         Path::new("<test>"),
         &mut context,
     );
-    assert_eq!(sema.declaration_ids.len(), 1);
-    assert_eq!(sema.declaration_ids[0].index(), 0);
+    assert_eq!(sema.declaration_ids.functions.len(), 1);
+    assert_eq!(sema.declaration_ids.functions[0].index(), 0);
 }
 
 #[test]
@@ -1912,6 +1912,6 @@ fn invalid_type_expr_blocks_declaration_registration() {
         Path::new("<test>"),
         &mut context,
     );
-    assert_eq!(sema.declaration_ids.len(), 1);
-    assert_eq!(sema.declaration_ids[0].index(), 0);
+    assert_eq!(sema.declaration_ids.functions.len(), 1);
+    assert_eq!(sema.declaration_ids.functions[0].index(), 0);
 }

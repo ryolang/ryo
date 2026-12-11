@@ -183,7 +183,7 @@ fn require_current_declaration(
 ) -> Result<(), String> {
     let declaration = context
         .declarations()
-        .get(id)
+        .function(id)
         .map_err(|error| format!("invalid declaration {id:?}: {error}"))?;
     let registered_name = context
         .declarations()
@@ -232,7 +232,7 @@ impl CleanupProgram {
             require_current_declaration(context, pool, tir.decl, tir.name)?;
             let declaration = context
                 .declarations()
-                .get(tir.decl)
+                .function(tir.decl)
                 .expect("declaration was just validated");
             if tir.span.source != declaration.span.source {
                 return Err(format!(
@@ -405,7 +405,7 @@ mod tests {
                 span: ryo_core::span::Span::in_source(source, start, start + 4),
             });
         }
-        context.register_functions(&uir, pool).unwrap()
+        context.register_declarations(&uir, pool).unwrap().functions
     }
 
     fn register_main(context: &mut CompilationContext, pool: &mut InternPool) -> DeclId {
@@ -700,7 +700,10 @@ mod tests {
             body: ExtraRange { offset: 0, len: 0 },
             span: ryo_core::span::Span::EMPTY,
         });
-        let sourceless = context.register_functions(&sourceless_uir, &pool).unwrap()[0];
+        let sourceless = context
+            .register_declarations(&sourceless_uir, &pool)
+            .unwrap()
+            .functions[0];
         let accepted = cleanup_program(body_with_decl(&context, &mut pool, sourceless), &pool);
         assert!(accepted.require_backend_transition(&context, &pool).is_ok());
 
@@ -760,8 +763,9 @@ mod tests {
         });
         assert_eq!(
             context
-                .register_functions(&second_uir, &second_pool)
-                .expect("identical name text must register"),
+                .register_declarations(&second_uir, &second_pool)
+                .expect("identical name text must register")
+                .functions,
             vec![decl]
         );
         let tir = body_with_decl(&context, &mut second_pool, decl);
@@ -867,7 +871,10 @@ mod tests {
             body: ExtraRange { offset: 0, len: 0 },
             span: ryo_core::span::Span::in_source(new_source, 0, 4),
         });
-        let new_decl = context.register_functions(&new_uir, &pool).unwrap()[0];
+        let new_decl = context
+            .register_declarations(&new_uir, &pool)
+            .unwrap()
+            .functions[0];
         let mut stale_body = body_with_decl(&context, &mut pool, new_decl);
         stale_body.span = old_span;
         let analyzed = cleanup_program(stale_body, &pool);

@@ -125,7 +125,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
         (component.len() > 1 || self_cycle)
             && component
                 .iter()
-                .any(|&decl| is_inferred(sema, sema.declaration_ids[decl]))
+                .any(|&decl| is_inferred(sema, sema.declaration_ids.functions[decl]))
     });
     components.sort_by_key(|component| component[0]);
 
@@ -133,7 +133,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
         let inferred = component
             .iter()
             .copied()
-            .find(|&decl| is_inferred(sema, sema.declaration_ids[decl]))
+            .find(|&decl| is_inferred(sema, sema.declaration_ids.functions[decl]))
             .expect("cyclic component has an inferred member");
         let names = component
             .iter()
@@ -148,7 +148,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
             ),
         ));
         for decl in component {
-            if is_inferred(sema, sema.declaration_ids[decl]) {
+            if is_inferred(sema, sema.declaration_ids.functions[decl]) {
                 sema.decl_state[decl] = DeclState::Failed;
             }
         }
@@ -165,7 +165,7 @@ pub(super) fn inferred_dependencies(sema: &Sema<'_>, graph: &[Vec<u32>]) -> Vec<
                 .copied()
                 .filter(|&callee| {
                     callee as usize != caller
-                        && is_inferred(sema, sema.declaration_ids[callee as usize])
+                        && is_inferred(sema, sema.declaration_ids.functions[callee as usize])
                 })
                 .collect();
             dependencies.sort_unstable();

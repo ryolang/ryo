@@ -1,5 +1,5 @@
 use crate::artifact::CompilationContextId;
-use crate::declaration::{DeclId, DeclarationError, DeclarationTable};
+use crate::declaration::{DeclId, DeclarationError, DeclarationIds, DeclarationTable};
 use crate::source::{SourceDb, SourceError, SourceId};
 use crate::types::InternPool;
 use crate::uir::Uir;
@@ -40,26 +40,33 @@ impl CompilationContext {
         &self.declarations
     }
 
-    pub fn register_functions(
+    pub fn register_declarations(
         &mut self,
         uir: &Uir,
         pool: &InternPool,
-    ) -> Result<Vec<DeclId>, DeclarationError> {
+    ) -> Result<DeclarationIds, DeclarationError> {
         uir.require_layout(pool)
             .map_err(|_| DeclarationError::InvalidLayout)?;
-        for (uir_index, body) in uir.func_bodies.iter().enumerate() {
-            if body.span.source != SourceId::NONE {
+        let spans = uir
+            .func_bodies
+            .iter()
+            .map(|decl| decl.span)
+            .chain(uir.struct_decls.iter().map(|decl| decl.span))
+            .chain(uir.enum_decls.iter().map(|decl| decl.span))
+            .chain(uir.error_decls.iter().map(|decl| decl.span))
+            .chain(uir.error_families.iter().map(|decl| decl.span));
+        for span in spans {
+            if span.source != SourceId::NONE {
                 self.sources
-                    .get(body.span.source)
+                    .get(span.source)
                     .map_err(DeclarationError::InvalidSource)?;
             }
-            let valid_name = (body.name.raw() as usize) < pool.string_count()
-                && std::str::from_utf8(pool.bytes_payload(body.name)).is_ok();
-            if !valid_name {
-                return Err(DeclarationError::InvalidName { uir_index });
-            }
         }
-        self.declarations.register_functions(uir, pool)
+        self.declarations.register_declarations(uir, pool)
+    }
+
+    pub fn register_utf8_error(&mut self, _pool: &InternPool) -> Result<DeclId, DeclarationError> {
+        self.declarations.register_utf8_error()
     }
 }
 
