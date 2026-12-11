@@ -160,11 +160,10 @@ fn valid_name(
     name: StringId,
     uir_index: usize,
 ) -> Result<&str, DeclarationError> {
-    if (name.raw() as usize) >= pool.string_count() {
+    if (name.raw() as usize) >= pool.string_count() || !pool.string_is_utf8(name) {
         return Err(DeclarationError::InvalidName { uir_index });
     }
-    std::str::from_utf8(pool.bytes_payload(name))
-        .map_err(|_| DeclarationError::InvalidName { uir_index })
+    Ok(pool.str(name))
 }
 
 fn hash_name(
@@ -173,7 +172,8 @@ fn hash_name(
     name: StringId,
     uir_index: usize,
 ) -> Result<(), DeclarationError> {
-    hasher.write(valid_name(pool, name, uir_index)?.as_bytes());
+    valid_name(pool, name, uir_index)?;
+    hasher.write_u64(pool.string_hash(name));
     Ok(())
 }
 

@@ -490,6 +490,8 @@ pub struct InternPool {
     /// hash are computed by reading the matching byte range out of
     /// `string_bytes`.
     string_dedup: HashTable<StringId>,
+    /// Intern-time content hash and UTF-8 validity for each `StringId`.
+    string_metadata: Vec<(u64, bool)>,
 
     /// Nominal structs, enums, and declared errors keyed by compilation identity.
     nominal_types: std::collections::HashMap<DeclId, TypeId>,
@@ -607,6 +609,7 @@ impl InternPool {
             string_bytes: Vec::new(),
             strings: Vec::new(),
             string_dedup: HashTable::new(),
+            string_metadata: Vec::new(),
             nominal_types: std::collections::HashMap::new(),
             error_sets: std::collections::HashMap::new(),
             error_unions: std::collections::HashMap::new(),
@@ -1295,6 +1298,14 @@ impl InternPool {
         self.strings.len()
     }
 
+    pub(crate) fn string_hash(&self, id: StringId) -> u64 {
+        self.string_metadata[id.0 as usize].0
+    }
+
+    pub(crate) fn string_is_utf8(&self, id: StringId) -> bool {
+        self.string_metadata[id.0 as usize].1
+    }
+
     /// Look up an already-interned string without inserting.
     ///
     /// Returns `None` if `s` has never been passed to `intern_str`.
@@ -1343,6 +1354,10 @@ impl InternPool {
                 .expect("string table overflow: more than u32::MAX strings interned"),
         );
         self.strings.push((offset, len));
+        let mut metadata_hasher = crate::artifact::StampHasher::default();
+        metadata_hasher.write(s);
+        self.string_metadata
+            .push((metadata_hasher.finish(), std::str::from_utf8(s).is_ok()));
 
         let strings = &self.strings;
         let string_bytes = &self.string_bytes;
