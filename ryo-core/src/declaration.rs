@@ -183,8 +183,10 @@ fn hash_type_expr(
     pool: &InternPool,
     root: TypeExprId,
     uir_index: usize,
+    work: &mut Vec<TypeExprId>,
 ) -> Result<(), DeclarationError> {
-    let mut work = vec![root];
+    work.clear();
+    work.push(root);
     while let Some(id) = work.pop() {
         match uir.type_expr(id).kind {
             UirTypeExprKind::Name { name, is_view } => {
@@ -230,6 +232,7 @@ fn hash_variant(
     pool: &InternPool,
     variant: &UirEnumVariant,
     uir_index: usize,
+    work: &mut Vec<TypeExprId>,
 ) -> Result<(), DeclarationError> {
     hash_name(hasher, pool, variant.name, uir_index)?;
     hasher.write_u8(match variant.kind {
@@ -240,7 +243,7 @@ fn hash_variant(
     hasher.write_usize(variant.fields.len());
     for field in &variant.fields {
         hash_name(hasher, pool, field.name, uir_index)?;
-        hash_type_expr(hasher, uir, pool, field.type_expr, uir_index)?;
+        hash_type_expr(hasher, uir, pool, field.type_expr, uir_index, work)?;
     }
     Ok(())
 }
@@ -252,6 +255,7 @@ fn nominal_fingerprint(
     index: usize,
 ) -> Result<u64, DeclarationError> {
     let mut hasher = StampHasher::default();
+    let mut work = Vec::new();
     hasher.write_u32(match kind {
         DeclarationKind::Struct => 1,
         DeclarationKind::Enum => 2,
@@ -267,7 +271,7 @@ fn nominal_fingerprint(
             hasher.write_usize(decl.fields.len());
             for field in &decl.fields {
                 hash_name(&mut hasher, pool, field.name, index)?;
-                hash_type_expr(&mut hasher, uir, pool, field.type_expr, index)?;
+                hash_type_expr(&mut hasher, uir, pool, field.type_expr, index, &mut work)?;
             }
         }
         DeclarationKind::Enum => {
@@ -275,7 +279,7 @@ fn nominal_fingerprint(
             hasher.write_u8(u8::from(decl.attrs.derive_eq));
             hasher.write_usize(decl.variants.len());
             for variant in &decl.variants {
-                hash_variant(&mut hasher, uir, pool, variant, index)?;
+                hash_variant(&mut hasher, uir, pool, variant, index, &mut work)?;
             }
         }
         DeclarationKind::Error => {
@@ -287,7 +291,7 @@ fn nominal_fingerprint(
             } else {
                 hasher.write_u8(0);
             }
-            hash_variant(&mut hasher, uir, pool, &decl.payload, index)?;
+            hash_variant(&mut hasher, uir, pool, &decl.payload, index, &mut work)?;
         }
         DeclarationKind::ErrorFamily => {
             let decl = &uir.error_families[index];

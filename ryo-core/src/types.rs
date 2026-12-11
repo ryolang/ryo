@@ -1143,7 +1143,7 @@ impl InternPool {
         flags: StructFlags,
     ) {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Enum));
-        self.define_enum_layout(id, name, variants, flags);
+        self.define_enum_layout(id, name, variants, flags, false);
     }
 
     fn define_enum_layout(
@@ -1152,13 +1152,16 @@ impl InternPool {
         name: StringId,
         variants: &[EnumVariantDef],
         flags: StructFlags,
+        allow_duplicate_variants: bool,
     ) {
         let item = self.items[id.0 as usize];
         assert!(item.data == u32::MAX, "enum layout already defined");
         assert!(!variants.is_empty(), "enum needs at least one variant");
-        let mut seen = std::collections::HashSet::with_capacity(variants.len());
-        for v in variants {
-            assert!(seen.insert(v.name), "duplicate variant name");
+        if !allow_duplicate_variants {
+            let mut seen = std::collections::HashSet::with_capacity(variants.len());
+            for v in variants {
+                assert!(seen.insert(v.name), "duplicate variant name");
+            }
         }
 
         // Pass 1: per-variant payload layout (struct rules) plus the enum-wide accumulation.

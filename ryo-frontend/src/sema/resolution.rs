@@ -102,6 +102,7 @@ struct NominalResolver<'a, 'b> {
     entries: HashMap<StringId, NominalEntry>,
     by_id: Vec<Option<NominalEntry>>,
     states: Vec<Option<DefState>>,
+    declaration_base: usize,
     occupied_names: HashSet<StringId>,
     family_names: HashSet<StringId>,
     family_accepted: Vec<bool>,
@@ -174,12 +175,25 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn new(sema: &'a mut Sema<'b>) -> Self {
         let utf8_name = sema.type_names.utf8_error;
         let family_count = sema.uir.error_families.len();
-        let declaration_count = sema.context.declarations().len();
+        let declaration_indices = sema
+            .declaration_ids
+            .functions
+            .iter()
+            .chain(&sema.declaration_ids.structs)
+            .chain(&sema.declaration_ids.enums)
+            .chain(&sema.declaration_ids.errors)
+            .chain(&sema.declaration_ids.error_families)
+            .map(|decl| decl.index());
+        let declaration_base = declaration_indices.clone().min().unwrap_or(0);
+        let declaration_count = declaration_indices
+            .max()
+            .map_or(0, |max| max - declaration_base + 1);
         Self {
             sema,
             entries: HashMap::new(),
             by_id: vec![None; declaration_count],
             states: vec![None; declaration_count],
+            declaration_base,
             occupied_names: HashSet::from([utf8_name]),
             family_names: HashSet::new(),
             family_accepted: vec![false; family_count],
@@ -192,21 +206,30 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         }
     }
 
+    fn slot(&self, decl_id: DeclId) -> usize {
+        decl_id
+            .index()
+            .checked_sub(self.declaration_base)
+            .expect("declaration is outside the current resolver")
+    }
+
     fn insert_entry(&mut self, name: StringId, entry: NominalEntry) {
-        self.by_id[entry.id().index()] = Some(entry);
+        let slot = self.slot(entry.id());
+        self.by_id[slot] = Some(entry);
         self.entries.insert(name, entry);
     }
 
     fn entry(&self, decl_id: DeclId) -> NominalEntry {
-        self.by_id[decl_id.index()].expect("nominal declaration must be registered")
+        self.by_id[self.slot(decl_id)].expect("nominal declaration must be registered")
     }
 
     fn state(&self, decl_id: DeclId) -> Option<DefState> {
-        self.states[decl_id.index()]
+        self.states[self.slot(decl_id)]
     }
 
     fn set_state(&mut self, decl_id: DeclId, state: DefState) {
-        self.states[decl_id.index()] = Some(state);
+        let slot = self.slot(decl_id);
+        self.states[slot] = Some(state);
     }
 
     fn declare_all(&mut self) {
@@ -327,13 +350,10 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_struct(decl_id, name);
         self.sema.struct_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Struct(decl_id, index));
-        let state = if self.sema.pool.is_defined_nominal(ty) {
+        if self.sema.pool.is_defined_nominal(ty) {
             self.sema.defined_layouts.insert(ty);
-            DefState::Defined
-        } else {
-            DefState::Pending
-        };
-        self.set_state(decl_id, state);
+        }
+        self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
     }
 
@@ -358,13 +378,10 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_enum(decl_id, name);
         self.sema.enum_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Enum(decl_id, index));
-        let state = if self.sema.pool.is_defined_nominal(ty) {
+        if self.sema.pool.is_defined_nominal(ty) {
             self.sema.defined_layouts.insert(ty);
-            DefState::Defined
-        } else {
-            DefState::Pending
-        };
-        self.set_state(decl_id, state);
+        }
+        self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
     }
 
@@ -491,13 +508,10 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_error(decl_id, name);
         self.sema.error_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Error(decl_id, index));
-        let state = if self.sema.pool.is_defined_nominal(ty) {
+        if self.sema.pool.is_defined_nominal(ty) {
             self.sema.defined_layouts.insert(ty);
-            DefState::Defined
-        } else {
-            DefState::Pending
-        };
-        self.set_state(decl_id, state);
+        }
+        self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
         ty
     }
@@ -908,15 +922,17 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             .map(|&(field, ty, _)| (field, ty))
             .collect::<Vec<_>>();
         let ty = self.sema.struct_types[&name];
-        self.sema.pool.define_struct(
-            ty,
-            name,
-            &field_types,
-            StructFlags {
-                derive_eq: decl.attrs.derive_eq,
-                repr_c: decl.attrs.repr_c,
-            },
-        );
+        if !self.sema.pool.is_defined_nominal(ty) {
+            self.sema.pool.define_struct(
+                ty,
+                name,
+                &field_types,
+                StructFlags {
+                    derive_eq: decl.attrs.derive_eq,
+                    repr_c: decl.attrs.repr_c,
+                },
+            );
+        }
         self.set_state(decl_id, DefState::Defined);
         for (_, ty, span) in fields {
             if self.sema.pool.is_view(ty) {
@@ -1005,15 +1021,17 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             self.check_derive_eq(name, fields.iter().copied());
         }
         let ty = self.sema.enum_types[&name];
-        self.sema.pool.define_enum(
-            ty,
-            name,
-            &variants,
-            StructFlags {
-                derive_eq: decl.attrs.derive_eq,
-                repr_c: false,
-            },
-        );
+        if !self.sema.pool.is_defined_nominal(ty) {
+            self.sema.pool.define_enum(
+                ty,
+                name,
+                &variants,
+                StructFlags {
+                    derive_eq: decl.attrs.derive_eq,
+                    repr_c: false,
+                },
+            );
+        }
         self.set_state(decl_id, DefState::Defined);
         self.sema.defined_layouts.insert(ty);
         for (_, field_ty, span) in fields {
@@ -1069,14 +1087,16 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             return Some(());
         }
         let ty = self.sema.error_types[&name];
-        self.sema.pool.define_error(
-            ty,
-            EnumVariantDef {
-                name,
-                kind: decl.payload.kind,
-                fields: fields.iter().map(|&(field, ty, _)| (field, ty)).collect(),
-            },
-        );
+        if !self.sema.pool.is_defined_nominal(ty) {
+            self.sema.pool.define_error(
+                ty,
+                EnumVariantDef {
+                    name,
+                    kind: decl.payload.kind,
+                    fields: fields.iter().map(|&(field, ty, _)| (field, ty)).collect(),
+                },
+            );
+        }
         self.set_state(decl_id, DefState::Defined);
         self.sema.defined_layouts.insert(ty);
         for (_, field_ty, span) in fields {

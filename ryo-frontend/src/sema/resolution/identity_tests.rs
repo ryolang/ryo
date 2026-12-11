@@ -134,3 +134,93 @@ fn error_family_revision_uses_new_member_declaration() {
     );
     assert!(!second_sema.sink.has_errors(), "{:?}", second_sema.sink);
 }
+
+#[test]
+fn invalid_replay_repeats_nominal_diagnostics() {
+    let input = "struct Inner:\n\tvalue: int\n#[derive(Eq)]\nstruct Outer:\n\tinner: Inner\nstruct ViewStruct:\n\tvalue: strview\nenum ViewEnum:\n\tValue(strview)\nerror ViewError(strview)\nfn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
+    crate::sema::analyze(
+        &uir,
+        &mut pool,
+        &mut first_sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    let first_diags = first_sink.into_diags();
+    let first_view_count = first_diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::ViewFieldType)
+        .count();
+    let first_eq_count = first_diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::DeriveFieldNotEq)
+        .count();
+    assert!(first_view_count > 0, "{first_diags:?}");
+    assert_eq!(first_eq_count, 1, "{first_diags:?}");
+
+    let mut replay_sink = DiagSink::new();
+    crate::sema::analyze(
+        &uir,
+        &mut pool,
+        &mut replay_sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    let replay_diags = replay_sink.into_diags();
+    let replay_view_count = replay_diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::ViewFieldType)
+        .count();
+    let replay_eq_count = replay_diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::DeriveFieldNotEq)
+        .count();
+
+    assert_eq!(replay_view_count, first_view_count, "{replay_diags:?}");
+    assert_eq!(replay_eq_count, first_eq_count, "{replay_diags:?}");
+}
+
+#[test]
+fn resolver_storage_is_bounded_by_current_revision() {
+    let mut context = CompilationContext::new();
+    let mut source =
+        context.register_source(PathBuf::from("test.ryo"), "fn main():\n\treturn\n".into());
+    for _ in 0..8 {
+        let input = "fn main():\n\treturn\n";
+        source = context.replace_source(source, input.into()).unwrap();
+        let mut pool = InternPool::new();
+        let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+        crate::sema::analyze(
+            &uir,
+            &mut pool,
+            &mut sink,
+            input,
+            Path::new("test.ryo"),
+            &mut context,
+        );
+        assert!(!sink.has_errors(), "{sink:?}");
+    }
+    let input = "struct Point:\n\tvalue: int\nfn main():\n\treturn\n";
+    source = context.replace_source(source, input.into()).unwrap();
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+
+    assert_eq!(sema.context.declarations().len(), 10);
+    let resolver = NominalResolver::new(&mut sema);
+
+    assert_eq!(resolver.by_id.len(), 2);
+    assert_eq!(resolver.states.len(), 2);
+}

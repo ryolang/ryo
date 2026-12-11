@@ -149,3 +149,31 @@ fn utf8_error_registration_is_lazy_and_idempotent() {
     assert_eq!(sema.context.declarations().len(), 2);
     assert!(!sema.sink.has_errors(), "{:?}", sema.sink);
 }
+
+#[test]
+fn incomplete_nominal_field_annotation_emits_diagnostic_without_panic() {
+    let input = "struct Point:\n\tvalue:\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let registered = context.sources().get(source).unwrap();
+    let (program, parse_diags) =
+        crate::parse::parse_source_with_source(registered, &mut pool).expect("parse recovery");
+    assert!(!parse_diags.is_empty());
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = astgen::generate(&program, &mut pool, &mut sink);
+
+    analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+
+    assert!(sink.has_errors(), "{sink:?}");
+}

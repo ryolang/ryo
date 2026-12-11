@@ -43,6 +43,7 @@ impl InternPool {
             payload.name,
             std::slice::from_ref(&payload),
             StructFlags::default(),
+            false,
         );
     }
 
@@ -101,7 +102,7 @@ impl InternPool {
             })
             .collect();
         let id = self.push_error_item(Tag::ErrorSet, u32::MAX);
-        self.define_enum_layout(id, name, &variants, StructFlags::default());
+        self.define_enum_layout(id, name, &variants, StructFlags::default(), true);
         let member_words: Vec<_> = canonical.iter().map(|member| member.raw()).collect();
         self.extra.extend_from_slice(&member_words);
         self.error_sets.insert(canonical, id);
@@ -137,7 +138,7 @@ impl InternPool {
             },
         ];
         let id = self.push_error_item(Tag::ErrorUnion, u32::MAX);
-        self.define_enum_layout(id, name, &variants, StructFlags::default());
+        self.define_enum_layout(id, name, &variants, StructFlags::default(), false);
         self.error_unions.insert((error_set, success), id);
         id
     }
@@ -330,5 +331,44 @@ mod tests {
 
         let void_union = pool.error_union(empty, pool.void());
         assert_eq!(pool.size_align(void_union), (4, 4));
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::super::*;
+    use crate::declaration::DeclId;
+
+    #[test]
+    fn error_set_keeps_same_named_distinct_declarations() {
+        let mut pool = InternPool::new();
+        let name = pool.intern_str("Failure");
+        let first = pool.declare_error(DeclId::synthetic(0), name);
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+        let second = pool.declare_error(DeclId::synthetic(1), name);
+        pool.define_error(
+            second,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+
+        let set = pool.error_set(&[first, second]);
+
+        assert_ne!(first, second);
+        assert_eq!(pool.error_set_view(set).members, vec![first, second]);
+        let variants: Vec<_> = pool.enum_view(set).variants().collect();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].name, name);
+        assert_eq!(variants[1].name, name);
     }
 }
