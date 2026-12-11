@@ -100,8 +100,8 @@ struct FieldProgress {
 struct NominalResolver<'a, 'b> {
     sema: &'a mut Sema<'b>,
     entries: HashMap<StringId, NominalEntry>,
-    by_id: HashMap<DeclId, NominalEntry>,
-    states: HashMap<DeclId, DefState>,
+    by_id: Vec<Option<NominalEntry>>,
+    states: Vec<Option<DefState>>,
     occupied_names: HashSet<StringId>,
     family_names: HashSet<StringId>,
     family_accepted: Vec<bool>,
@@ -174,11 +174,12 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn new(sema: &'a mut Sema<'b>) -> Self {
         let utf8_name = sema.type_names.utf8_error;
         let family_count = sema.uir.error_families.len();
+        let declaration_count = sema.context.declarations().len();
         Self {
             sema,
             entries: HashMap::new(),
-            by_id: HashMap::new(),
-            states: HashMap::new(),
+            by_id: vec![None; declaration_count],
+            states: vec![None; declaration_count],
             occupied_names: HashSet::from([utf8_name]),
             family_names: HashSet::new(),
             family_accepted: vec![false; family_count],
@@ -192,8 +193,20 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn insert_entry(&mut self, name: StringId, entry: NominalEntry) {
-        self.by_id.insert(entry.id(), entry);
+        self.by_id[entry.id().index()] = Some(entry);
         self.entries.insert(name, entry);
+    }
+
+    fn entry(&self, decl_id: DeclId) -> NominalEntry {
+        self.by_id[decl_id.index()].expect("nominal declaration must be registered")
+    }
+
+    fn state(&self, decl_id: DeclId) -> Option<DefState> {
+        self.states[decl_id.index()]
+    }
+
+    fn set_state(&mut self, decl_id: DeclId, state: DefState) {
+        self.states[decl_id.index()] = Some(state);
     }
 
     fn declare_all(&mut self) {
@@ -320,7 +333,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         } else {
             DefState::Pending
         };
-        self.states.insert(decl_id, state);
+        self.set_state(decl_id, state);
         self.occupied_names.insert(name);
     }
 
@@ -351,7 +364,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         } else {
             DefState::Pending
         };
-        self.states.insert(decl_id, state);
+        self.set_state(decl_id, state);
         self.occupied_names.insert(name);
     }
 
@@ -386,7 +399,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         self.family_names.insert(name);
         self.occupied_names.insert(name);
         self.insert_entry(name, NominalEntry::Family(decl_id, index));
-        self.states.insert(decl_id, DefState::Pending);
+        self.set_state(decl_id, DefState::Pending);
         self.sema.error_families.insert(name, Vec::new());
         let member_names = self.sema.uir.error_families[index].member_names.clone();
         self.sema
@@ -484,7 +497,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         } else {
             DefState::Pending
         };
-        self.states.insert(decl_id, state);
+        self.set_state(decl_id, state);
         self.occupied_names.insert(name);
         ty
     }
@@ -547,11 +560,11 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         }
 
         let error = self.sema.pool.error_type();
-        for (&decl_id, &state) in &self.states {
-            if state != DefState::Failed {
+        for (index, state) in self.states.iter().copied().enumerate() {
+            if state != Some(DefState::Failed) {
                 continue;
             }
-            match self.by_id[&decl_id] {
+            match self.by_id[index].expect("nominal declaration must be registered") {
                 NominalEntry::Struct(_, index) => {
                     let name = self.sema.uir.struct_decls[index].name;
                     self.sema.struct_types.insert(name, error);
@@ -627,7 +640,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn has_duplicate_nominal_fields(&self, decl_id: DeclId) -> bool {
-        match self.by_id[&decl_id] {
+        match self.entry(decl_id) {
             NominalEntry::Struct(_, index) => {
                 let fields = &self.sema.uir.struct_decls[index].fields;
                 let mut seen = HashSet::with_capacity(fields.len());
@@ -652,7 +665,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn nominal_dependencies(&self, decl_id: DeclId) -> Vec<DeclId> {
-        let entry = self.by_id[&decl_id];
+        let entry = self.entry(decl_id);
         if let NominalEntry::Family(_, index) = entry {
             return self.accepted_family_members[index].clone();
         }
@@ -686,16 +699,19 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn define(&mut self, decl_id: DeclId) {
-        if self.states.get(&decl_id) != Some(&DefState::Pending) {
+        if self.state(decl_id) != Some(DefState::Pending) {
             return;
         }
         #[cfg(test)]
         let _depth = DefineDepth::enter();
         let mut work = vec![decl_id];
         while let Some(current) = work.last().copied() {
-            match self.states[&current] {
+            match self
+                .state(current)
+                .expect("nominal state must be registered")
+            {
                 DefState::Pending => {
-                    self.states.insert(current, DefState::InProgress);
+                    self.set_state(current, DefState::InProgress);
                 }
                 DefState::InProgress => {}
                 DefState::Defined | DefState::Failed => {
@@ -703,7 +719,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                     continue;
                 }
             }
-            let completed = match self.by_id[&current] {
+            let completed = match self.entry(current) {
                 NominalEntry::Struct(_, index) => self.define_struct(index, &mut work),
                 NominalEntry::Enum(_, index) => self.define_enum(index, &mut work),
                 NominalEntry::Error(_, index) => self.define_error(index, &mut work),
@@ -741,7 +757,10 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             return Some(false);
         };
         let dependency = entry.id();
-        match self.states[&dependency] {
+        match self
+            .state(dependency)
+            .expect("nominal state must be registered")
+        {
             DefState::InProgress => {
                 if self
                     .cycle_diagnostics
@@ -873,12 +892,12 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             .map(|field| (field.name, field.type_expr, field.span))
             .collect::<Vec<_>>();
         if self.reject_duplicate_fields(name, "struct", &source_fields, true) {
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         let (fields, failed) = self.resolve_fields((decl_id, 0), &source_fields, work)?;
         if failed {
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         if decl.attrs.derive_eq {
@@ -898,7 +917,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 repr_c: decl.attrs.repr_c,
             },
         );
-        self.states.insert(decl_id, DefState::Defined);
+        self.set_state(decl_id, DefState::Defined);
         for (_, ty, span) in fields {
             if self.sema.pool.is_view(ty) {
                 self.sema.sink.emit(Diag::error(
@@ -927,7 +946,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                     self.sema.pool.str(name)
                 ),
             ));
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         let mut variants = Vec::with_capacity(decl.variants.len());
@@ -979,7 +998,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             });
         }
         if failed {
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         if decl.attrs.derive_eq {
@@ -995,7 +1014,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 repr_c: false,
             },
         );
-        self.states.insert(decl_id, DefState::Defined);
+        self.set_state(decl_id, DefState::Defined);
         self.sema.defined_layouts.insert(ty);
         for (_, field_ty, span) in fields {
             if self.sema.pool.is_view(field_ty) {
@@ -1041,12 +1060,12 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             .map(|field| (field.name, field.type_expr, field.span))
             .collect::<Vec<_>>();
         if failed {
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         let (fields, failed) = self.resolve_fields((decl_id, 0), &source_fields, work)?;
         if failed {
-            self.states.insert(decl_id, DefState::Failed);
+            self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
         let ty = self.sema.error_types[&name];
@@ -1058,7 +1077,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 fields: fields.iter().map(|&(field, ty, _)| (field, ty)).collect(),
             },
         );
-        self.states.insert(decl_id, DefState::Defined);
+        self.set_state(decl_id, DefState::Defined);
         self.sema.defined_layouts.insert(ty);
         for (_, field_ty, span) in fields {
             if self.sema.pool.is_view(field_ty) {
@@ -1081,13 +1100,16 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let mut defined = true;
         for member_index in 0..self.accepted_family_members[index].len() {
             let member = self.accepted_family_members[index][member_index];
-            match self.states[&member] {
+            match self
+                .state(member)
+                .expect("nominal state must be registered")
+            {
                 DefState::Pending => {
                     work.push(member);
                     return None;
                 }
                 DefState::InProgress => {
-                    let member_name = self.by_id[&member].name(self.sema);
+                    let member_name = self.entry(member).name(self.sema);
                     self.sema.sink.emit(Diag::error(
                         self.sema.uir.error_families[index].name_span,
                         DiagCode::InfiniteSize,
@@ -1098,14 +1120,14 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                             self.sema.pool.str(member_name),
                         ),
                     ));
-                    self.states.insert(decl_id, DefState::Failed);
+                    self.set_state(decl_id, DefState::Failed);
                     return Some(());
                 }
                 DefState::Defined => {}
                 DefState::Failed => defined = false,
             }
         }
-        self.states.insert(
+        self.set_state(
             decl_id,
             if defined {
                 DefState::Defined

@@ -39,7 +39,7 @@ fn resolver_progress_and_cycles_use_declaration_ids() {
     let node_decl = sema.declaration_ids.structs[0];
     let mut resolver = NominalResolver::new(&mut sema);
     resolver.declare_all();
-    resolver.states.insert(node_decl, DefState::InProgress);
+    resolver.set_state(node_decl, DefState::InProgress);
     let mut work = Vec::new();
 
     let completed = resolver.define_struct(0, &mut work);
