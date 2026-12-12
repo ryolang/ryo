@@ -2,7 +2,9 @@ use crate::artifact::{ArtifactId, CompilationContextId, StampHasher};
 use crate::source::{SourceError, SourceId};
 use crate::span::Span;
 use crate::types::{InternPool, StringId, VariantKind};
-use crate::uir::{BodyMapError, TypeExprId, Uir, UirEnumVariant, UirTypeExprKind};
+use crate::uir::{
+    BodyMapError, TypeExprId, Uir, UirEnumVariant, UirErrorMemberLink, UirTypeExprKind,
+};
 use std::collections::HashMap;
 use std::hash::Hasher;
 
@@ -366,6 +368,7 @@ fn nominal_fingerprint(
     kind: DeclarationKind,
     index: usize,
     cache: &mut Option<TypeExprFingerprintCache>,
+    linked_errors: &[Vec<(usize, UirErrorMemberLink)>],
 ) -> Result<u64, DeclarationError> {
     let mut hasher = StampHasher::default();
     hasher.write_u32(match kind {
@@ -414,13 +417,15 @@ fn nominal_fingerprint(
             });
             hasher.write_usize(decl.member_names.len());
             hasher.write_usize(decl.members.len());
+            for &short in &decl.member_names {
+                valid_name(pool, short, index)?;
+            }
+            for &qualified in &decl.members {
+                valid_name(pool, qualified, index)?;
+            }
             let root = valid_name(pool, decl.name, index)?;
-            let mut linked_count = 0;
-            for (error_index, error) in uir.error_decls.iter().enumerate() {
-                let Some(link) = error.family.filter(|link| link.family as usize == index) else {
-                    continue;
-                };
-                linked_count += 1;
+            let linked = &linked_errors[index];
+            for &(error_index, link) in linked {
                 hasher.write_usize(error_index);
                 hasher.write_u32(link.member);
                 let member = link.member as usize;
@@ -428,18 +433,21 @@ fn nominal_fingerprint(
                     (Some(&short), Some(&qualified)) => {
                         let short = valid_name(pool, short, index)?;
                         let qualified = valid_name(pool, qualified, index)?;
-                        let error_name = valid_name(pool, error.name, index)?;
+                        let error_name =
+                            valid_name(pool, uir.error_decls[error_index].name, index)?;
                         qualified == error_name
                             && qualified.starts_with(root)
                             && qualified.as_bytes().get(root.len()) == Some(&b'.')
-                            && qualified.ends_with(short)
+                            && qualified
+                                .rsplit_once('.')
+                                .is_some_and(|(_, suffix)| suffix == short)
                     }
                     _ => false,
                 };
                 hasher.write_u8(u8::from(valid));
             }
-            hasher.write_usize(linked_count);
-            if linked_count == 0 {
+            hasher.write_usize(linked.len());
+            if linked.is_empty() {
                 for &short in &decl.member_names {
                     hash_name(&mut hasher, pool, short, index)?;
                 }
@@ -638,6 +646,14 @@ impl DeclarationTable {
             }
             order.sort_by_key(|&(source_index, _, _)| source_index);
             let mut cache = None;
+            let mut linked_errors = vec![Vec::new(); uir.error_families.len()];
+            for (error_index, error) in uir.error_decls.iter().enumerate() {
+                if let Some(link) = error.family
+                    && let Some(errors) = linked_errors.get_mut(link.family as usize)
+                {
+                    errors.push((error_index, link));
+                }
+            }
             for (_, kind, index) in order {
                 let (name, span) = match kind {
                     DeclarationKind::Struct => {
@@ -659,7 +675,8 @@ impl DeclarationTable {
                     DeclarationKind::Function => unreachable!(),
                 };
                 let name = valid_name(pool, name, index)?;
-                let fingerprint = nominal_fingerprint(uir, pool, kind, index, &mut cache)?;
+                let fingerprint =
+                    nominal_fingerprint(uir, pool, kind, index, &mut cache, &linked_errors)?;
                 let id = self.stage(
                     &mut batch,
                     Self::key(uir, kind, index, span),
@@ -1566,6 +1583,64 @@ mod tests {
         let result = context.register_declarations(&uir, &pool);
 
         assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
+        assert!(context.declarations().is_empty());
+    }
+
+    #[test]
+    fn nominal_ids_keep_per_kind_uir_indices() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let mut uir = nominal_uir(&mut pool, source, false);
+        uir.struct_decls[0].source_index = 1;
+        let mut second = uir.struct_decls[0].clone();
+        second.name = pool.intern_str("Second");
+        second.source_index = 0;
+        uir.struct_decls.push(second);
+
+        let ids = context.register_declarations(&uir, &pool).unwrap();
+
+        assert_eq!(
+            context.declarations().name(ids.structs[0]).unwrap(),
+            "Second"
+        );
+        assert_eq!(
+            context.declarations().name(ids.structs[1]).unwrap(),
+            "Point"
+        );
+    }
+
+    #[test]
+    fn family_short_name_suffix_collision_conflicts() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "family".into());
+        let mut pool = InternPool::new();
+        let uir = nominal_uir(&mut pool, source, false);
+        context.register_declarations(&uir, &pool).unwrap();
+        let mut mutated = uir.clone();
+        mutated.error_families[0].member_names[0] = pool.intern_str("ailed");
+
+        let result = context.register_declarations(&mutated, &pool);
+
+        assert!(matches!(
+            result,
+            Err(DeclarationError::ConflictingRegistration { .. })
+        ));
+    }
+
+    #[test]
+    fn family_validation_covers_unlinked_member_names() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "family".into());
+        let mut pool = InternPool::new();
+        let mut uir = nominal_uir(&mut pool, source, false);
+        uir.error_families[0]
+            .member_names
+            .push(StringId::from_raw(999));
+
+        let result = context.register_declarations(&uir, &pool);
+
+        assert!(matches!(result, Err(DeclarationError::InvalidName { .. })));
         assert!(context.declarations().is_empty());
     }
 }

@@ -134,8 +134,8 @@ flags match. Error-family member links also carry declaration IDs. Canonical nam
 remain lookup inputs and diagnostic labels. Replaying an already-defined layout is idempotent, and
 `Utf8Error` is laid out on first name resolution. Empty nominal programs skip resolver allocation.
 Acyclic declarations use dependency post-order so valid layouts are constructed once; cycles and
-duplicate-field units return to the source-order work-stack resolver, preserving diagnostic order
-and `InfiniteSize` behavior. Resumable declarations retain per-field progress and accumulated failure
+duplicate-field units return to the declaration-kind-ordered work-stack resolver, preserving
+diagnostic order and `InfiniteSize` behavior. Resumable declarations retain per-field progress and accumulated failure
 state, and each cycle is diagnosed at most once per declaration field and dependency. Type-expression
 collection and resolution use explicit stacks rather than the Rust call stack. Error-family member
 links preserve first-wins lookup and a lexically ordered owner index. Sema resolves every parameter
