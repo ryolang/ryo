@@ -481,12 +481,34 @@ pub struct DeclarationTable {
     by_registration_key: HashMap<RegistrationKey, DeclId>,
 }
 
-#[derive(Default)]
 struct RegistrationBatch {
-    declarations: Vec<Declaration>,
-    names: Vec<crate::extra::ExtraRange>,
-    name_bytes: Vec<u8>,
+    declaration_count: usize,
+    name_count: usize,
+    name_byte_count: usize,
     mappings: Vec<(RegistrationKey, DeclId)>,
+}
+
+impl RegistrationBatch {
+    fn new(table: &DeclarationTable) -> Self {
+        Self {
+            declaration_count: table.declarations.len(),
+            name_count: table.names.len(),
+            name_byte_count: table.name_bytes.len(),
+            mappings: Vec::new(),
+        }
+    }
+
+    fn commit(self, table: &mut DeclarationTable) {
+        for (key, id) in self.mappings {
+            table.by_registration_key.insert(key, id);
+        }
+    }
+
+    fn rollback(self, table: &mut DeclarationTable) {
+        table.declarations.truncate(self.declaration_count);
+        table.names.truncate(self.name_count);
+        table.name_bytes.truncate(self.name_byte_count);
+    }
 }
 
 impl DeclarationTable {
@@ -518,7 +540,7 @@ impl DeclarationTable {
 
     #[allow(clippy::too_many_arguments)]
     fn stage(
-        &self,
+        &mut self,
         batch: &mut RegistrationBatch,
         key: RegistrationKey,
         kind: DeclarationKind,
@@ -545,16 +567,11 @@ impl DeclarationTable {
         }
         let id = DeclId {
             context: self.context,
-            index: u32::try_from(self.declarations.len() + batch.declarations.len())
+            index: u32::try_from(self.declarations.len())
                 .expect("declaration index space exhausted"),
         };
-        push_name(
-            &mut batch.names,
-            &mut batch.name_bytes,
-            self.name_bytes.len(),
-            name,
-        )?;
-        batch.declarations.push(Declaration {
+        push_name(&mut self.names, &mut self.name_bytes, 0, name)?;
+        self.declarations.push(Declaration {
             id,
             kind,
             name: source_name,
@@ -566,124 +583,128 @@ impl DeclarationTable {
         Ok(id)
     }
 
-    fn commit(&mut self, batch: RegistrationBatch) {
-        self.declarations.reserve(batch.declarations.len());
-        self.names.reserve(batch.names.len());
-        self.name_bytes.reserve(batch.name_bytes.len());
-        self.by_registration_key.reserve(batch.mappings.len());
-        self.declarations.extend(batch.declarations);
-        self.names.extend(batch.names);
-        self.name_bytes.extend(batch.name_bytes);
-        for (key, id) in batch.mappings {
-            self.by_registration_key.insert(key, id);
-        }
-    }
-
     pub(crate) fn register_declarations(
         &mut self,
         uir: &Uir,
         pool: &InternPool,
     ) -> Result<DeclarationIds, DeclarationError> {
-        let mut batch = RegistrationBatch::default();
-        let mut ids = DeclarationIds {
-            functions: vec![DeclId::NONE; uir.func_bodies.len()],
-            structs: vec![DeclId::NONE; uir.struct_decls.len()],
-            enums: vec![DeclId::NONE; uir.enum_decls.len()],
-            errors: vec![DeclId::NONE; uir.error_decls.len()],
-            error_families: vec![DeclId::NONE; uir.error_families.len()],
-        };
-        for (index, body) in uir.func_bodies.iter().enumerate() {
-            let name = valid_name(pool, body.name, index)?;
-            ids.functions[index] = self.stage(
-                &mut batch,
-                Self::key(uir, DeclarationKind::Function, index, body.span),
-                DeclarationKind::Function,
-                Some(body.name),
-                name,
-                Some(index),
-                body.span,
-                0,
-            )?;
-        }
-
         let nominal_count = uir.struct_decls.len()
             + uir.enum_decls.len()
             + uir.error_decls.len()
             + uir.error_families.len();
-        let mut order = Vec::with_capacity(nominal_count);
-        for (index, decl) in uir.struct_decls.iter().enumerate() {
-            order.push((decl.source_index, DeclarationKind::Struct, index));
-        }
-        for (index, decl) in uir.enum_decls.iter().enumerate() {
-            order.push((decl.source_index, DeclarationKind::Enum, index));
-        }
-        for (index, decl) in uir.error_families.iter().enumerate() {
-            order.push((decl.source_index, DeclarationKind::ErrorFamily, index));
-        }
-        for (index, decl) in uir.error_decls.iter().enumerate() {
-            order.push((decl.source_index, DeclarationKind::Error, index));
-        }
-        order.sort_by_key(|&(source_index, _, _)| source_index);
-        let mut cache = if order.is_empty() {
-            None
-        } else {
-            Some(TypeExprFingerprintCache::new(uir))
-        };
-        for (_, kind, index) in order {
-            let (name, span) = match kind {
-                DeclarationKind::Struct => {
-                    let decl = &uir.struct_decls[index];
-                    (decl.name, decl.span)
-                }
-                DeclarationKind::Enum => {
-                    let decl = &uir.enum_decls[index];
-                    (decl.name, decl.span)
-                }
-                DeclarationKind::Error => {
-                    let decl = &uir.error_decls[index];
-                    (decl.name, decl.span)
-                }
-                DeclarationKind::ErrorFamily => {
-                    let decl = &uir.error_families[index];
-                    (decl.name, decl.span)
-                }
-                DeclarationKind::Function => unreachable!(),
+        let declaration_count = uir.func_bodies.len() + nominal_count;
+        self.declarations.reserve(declaration_count);
+        self.names.reserve(declaration_count);
+        self.name_bytes
+            .reserve(declaration_count.saturating_mul(16));
+        self.by_registration_key.reserve(declaration_count);
+        let mut batch = RegistrationBatch::new(self);
+        let result = (|| {
+            let mut ids = DeclarationIds {
+                functions: vec![DeclId::NONE; uir.func_bodies.len()],
+                structs: vec![DeclId::NONE; uir.struct_decls.len()],
+                enums: vec![DeclId::NONE; uir.enum_decls.len()],
+                errors: vec![DeclId::NONE; uir.error_decls.len()],
+                error_families: vec![DeclId::NONE; uir.error_families.len()],
             };
-            let name = valid_name(pool, name, index)?;
-            let fingerprint = nominal_fingerprint(
-                uir,
-                pool,
-                kind,
-                index,
-                cache
-                    .as_mut()
-                    .expect("nominal declarations require a fingerprint cache"),
-            )?;
-            let id = self.stage(
-                &mut batch,
-                Self::key(uir, kind, index, span),
-                kind,
-                Some(name_id_for_kind(uir, kind, index)),
-                name,
-                Some(index),
-                span,
-                fingerprint,
-            )?;
-            match kind {
-                DeclarationKind::Struct => ids.structs[index] = id,
-                DeclarationKind::Enum => ids.enums[index] = id,
-                DeclarationKind::Error => ids.errors[index] = id,
-                DeclarationKind::ErrorFamily => ids.error_families[index] = id,
-                DeclarationKind::Function => unreachable!(),
+            for (index, body) in uir.func_bodies.iter().enumerate() {
+                let name = valid_name(pool, body.name, index)?;
+                ids.functions[index] = self.stage(
+                    &mut batch,
+                    Self::key(uir, DeclarationKind::Function, index, body.span),
+                    DeclarationKind::Function,
+                    Some(body.name),
+                    name,
+                    Some(index),
+                    body.span,
+                    0,
+                )?;
+            }
+
+            let mut order = Vec::with_capacity(nominal_count);
+            for (index, decl) in uir.struct_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Struct, index));
+            }
+            for (index, decl) in uir.enum_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Enum, index));
+            }
+            for (index, decl) in uir.error_families.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::ErrorFamily, index));
+            }
+            for (index, decl) in uir.error_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Error, index));
+            }
+            order.sort_by_key(|&(source_index, _, _)| source_index);
+            let mut cache = if order.is_empty() {
+                None
+            } else {
+                Some(TypeExprFingerprintCache::new(uir))
+            };
+            for (_, kind, index) in order {
+                let (name, span) = match kind {
+                    DeclarationKind::Struct => {
+                        let decl = &uir.struct_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Enum => {
+                        let decl = &uir.enum_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Error => {
+                        let decl = &uir.error_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::ErrorFamily => {
+                        let decl = &uir.error_families[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Function => unreachable!(),
+                };
+                let name = valid_name(pool, name, index)?;
+                let fingerprint = nominal_fingerprint(
+                    uir,
+                    pool,
+                    kind,
+                    index,
+                    cache
+                        .as_mut()
+                        .expect("nominal declarations require a fingerprint cache"),
+                )?;
+                let id = self.stage(
+                    &mut batch,
+                    Self::key(uir, kind, index, span),
+                    kind,
+                    Some(name_id_for_kind(uir, kind, index)),
+                    name,
+                    Some(index),
+                    span,
+                    fingerprint,
+                )?;
+                match kind {
+                    DeclarationKind::Struct => ids.structs[index] = id,
+                    DeclarationKind::Enum => ids.enums[index] = id,
+                    DeclarationKind::Error => ids.errors[index] = id,
+                    DeclarationKind::ErrorFamily => ids.error_families[index] = id,
+                    DeclarationKind::Function => unreachable!(),
+                }
+            }
+            Ok(ids)
+        })();
+        match result {
+            Ok(ids) => {
+                batch.commit(self);
+                Ok(ids)
+            }
+            Err(error) => {
+                batch.rollback(self);
+                Err(error)
             }
         }
-        self.commit(batch);
-        Ok(ids)
     }
 
     pub(crate) fn register_utf8_error(&mut self) -> Result<DeclId, DeclarationError> {
-        let mut batch = RegistrationBatch::default();
-        let id = self.stage(
+        let mut batch = RegistrationBatch::new(self);
+        let result = self.stage(
             &mut batch,
             RegistrationKey::Intrinsic(IntrinsicDecl::Utf8Error),
             DeclarationKind::Error,
@@ -692,9 +713,17 @@ impl DeclarationTable {
             None,
             Span::EMPTY,
             0,
-        )?;
-        self.commit(batch);
-        Ok(id)
+        );
+        match result {
+            Ok(id) => {
+                batch.commit(self);
+                Ok(id)
+            }
+            Err(error) => {
+                batch.rollback(self);
+                Err(error)
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
