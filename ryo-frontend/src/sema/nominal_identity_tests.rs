@@ -177,3 +177,28 @@ fn incomplete_nominal_field_annotation_emits_diagnostic_without_panic() {
 
     assert!(sink.has_errors(), "{sink:?}");
 }
+
+#[test]
+fn inferred_body_mapping_ignores_nominal_declaration_ids() {
+    let input = "error Failure\nfn inferred(flag: bool) -> !int:\n\tif flag:\n\t\treturn Failure\n\treturn 1\nfn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    sema.resolve_signatures();
+
+    for (index, &decl) in sema.declaration_ids.functions.iter().enumerate() {
+        assert_eq!(sema.body_index(decl), index);
+    }
+    let inferred_name = sema.pool.find_str("inferred").unwrap();
+    let inferred_decl = sema.name_to_decl[&inferred_name];
+    assert!(error_inference::is_inferred(&sema, inferred_decl));
+}

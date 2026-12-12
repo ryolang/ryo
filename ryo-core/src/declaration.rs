@@ -2,7 +2,7 @@ use crate::artifact::{ArtifactId, CompilationContextId, StampHasher};
 use crate::source::{SourceError, SourceId};
 use crate::span::Span;
 use crate::types::{InternPool, StringId, VariantKind};
-use crate::uir::{TypeExprId, Uir, UirEnumVariant, UirTypeExprKind};
+use crate::uir::{BodyMapError, TypeExprId, Uir, UirEnumVariant, UirTypeExprKind};
 use std::collections::HashMap;
 use std::hash::Hasher;
 
@@ -98,6 +98,10 @@ pub enum DeclarationError {
     InvalidName {
         uir_index: usize,
     },
+    InvalidTypeExpression {
+        uir_index: usize,
+    },
+    InvalidUir(BodyMapError),
     InvalidLayout,
     NameArenaExhausted,
 }
@@ -128,6 +132,10 @@ impl std::fmt::Display for DeclarationError {
                     f,
                     "declaration name for UIR declaration {uir_index} is invalid"
                 )
+            }
+            DeclarationError::InvalidUir(error) => write!(f, "invalid UIR: {error}"),
+            DeclarationError::InvalidTypeExpression { uir_index } => {
+                write!(f, "invalid type expression for UIR declaration {uir_index}")
             }
             DeclarationError::InvalidLayout => {
                 f.write_str("UIR belongs to a different type and layout context")
@@ -177,37 +185,119 @@ fn hash_name(
     Ok(())
 }
 
-fn hash_type_expr(
-    hasher: &mut StampHasher,
-    uir: &Uir,
-    pool: &InternPool,
-    root: TypeExprId,
-    uir_index: usize,
-    work: &mut Vec<TypeExprId>,
-) -> Result<(), DeclarationError> {
-    work.clear();
-    work.push(root);
-    while let Some(id) = work.pop() {
+struct TypeExprFingerprintCache {
+    values: Vec<Option<u64>>,
+    scheduled: Vec<bool>,
+    work: Vec<(TypeExprId, bool)>,
+}
+
+impl TypeExprFingerprintCache {
+    fn new(uir: &Uir) -> Self {
+        Self {
+            values: vec![None; uir.type_exprs.len()],
+            scheduled: vec![false; uir.type_exprs.len()],
+            work: Vec::new(),
+        }
+    }
+
+    fn fingerprint(
+        &mut self,
+        uir: &Uir,
+        pool: &InternPool,
+        root: TypeExprId,
+        uir_index: usize,
+    ) -> Result<u64, DeclarationError> {
+        if let Some(hash) = self.values.get(root.index()).and_then(|hash| *hash) {
+            return Ok(hash);
+        }
+        self.work.clear();
+        self.work.push((root, false));
+        while let Some((id, finish)) = self.work.pop() {
+            if self.values[id.index()].is_some() {
+                continue;
+            }
+            if finish {
+                let hash = self.finish_node(uir, pool, id, uir_index)?;
+                self.values[id.index()] = Some(hash);
+                continue;
+            }
+            if self.scheduled[id.index()] {
+                continue;
+            }
+            self.scheduled[id.index()] = true;
+            self.work.push((id, true));
+            match uir.type_expr(id).kind {
+                UirTypeExprKind::Name { .. } => {}
+                UirTypeExprKind::Anon { fields } => {
+                    self.work.extend(
+                        uir.type_field_list(fields)
+                            .iter()
+                            .rev()
+                            .map(|&(_, type_expr)| (type_expr, false)),
+                    );
+                }
+                UirTypeExprKind::Positional(list) => {
+                    self.work.extend(
+                        uir.type_expr_list(list)
+                            .iter()
+                            .rev()
+                            .map(|&type_expr| (type_expr, false)),
+                    );
+                }
+                UirTypeExprKind::ErrorUnion {
+                    error_set,
+                    success,
+                    inferred: _,
+                } => {
+                    self.work.push((success, false));
+                    self.work.extend(
+                        uir.type_expr_list(error_set)
+                            .iter()
+                            .rev()
+                            .map(|&type_expr| (type_expr, false)),
+                    );
+                }
+            }
+        }
+        self.values[root.index()].ok_or(DeclarationError::InvalidTypeExpression { uir_index })
+    }
+
+    fn finish_node(
+        &self,
+        uir: &Uir,
+        pool: &InternPool,
+        id: TypeExprId,
+        uir_index: usize,
+    ) -> Result<u64, DeclarationError> {
+        let mut hasher = StampHasher::default();
         match uir.type_expr(id).kind {
             UirTypeExprKind::Name { name, is_view } => {
                 hasher.write_u32(0);
                 hasher.write_u8(u8::from(is_view));
-                hash_name(hasher, pool, name, uir_index)?;
+                hash_name(&mut hasher, pool, name, uir_index)?;
             }
             UirTypeExprKind::Anon { fields } => {
                 let fields = uir.type_field_list(fields);
                 hasher.write_u32(1);
                 hasher.write_usize(fields.len());
-                for &(name, _) in fields {
-                    hash_name(hasher, pool, name, uir_index)?;
+                for &(name, child) in fields {
+                    hash_name(&mut hasher, pool, name, uir_index)?;
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
                 }
-                work.extend(fields.iter().rev().map(|&(_, type_expr)| type_expr));
             }
             UirTypeExprKind::Positional(list) => {
                 let elements = uir.type_expr_list(list);
                 hasher.write_u32(2);
                 hasher.write_usize(elements.len());
-                work.extend(elements.iter().rev().copied());
+                for child in elements {
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
+                }
             }
             UirTypeExprKind::ErrorUnion {
                 error_set,
@@ -218,11 +308,32 @@ fn hash_type_expr(
                 hasher.write_u32(3);
                 hasher.write_u8(u8::from(inferred));
                 hasher.write_usize(elements.len());
-                work.push(success);
-                work.extend(elements.iter().rev().copied());
+                for child in elements {
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
+                }
+                hasher.write_u64(
+                    self.values[success.index()]
+                        .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                );
             }
         }
+        Ok(hasher.finish())
     }
+}
+
+fn hash_type_expr(
+    hasher: &mut StampHasher,
+    uir: &Uir,
+    pool: &InternPool,
+    root: TypeExprId,
+    uir_index: usize,
+    cache: &mut TypeExprFingerprintCache,
+) -> Result<(), DeclarationError> {
+    let hash = cache.fingerprint(uir, pool, root, uir_index)?;
+    hasher.write_u64(hash);
     Ok(())
 }
 
@@ -232,7 +343,7 @@ fn hash_variant(
     pool: &InternPool,
     variant: &UirEnumVariant,
     uir_index: usize,
-    work: &mut Vec<TypeExprId>,
+    cache: &mut TypeExprFingerprintCache,
 ) -> Result<(), DeclarationError> {
     hash_name(hasher, pool, variant.name, uir_index)?;
     hasher.write_u8(match variant.kind {
@@ -243,7 +354,7 @@ fn hash_variant(
     hasher.write_usize(variant.fields.len());
     for field in &variant.fields {
         hash_name(hasher, pool, field.name, uir_index)?;
-        hash_type_expr(hasher, uir, pool, field.type_expr, uir_index, work)?;
+        hash_type_expr(hasher, uir, pool, field.type_expr, uir_index, cache)?;
     }
     Ok(())
 }
@@ -253,9 +364,9 @@ fn nominal_fingerprint(
     pool: &InternPool,
     kind: DeclarationKind,
     index: usize,
+    cache: &mut TypeExprFingerprintCache,
 ) -> Result<u64, DeclarationError> {
     let mut hasher = StampHasher::default();
-    let mut work = Vec::new();
     hasher.write_u32(match kind {
         DeclarationKind::Struct => 1,
         DeclarationKind::Enum => 2,
@@ -271,7 +382,7 @@ fn nominal_fingerprint(
             hasher.write_usize(decl.fields.len());
             for field in &decl.fields {
                 hash_name(&mut hasher, pool, field.name, index)?;
-                hash_type_expr(&mut hasher, uir, pool, field.type_expr, index, &mut work)?;
+                hash_type_expr(&mut hasher, uir, pool, field.type_expr, index, cache)?;
             }
         }
         DeclarationKind::Enum => {
@@ -279,7 +390,7 @@ fn nominal_fingerprint(
             hasher.write_u8(u8::from(decl.attrs.derive_eq));
             hasher.write_usize(decl.variants.len());
             for variant in &decl.variants {
-                hash_variant(&mut hasher, uir, pool, variant, index, &mut work)?;
+                hash_variant(&mut hasher, uir, pool, variant, index, cache)?;
             }
         }
         DeclarationKind::Error => {
@@ -291,7 +402,7 @@ fn nominal_fingerprint(
             } else {
                 hasher.write_u8(0);
             }
-            hash_variant(&mut hasher, uir, pool, &decl.payload, index, &mut work)?;
+            hash_variant(&mut hasher, uir, pool, &decl.payload, index, cache)?;
         }
         DeclarationKind::ErrorFamily => {
             let decl = &uir.error_families[index];
@@ -486,6 +597,11 @@ impl DeclarationTable {
             order.push((decl.source_index, DeclarationKind::Error, index));
         }
         order.sort_by_key(|&(source_index, _, _)| source_index);
+        let mut cache = if order.is_empty() {
+            None
+        } else {
+            Some(TypeExprFingerprintCache::new(uir))
+        };
         for (_, kind, index) in order {
             let (name, span) = match kind {
                 DeclarationKind::Struct => {
@@ -507,7 +623,15 @@ impl DeclarationTable {
                 DeclarationKind::Function => unreachable!(),
             };
             let name = valid_name(pool, name, index)?;
-            let fingerprint = nominal_fingerprint(uir, pool, kind, index)?;
+            let fingerprint = nominal_fingerprint(
+                uir,
+                pool,
+                kind,
+                index,
+                cache
+                    .as_mut()
+                    .expect("nominal declarations require a fingerprint cache"),
+            )?;
             let id = self.stage(
                 &mut batch,
                 Self::key(uir, kind, index, span),
@@ -1307,5 +1431,95 @@ mod tests {
             result,
             Err(DeclarationError::ConflictingRegistration { .. })
         ));
+    }
+
+    fn shared_nested_type(pool: &mut InternPool) -> (Uir, TypeExprId) {
+        let mut builder = UirBuilder::new();
+        let int = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+        let mut current = int;
+        for _ in 0..30 {
+            current = builder.type_positional(&[current, current], Span::EMPTY);
+        }
+        (builder.finish().with_layout_context(pool), current)
+    }
+
+    #[test]
+    fn shared_type_exprs_are_hashed_once_and_match_copies() {
+        let mut first_pool = InternPool::new();
+        let (first_uir, first_root) = shared_nested_type(&mut first_pool);
+        let mut first_cache = TypeExprFingerprintCache::new(&first_uir);
+
+        let first = first_cache
+            .fingerprint(&first_uir, &first_pool, first_root, 0)
+            .unwrap();
+
+        assert_eq!(first_cache.values.iter().flatten().count(), 31);
+        assert_eq!(
+            first_cache
+                .fingerprint(&first_uir, &first_pool, first_root, 0)
+                .unwrap(),
+            first
+        );
+        let mut second_pool = InternPool::new();
+        second_pool.intern_str("padding");
+        let (second_uir, second_root) = shared_nested_type(&mut second_pool);
+        let mut second_cache = TypeExprFingerprintCache::new(&second_uir);
+        assert_eq!(
+            second_cache
+                .fingerprint(&second_uir, &second_pool, second_root, 0)
+                .unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn direct_registration_rejects_out_of_range_type_expr_and_rolls_back() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let mut uir = nominal_uir(&mut pool, source, true);
+        let original = uir.struct_decls[0].fields[0].type_expr;
+        uir.struct_decls[0].fields[0].type_expr = TypeExprId::from_raw(999);
+
+        let result = context.register_declarations(&uir, &pool);
+
+        assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
+        assert!(context.declarations().is_empty());
+        uir.struct_decls[0].fields[0].type_expr = original;
+        let ids = context.register_declarations(&uir, &pool).unwrap();
+        assert_eq!(ids.functions[0].index(), 0);
+        assert_eq!(ids.structs[0].index(), 1);
+    }
+
+    #[test]
+    fn direct_registration_rejects_type_expr_cycles() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let mut builder = UirBuilder::new();
+        let int = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+        let cycle = builder.type_positional(&[int], Span::EMPTY);
+        builder.add_function(pool.intern_str("main"), vec![], None, &[], Span::EMPTY);
+        builder.add_struct_decl(UirStructDecl {
+            name: pool.intern_str("Point"),
+            name_span: Span::EMPTY,
+            attrs: crate::ast::StructAttrs::default(),
+            fields: vec![UirStructField {
+                name: pool.intern_str("value"),
+                type_expr: cycle,
+                span: Span::EMPTY,
+            }],
+            span: Span::EMPTY,
+            source_index: 0,
+        });
+        let mut uir = builder.finish().with_layout_context(&pool);
+        uir.type_expr_lists[0] = cycle;
+        uir.func_bodies[0].span.source = source;
+        uir.struct_decls[0].span.source = source;
+
+        let result = context.register_declarations(&uir, &pool);
+
+        assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
+        assert!(context.declarations().is_empty());
     }
 }

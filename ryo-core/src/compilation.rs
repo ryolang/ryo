@@ -2,7 +2,7 @@ use crate::artifact::CompilationContextId;
 use crate::declaration::{DeclId, DeclarationError, DeclarationIds, DeclarationTable};
 use crate::source::{SourceDb, SourceError, SourceId};
 use crate::types::InternPool;
-use crate::uir::Uir;
+use crate::uir::{Uir, UirBodyMap};
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -44,6 +44,18 @@ impl CompilationContext {
         &mut self,
         uir: &Uir,
         pool: &InternPool,
+    ) -> Result<DeclarationIds, DeclarationError> {
+        let body_map = uir
+            .compute_body_map()
+            .map_err(DeclarationError::InvalidUir)?;
+        self.register_declarations_with_body_map(uir, pool, &body_map)
+    }
+
+    pub fn register_declarations_with_body_map(
+        &mut self,
+        uir: &Uir,
+        pool: &InternPool,
+        _body_map: &UirBodyMap,
     ) -> Result<DeclarationIds, DeclarationError> {
         uir.require_layout(pool)
             .map_err(|_| DeclarationError::InvalidLayout)?;

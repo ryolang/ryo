@@ -129,7 +129,8 @@ lazily on first resolution.
 `sema/resolution.rs` declares nominal shells and resolves their fields and layouts with explicit
 pending/in-progress/defined/failed states keyed by `DeclId`. `InternPool` uses one `DeclId -> TypeId`
 map for structs, enums, and declared errors, so equal names with different declaration IDs have
-different types and layouts. Error-family member links also carry declaration IDs. Canonical names
+different types and independent layout entries. Physical layouts may be identical when fields and
+flags match. Error-family member links also carry declaration IDs. Canonical names
 remain lookup inputs and diagnostic labels. Replaying an already-defined layout is idempotent, and
 `Utf8Error` is laid out on first name resolution. Empty nominal programs skip resolver allocation.
 Acyclic declarations use dependency post-order so valid layouts are constructed once; cycles and

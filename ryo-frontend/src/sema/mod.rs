@@ -547,8 +547,8 @@ impl<'a> Sema<'a> {
                 None
             }
         };
-        let (declaration_ids, registration_error) = if body_map.is_some() {
-            match context.register_declarations(uir, pool) {
+        let (declaration_ids, registration_error) = if let Some(body_map) = &body_map {
+            match context.register_declarations_with_body_map(uir, pool, body_map) {
                 Ok(ids) => (ids, None),
                 Err(error) => {
                     sink.emit(Diag::error(
