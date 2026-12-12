@@ -5,6 +5,20 @@ use crate::types::InternPool;
 use crate::uir::{Uir, UirBodyMap};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationRegistration {
+    pub ids: DeclarationIds,
+    pub body_map: UirBodyMap,
+}
+
+impl std::ops::Deref for DeclarationRegistration {
+    type Target = DeclarationIds;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
 #[derive(Debug)]
 pub struct CompilationContext {
     sources: SourceDb,
@@ -44,19 +58,10 @@ impl CompilationContext {
         &mut self,
         uir: &Uir,
         pool: &InternPool,
-    ) -> Result<DeclarationIds, DeclarationError> {
+    ) -> Result<DeclarationRegistration, DeclarationError> {
         let body_map = uir
             .compute_body_map()
             .map_err(DeclarationError::InvalidUir)?;
-        self.register_declarations_with_body_map(uir, pool, &body_map)
-    }
-
-    pub fn register_declarations_with_body_map(
-        &mut self,
-        uir: &Uir,
-        pool: &InternPool,
-        _body_map: &UirBodyMap,
-    ) -> Result<DeclarationIds, DeclarationError> {
         uir.require_layout(pool)
             .map_err(|_| DeclarationError::InvalidLayout)?;
         let spans = uir
@@ -74,7 +79,8 @@ impl CompilationContext {
                     .map_err(DeclarationError::InvalidSource)?;
             }
         }
-        self.declarations.register_declarations(uir, pool)
+        let ids = self.declarations.register_declarations(uir, pool)?;
+        Ok(DeclarationRegistration { ids, body_map })
     }
 
     pub fn register_utf8_error(&mut self, _pool: &InternPool) -> Result<DeclId, DeclarationError> {

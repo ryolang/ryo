@@ -536,32 +536,19 @@ impl<'a> Sema<'a> {
         context: &'a mut CompilationContext,
     ) -> Self {
         let n = uir.func_bodies.len();
-        let body_map = match uir.compute_body_map() {
-            Ok(map) => Some(map),
-            Err(error) => {
-                sink.emit(Diag::error(
-                    Span::EMPTY,
-                    DiagCode::InternalError,
-                    format!("invalid UIR: {error}"),
-                ));
-                None
-            }
-        };
-        let (declaration_ids, registration_error) = if let Some(body_map) = &body_map {
-            match context.register_declarations_with_body_map(uir, pool, body_map) {
-                Ok(ids) => (ids, None),
+        let (body_map, declaration_ids, registration_error) =
+            match context.register_declarations(uir, pool) {
+                Ok(registration) => (Some(registration.body_map), registration.ids, None),
                 Err(error) => {
-                    sink.emit(Diag::error(
-                        Span::EMPTY,
-                        DiagCode::InternalError,
-                        format!("declaration registration failed: {error}"),
-                    ));
-                    (DeclarationIds::default(), Some(error))
+                    let message = if matches!(error, DeclarationError::InvalidUir(_)) {
+                        format!("invalid UIR: {error}")
+                    } else {
+                        format!("declaration registration failed: {error}")
+                    };
+                    sink.emit(Diag::error(Span::EMPTY, DiagCode::InternalError, message));
+                    (None, DeclarationIds::default(), Some(error))
                 }
-            }
-        } else {
-            (DeclarationIds::default(), None)
-        };
+            };
         let body_slots = declaration_ids
             .functions
             .iter()

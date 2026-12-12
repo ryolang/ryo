@@ -405,7 +405,11 @@ mod tests {
                 span: ryo_core::span::Span::in_source(source, start, start + 4),
             });
         }
-        context.register_declarations(&uir, pool).unwrap().functions
+        context
+            .register_declarations(&uir, pool)
+            .unwrap()
+            .ids
+            .functions
     }
 
     fn register_main(context: &mut CompilationContext, pool: &mut InternPool) -> DeclId {

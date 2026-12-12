@@ -412,12 +412,39 @@ fn nominal_fingerprint(
                 crate::ast::DeclVisibility::Package => 2,
             });
             hasher.write_usize(decl.member_names.len());
-            for &short in &decl.member_names {
-                hash_name(&mut hasher, pool, short, index)?;
-            }
             hasher.write_usize(decl.members.len());
-            for &qualified in &decl.members {
-                hash_name(&mut hasher, pool, qualified, index)?;
+            let root = valid_name(pool, decl.name, index)?;
+            let mut linked_count = 0;
+            for (error_index, error) in uir.error_decls.iter().enumerate() {
+                let Some(link) = error.family.filter(|link| link.family as usize == index) else {
+                    continue;
+                };
+                linked_count += 1;
+                hasher.write_usize(error_index);
+                hasher.write_u32(link.member);
+                let member = link.member as usize;
+                let valid = match (decl.member_names.get(member), decl.members.get(member)) {
+                    (Some(&short), Some(&qualified)) => {
+                        let short = valid_name(pool, short, index)?;
+                        let qualified = valid_name(pool, qualified, index)?;
+                        let error_name = valid_name(pool, error.name, index)?;
+                        qualified == error_name
+                            && qualified.starts_with(root)
+                            && qualified.as_bytes().get(root.len()) == Some(&b'.')
+                            && qualified.ends_with(short)
+                    }
+                    _ => false,
+                };
+                hasher.write_u8(u8::from(valid));
+            }
+            hasher.write_usize(linked_count);
+            if linked_count == 0 {
+                for &short in &decl.member_names {
+                    hash_name(&mut hasher, pool, short, index)?;
+                }
+                for &qualified in &decl.members {
+                    hash_name(&mut hasher, pool, qualified, index)?;
+                }
             }
         }
         DeclarationKind::Function => unreachable!(),
@@ -747,7 +774,7 @@ mod tests {
     ) -> Result<Vec<DeclId>, DeclarationError> {
         context
             .register_declarations(uir, pool)
-            .map(|ids| ids.functions)
+            .map(|registration| registration.ids.functions)
     }
 
     trait FunctionRegistration {
