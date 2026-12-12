@@ -330,8 +330,9 @@ fn hash_type_expr(
     pool: &InternPool,
     root: TypeExprId,
     uir_index: usize,
-    cache: &mut TypeExprFingerprintCache,
+    cache: &mut Option<TypeExprFingerprintCache>,
 ) -> Result<(), DeclarationError> {
+    let cache = cache.get_or_insert_with(|| TypeExprFingerprintCache::new(uir));
     let hash = cache.fingerprint(uir, pool, root, uir_index)?;
     hasher.write_u64(hash);
     Ok(())
@@ -343,7 +344,7 @@ fn hash_variant(
     pool: &InternPool,
     variant: &UirEnumVariant,
     uir_index: usize,
-    cache: &mut TypeExprFingerprintCache,
+    cache: &mut Option<TypeExprFingerprintCache>,
 ) -> Result<(), DeclarationError> {
     hash_name(hasher, pool, variant.name, uir_index)?;
     hasher.write_u8(match variant.kind {
@@ -364,7 +365,7 @@ fn nominal_fingerprint(
     pool: &InternPool,
     kind: DeclarationKind,
     index: usize,
-    cache: &mut TypeExprFingerprintCache,
+    cache: &mut Option<TypeExprFingerprintCache>,
 ) -> Result<u64, DeclarationError> {
     let mut hasher = StampHasher::default();
     hasher.write_u32(match kind {
@@ -489,12 +490,12 @@ struct RegistrationBatch {
 }
 
 impl RegistrationBatch {
-    fn new(table: &DeclarationTable) -> Self {
+    fn new(table: &DeclarationTable, capacity: usize) -> Self {
         Self {
             declaration_count: table.declarations.len(),
             name_count: table.names.len(),
             name_byte_count: table.name_bytes.len(),
-            mappings: Vec::new(),
+            mappings: Vec::with_capacity(capacity),
         }
     }
 
@@ -598,18 +599,18 @@ impl DeclarationTable {
         self.name_bytes
             .reserve(declaration_count.saturating_mul(16));
         self.by_registration_key.reserve(declaration_count);
-        let mut batch = RegistrationBatch::new(self);
+        let mut batch = RegistrationBatch::new(self, declaration_count);
         let result = (|| {
             let mut ids = DeclarationIds {
-                functions: vec![DeclId::NONE; uir.func_bodies.len()],
-                structs: vec![DeclId::NONE; uir.struct_decls.len()],
-                enums: vec![DeclId::NONE; uir.enum_decls.len()],
-                errors: vec![DeclId::NONE; uir.error_decls.len()],
-                error_families: vec![DeclId::NONE; uir.error_families.len()],
+                functions: Vec::with_capacity(uir.func_bodies.len()),
+                structs: Vec::with_capacity(uir.struct_decls.len()),
+                enums: Vec::with_capacity(uir.enum_decls.len()),
+                errors: Vec::with_capacity(uir.error_decls.len()),
+                error_families: Vec::with_capacity(uir.error_families.len()),
             };
             for (index, body) in uir.func_bodies.iter().enumerate() {
                 let name = valid_name(pool, body.name, index)?;
-                ids.functions[index] = self.stage(
+                let id = self.stage(
                     &mut batch,
                     Self::key(uir, DeclarationKind::Function, index, body.span),
                     DeclarationKind::Function,
@@ -619,6 +620,7 @@ impl DeclarationTable {
                     body.span,
                     0,
                 )?;
+                ids.functions.push(id);
             }
 
             let mut order = Vec::with_capacity(nominal_count);
@@ -635,11 +637,7 @@ impl DeclarationTable {
                 order.push((decl.source_index, DeclarationKind::Error, index));
             }
             order.sort_by_key(|&(source_index, _, _)| source_index);
-            let mut cache = if order.is_empty() {
-                None
-            } else {
-                Some(TypeExprFingerprintCache::new(uir))
-            };
+            let mut cache = None;
             for (_, kind, index) in order {
                 let (name, span) = match kind {
                     DeclarationKind::Struct => {
@@ -661,15 +659,7 @@ impl DeclarationTable {
                     DeclarationKind::Function => unreachable!(),
                 };
                 let name = valid_name(pool, name, index)?;
-                let fingerprint = nominal_fingerprint(
-                    uir,
-                    pool,
-                    kind,
-                    index,
-                    cache
-                        .as_mut()
-                        .expect("nominal declarations require a fingerprint cache"),
-                )?;
+                let fingerprint = nominal_fingerprint(uir, pool, kind, index, &mut cache)?;
                 let id = self.stage(
                     &mut batch,
                     Self::key(uir, kind, index, span),
@@ -681,10 +671,10 @@ impl DeclarationTable {
                     fingerprint,
                 )?;
                 match kind {
-                    DeclarationKind::Struct => ids.structs[index] = id,
-                    DeclarationKind::Enum => ids.enums[index] = id,
-                    DeclarationKind::Error => ids.errors[index] = id,
-                    DeclarationKind::ErrorFamily => ids.error_families[index] = id,
+                    DeclarationKind::Struct => ids.structs.push(id),
+                    DeclarationKind::Enum => ids.enums.push(id),
+                    DeclarationKind::Error => ids.errors.push(id),
+                    DeclarationKind::ErrorFamily => ids.error_families.push(id),
                     DeclarationKind::Function => unreachable!(),
                 }
             }
@@ -703,7 +693,7 @@ impl DeclarationTable {
     }
 
     pub(crate) fn register_utf8_error(&mut self) -> Result<DeclId, DeclarationError> {
-        let mut batch = RegistrationBatch::new(self);
+        let mut batch = RegistrationBatch::new(self, 1);
         let result = self.stage(
             &mut batch,
             RegistrationKey::Intrinsic(IntrinsicDecl::Utf8Error),
