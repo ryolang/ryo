@@ -26,6 +26,32 @@ fn main():
 	run(false)
 "#;
 
+const NOMINAL_IDENTITY_SMOKE: &str = r#"struct Point:
+	value: int
+enum Choice:
+	Number(int)
+errors Io:
+	Failed(str)
+fn inferred(flag: bool) -> !int:
+	if flag:
+		return Io.Failed("bad")
+	return 7
+fn main():
+	point = Point{value=7}
+	choice = Choice.Number(point.value)
+	match choice:
+		Number(value): print(int_to_str(value) + "\n")
+	first = inferred(false) catch:
+		Io.Failed(message): 1
+	second = inferred(true) catch:
+		Io.Failed(message): 2
+	print(int_to_str(first) + "\n")
+	print(int_to_str(second) + "\n")
+	text = b"\xff".to_str() catch:
+		Utf8Error(_): "utf8-error"
+	print(text + "\n")
+"#;
+
 type BindingArtifacts = (
     Vec<Tir>,
     Vec<Flow>,
@@ -339,6 +365,7 @@ fn run_binding_execution_child(case: usize) -> bool {
         3 => DUPLICATE_MOVE_PARAMS,
         4 => DUPLICATE_MOVE_INOUT_PARAMS,
         5 => CONDITIONAL_INOUT_CLEANUP,
+        6 => NOMINAL_IDENTITY_SMOKE,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -521,5 +548,17 @@ fn branch_exit_cleanup_after_inout_runs_in_jit_and_aot() {
         "branch_exit_cleanup_after_inout_runs_in_jit_and_aot",
         5,
         "kept\ndone\ndone\n",
+    );
+}
+
+#[test]
+fn nominal_identity_execution_matches_optimized_and_unoptimized() {
+    if run_binding_execution_child(6) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "nominal_identity_execution_matches_optimized_and_unoptimized",
+        6,
+        "7\n7\n2\nutf8-error\n",
     );
 }

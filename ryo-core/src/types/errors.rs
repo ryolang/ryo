@@ -21,12 +21,16 @@ impl InternPool {
         id
     }
 
-    pub fn declare_error(&mut self, name: StringId) -> TypeId {
-        if let Some(&id) = self.error_names.get(&name) {
+    pub fn declare_error(&mut self, decl: DeclId, _name: StringId) -> TypeId {
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::DeclaredError),
+                "nominal declaration kind changed"
+            );
             return id;
         }
         let id = self.push_error_item(Tag::DeclaredError, u32::MAX);
-        self.error_names.insert(name, id);
+        self.nominal_types.insert(decl, id);
         id
     }
 
@@ -39,6 +43,7 @@ impl InternPool {
             payload.name,
             std::slice::from_ref(&payload),
             StructFlags::default(),
+            false,
         );
     }
 
@@ -97,7 +102,7 @@ impl InternPool {
             })
             .collect();
         let id = self.push_error_item(Tag::ErrorSet, u32::MAX);
-        self.define_enum_layout(id, name, &variants, StructFlags::default());
+        self.define_enum_layout(id, name, &variants, StructFlags::default(), true);
         let member_words: Vec<_> = canonical.iter().map(|member| member.raw()).collect();
         self.extra.extend_from_slice(&member_words);
         self.error_sets.insert(canonical, id);
@@ -133,7 +138,7 @@ impl InternPool {
             },
         ];
         let id = self.push_error_item(Tag::ErrorUnion, u32::MAX);
-        self.define_enum_layout(id, name, &variants, StructFlags::default());
+        self.define_enum_layout(id, name, &variants, StructFlags::default(), false);
         self.error_unions.insert((error_set, success), id);
         id
     }
@@ -202,34 +207,36 @@ impl InternPool {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use crate::declaration::DeclId;
 
     fn error_with_fields(
         pool: &mut InternPool,
+        decl: DeclId,
         name: &str,
         kind: VariantKind,
         fields: Vec<(StringId, TypeId)>,
     ) -> TypeId {
         let name = pool.intern_str(name);
-        let id = pool.declare_error(name);
+        let id = pool.declare_error(decl, name);
         pool.define_error(id, EnumVariantDef { name, kind, fields });
         id
     }
 
-    fn unit_error(pool: &mut InternPool, name: &str) -> TypeId {
-        error_with_fields(pool, name, VariantKind::Unit, vec![])
+    fn unit_error(pool: &mut InternPool, decl: DeclId, name: &str) -> TypeId {
+        error_with_fields(pool, decl, name, VariantKind::Unit, vec![])
     }
 
     #[test]
     fn union_members_are_canonical_and_single_sets_collapse() {
         let mut pool = InternPool::new();
-        let a = unit_error(&mut pool, "A");
-        let b = unit_error(&mut pool, "B");
+        let a = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let b = unit_error(&mut pool, DeclId::synthetic(1), "B");
 
         assert_eq!(pool.kind(a), TypeKind::DeclaredError);
         assert_ne!(a, pool.error_type());
         assert!(!pool.is_error(a));
         let a_name = pool.intern_str("A");
-        assert_eq!(pool.declare_error(a_name), a);
+        assert_eq!(pool.declare_error(DeclId::synthetic(0), a_name), a);
         assert_eq!(pool.error_set(&[a]), a);
         assert_eq!(pool.error_set(&[a, a]), a);
 
@@ -260,7 +267,13 @@ mod tests {
         let mut pool = InternPool::new();
         let message = pool.intern_str("message");
         let str_ = pool.str_();
-        let a = error_with_fields(&mut pool, "A", VariantKind::Named, vec![(message, str_)]);
+        let a = error_with_fields(
+            &mut pool,
+            DeclId::synthetic(0),
+            "A",
+            VariantKind::Named,
+            vec![(message, str_)],
+        );
         let union = pool.error_union(a, pool.str_());
         let ok = pool.intern_str("Ok");
         let err = pool.intern_str("Err");
@@ -280,8 +293,8 @@ mod tests {
         assert_eq!(variants[1].kind, VariantKind::Tuple);
         assert_eq!(variants[1].fields[0].ty, a);
 
-        let b = unit_error(&mut pool, "B");
-        let c = unit_error(&mut pool, "C");
+        let b = unit_error(&mut pool, DeclId::synthetic(1), "B");
+        let c = unit_error(&mut pool, DeclId::synthetic(2), "C");
         let copy_set = pool.error_set(&[b, c]);
         let copy_union = pool.error_union(copy_set, pool.int());
         assert_eq!(pool.enum_view(copy_set).len(), 2);
@@ -318,5 +331,44 @@ mod tests {
 
         let void_union = pool.error_union(empty, pool.void());
         assert_eq!(pool.size_align(void_union), (4, 4));
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::super::*;
+    use crate::declaration::DeclId;
+
+    #[test]
+    fn error_set_keeps_same_named_distinct_declarations() {
+        let mut pool = InternPool::new();
+        let name = pool.intern_str("Failure");
+        let first = pool.declare_error(DeclId::synthetic(0), name);
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+        let second = pool.declare_error(DeclId::synthetic(1), name);
+        pool.define_error(
+            second,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+
+        let set = pool.error_set(&[first, second]);
+
+        assert_ne!(first, second);
+        assert_eq!(pool.error_set_view(set).members, vec![first, second]);
+        let variants: Vec<_> = pool.enum_view(set).variants().collect();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].name, name);
+        assert_eq!(variants[1].name, name);
     }
 }

@@ -35,6 +35,7 @@
 //! newtype keeps every other payoff and we can revisit if the
 //! exhaustiveness loss bites later.
 
+use crate::declaration::DeclId;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
@@ -210,10 +211,10 @@ pub enum TypeKind {
     /// declared name. Fields and layout read back via
     /// [`InternPool::struct_view`].
     AnonStruct,
-    /// Nominal struct (M9). Identity is the declared name; layout and
+    /// Nominal struct (M9). Identity is its declaration ID; layout and
     /// fields are read back via [`InternPool::struct_view`].
     Struct,
-    /// Nominal enum (M11). Identity is the declared name; variants and
+    /// Nominal enum (M11). Identity is its declaration ID; variants and
     /// layout are read back via [`InternPool::enum_view`].
     Enum,
     /// Nominal single-variant error with an enum-shaped runtime layout.
@@ -489,20 +490,13 @@ pub struct InternPool {
     /// hash are computed by reading the matching byte range out of
     /// `string_bytes`.
     string_dedup: HashTable<StringId>,
+    /// Intern-time content hash and UTF-8 validity for each `StringId`.
+    string_metadata: Vec<(u64, bool)>,
 
-    /// Nominal dedup for structs (M9): struct identity is the declared
-    /// name, so re-declaring the same name returns the same `TypeId`.
-    /// Unlike `type_dedup` this is a plain map — the key is the
-    /// `StringId` handle itself, no arena probing needed.
-    struct_names: std::collections::HashMap<StringId, TypeId>,
+    /// Nominal structs, enums, and declared errors keyed by compilation identity.
+    nominal_types: std::collections::HashMap<DeclId, TypeId>,
 
-    /// Nominal dedup for enums (M11); same identity rule as
-    /// `struct_names`. Cross-kind collisions are rejected upstream.
-    enum_names: std::collections::HashMap<StringId, TypeId>,
-
-    /// Declared errors are nominal; structural sets and unions have
-    /// independent canonical dedup domains.
-    error_names: std::collections::HashMap<StringId, TypeId>,
+    /// Structural error sets and unions have independent canonical dedup domains.
     error_sets: std::collections::HashMap<Vec<TypeId>, TypeId>,
     error_unions: std::collections::HashMap<(TypeId, TypeId), TypeId>,
     inferred_error_unions: std::collections::HashMap<TypeId, TypeId>,
@@ -602,6 +596,10 @@ impl InternPool {
         self.identity
     }
 
+    pub fn nominal_type(&self, decl: DeclId) -> Option<TypeId> {
+        self.nominal_types.get(&decl).copied()
+    }
+
     pub fn new() -> Self {
         let mut pool = Self {
             identity: crate::artifact::ArtifactId::fresh(),
@@ -611,9 +609,8 @@ impl InternPool {
             string_bytes: Vec::new(),
             strings: Vec::new(),
             string_dedup: HashTable::new(),
-            struct_names: std::collections::HashMap::new(),
-            enum_names: std::collections::HashMap::new(),
-            error_names: std::collections::HashMap::new(),
+            string_metadata: Vec::new(),
+            nominal_types: std::collections::HashMap::new(),
             error_sets: std::collections::HashMap::new(),
             error_unions: std::collections::HashMap::new(),
             inferred_error_unions: std::collections::HashMap::new(),
@@ -943,15 +940,18 @@ impl InternPool {
 
     // ----- Structs (M9) -----
 
-    /// Reserve the identity of a struct by name. Deduped: declaring
-    /// the same name twice returns the same `TypeId`.
+    /// Reserve a struct identity. Repeating its declaration returns the same `TypeId`.
     ///
     /// The item is pushed with `data == u32::MAX` (declared, not yet
     /// defined) so that self-references and cycles can be *detected*
     /// by the producer before layout is computed. `define_struct`
     /// fills the payload once all field types are fully defined.
-    pub fn declare_struct(&mut self, name: StringId) -> TypeId {
-        if let Some(&id) = self.struct_names.get(&name) {
+    pub fn declare_struct(&mut self, decl: DeclId, _name: StringId) -> TypeId {
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::Struct),
+                "nominal declaration kind changed"
+            );
             return id;
         }
         let id = TypeId(
@@ -962,7 +962,7 @@ impl InternPool {
             tag: Tag::Struct,
             data: u32::MAX,
         });
-        self.struct_names.insert(name, id);
+        self.nominal_types.insert(decl, id);
         id
     }
 
@@ -972,6 +972,16 @@ impl InternPool {
             self.items.get(id.0 as usize),
             Some(Item {
                 tag: Tag::Struct,
+                data
+            }) if *data != u32::MAX
+        )
+    }
+
+    pub fn is_defined_nominal(&self, id: TypeId) -> bool {
+        matches!(
+            self.items.get(id.0 as usize),
+            Some(Item {
+                tag: Tag::Struct | Tag::Enum | Tag::DeclaredError,
                 data
             }) if *data != u32::MAX
         )
@@ -1086,12 +1096,15 @@ impl InternPool {
 
     // ----- Enums (M11) -----
 
-    /// Reserve the identity of an enum by name. Deduped: declaring
-    /// the same name twice returns the same `TypeId` — two-phase,
-    /// exactly like [`InternPool::declare_struct`]: `data == u32::MAX`
-    /// until `define_enum` fills the payload.
-    pub fn declare_enum(&mut self, name: StringId) -> TypeId {
-        if let Some(&id) = self.enum_names.get(&name) {
+    /// Reserve an enum identity. Repeating its declaration returns the same `TypeId`.
+    /// The two-phase representation matches [`InternPool::declare_struct`]:
+    /// `data == u32::MAX` until `define_enum` fills the payload.
+    pub fn declare_enum(&mut self, decl: DeclId, _name: StringId) -> TypeId {
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::Enum),
+                "nominal declaration kind changed"
+            );
             return id;
         }
         let id = TypeId(
@@ -1102,7 +1115,7 @@ impl InternPool {
             tag: Tag::Enum,
             data: u32::MAX,
         });
-        self.enum_names.insert(name, id);
+        self.nominal_types.insert(decl, id);
         id
     }
 
@@ -1133,7 +1146,7 @@ impl InternPool {
         flags: StructFlags,
     ) {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Enum));
-        self.define_enum_layout(id, name, variants, flags);
+        self.define_enum_layout(id, name, variants, flags, false);
     }
 
     fn define_enum_layout(
@@ -1142,13 +1155,16 @@ impl InternPool {
         name: StringId,
         variants: &[EnumVariantDef],
         flags: StructFlags,
+        allow_duplicate_variants: bool,
     ) {
         let item = self.items[id.0 as usize];
         assert!(item.data == u32::MAX, "enum layout already defined");
         assert!(!variants.is_empty(), "enum needs at least one variant");
-        let mut seen = std::collections::HashSet::with_capacity(variants.len());
-        for v in variants {
-            assert!(seen.insert(v.name), "duplicate variant name");
+        if !allow_duplicate_variants {
+            let mut seen = std::collections::HashSet::with_capacity(variants.len());
+            for v in variants {
+                assert!(seen.insert(v.name), "duplicate variant name");
+            }
         }
 
         // Pass 1: per-variant payload layout (struct rules) plus the enum-wide accumulation.
@@ -1282,6 +1298,14 @@ impl InternPool {
         self.strings.len()
     }
 
+    pub(crate) fn string_hash(&self, id: StringId) -> u64 {
+        self.string_metadata[id.0 as usize].0
+    }
+
+    pub(crate) fn string_is_utf8(&self, id: StringId) -> bool {
+        self.string_metadata[id.0 as usize].1
+    }
+
     /// Look up an already-interned string without inserting.
     ///
     /// Returns `None` if `s` has never been passed to `intern_str`.
@@ -1330,6 +1354,10 @@ impl InternPool {
                 .expect("string table overflow: more than u32::MAX strings interned"),
         );
         self.strings.push((offset, len));
+        let mut metadata_hasher = crate::artifact::StampHasher::default();
+        metadata_hasher.write(s);
+        self.string_metadata
+            .push((metadata_hasher.finish(), std::str::from_utf8(s).is_ok()));
 
         let strings = &self.strings;
         let string_bytes = &self.string_bytes;

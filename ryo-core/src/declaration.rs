@@ -1,9 +1,10 @@
-use crate::artifact::{ArtifactId, CompilationContextId};
+use crate::artifact::{ArtifactId, CompilationContextId, StampHasher};
 use crate::source::{SourceError, SourceId};
 use crate::span::Span;
-use crate::types::StringId;
-use crate::uir::Uir;
+use crate::types::{InternPool, StringId, VariantKind};
+use crate::uir::{BodyMapError, TypeExprId, Uir, UirEnumVariant, UirTypeExprKind};
 use std::collections::HashMap;
+use std::hash::Hasher;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeclId {
@@ -16,6 +17,14 @@ impl DeclId {
         context: CompilationContextId::NONE,
         index: u32::MAX,
     };
+
+    pub const fn synthetic(index: u32) -> Self {
+        assert!(index != u32::MAX, "synthetic declaration index is reserved");
+        Self {
+            context: CompilationContextId::NONE,
+            index,
+        }
+    }
 
     pub fn index(self) -> usize {
         self.index as usize
@@ -43,12 +52,32 @@ impl std::fmt::Debug for DeclId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeclarationKind {
+    Function,
+    Struct,
+    Enum,
+    Error,
+    ErrorFamily,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FunctionDecl {
+pub struct Declaration {
     pub id: DeclId,
-    pub(crate) name: StringId,
-    pub uir_index: usize,
+    pub kind: DeclarationKind,
+    pub(crate) name: Option<StringId>,
+    pub uir_index: Option<usize>,
     pub span: Span,
+    metadata_fingerprint: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclarationIds {
+    pub functions: Vec<DeclId>,
+    pub structs: Vec<DeclId>,
+    pub enums: Vec<DeclId>,
+    pub errors: Vec<DeclId>,
+    pub error_families: Vec<DeclId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +85,10 @@ pub enum DeclarationError {
     WrongContext {
         expected: CompilationContextId,
         actual: CompilationContextId,
+    },
+    WrongKind {
+        expected: DeclarationKind,
+        actual: DeclarationKind,
     },
     UnknownDeclaration(DeclId),
     ConflictingRegistration {
@@ -65,6 +98,10 @@ pub enum DeclarationError {
     InvalidName {
         uir_index: usize,
     },
+    InvalidTypeExpression {
+        uir_index: usize,
+    },
+    InvalidUir(BodyMapError),
     InvalidLayout,
     NameArenaExhausted,
 }
@@ -75,17 +112,30 @@ impl std::fmt::Display for DeclarationError {
             DeclarationError::WrongContext { .. } => {
                 f.write_str("declaration belongs to a different compilation context")
             }
+            DeclarationError::WrongKind { expected, actual } => {
+                write!(f, "declaration kind is {actual:?}, expected {expected:?}")
+            }
             DeclarationError::UnknownDeclaration(_) => {
                 f.write_str("declaration is not registered or is the NONE sentinel")
             }
             DeclarationError::ConflictingRegistration { uir_index } => {
-                write!(f, "conflicting registration for UIR body {uir_index}")
+                write!(
+                    f,
+                    "conflicting registration for UIR declaration {uir_index}"
+                )
             }
             DeclarationError::InvalidSource(error) => {
                 write!(f, "declaration source is invalid: {error}")
             }
             DeclarationError::InvalidName { uir_index } => {
-                write!(f, "declaration name for UIR body {uir_index} is invalid")
+                write!(
+                    f,
+                    "declaration name for UIR declaration {uir_index} is invalid"
+                )
+            }
+            DeclarationError::InvalidUir(error) => write!(f, "invalid UIR: {error}"),
+            DeclarationError::InvalidTypeExpression { uir_index } => {
+                write!(f, "invalid type expression for UIR declaration {uir_index}")
             }
             DeclarationError::InvalidLayout => {
                 f.write_str("UIR belongs to a different type and layout context")
@@ -113,19 +163,352 @@ fn push_name(
     Ok(())
 }
 
+fn valid_name(
+    pool: &InternPool,
+    name: StringId,
+    uir_index: usize,
+) -> Result<&str, DeclarationError> {
+    if (name.raw() as usize) >= pool.string_count() || !pool.string_is_utf8(name) {
+        return Err(DeclarationError::InvalidName { uir_index });
+    }
+    Ok(pool.str(name))
+}
+
+fn hash_name(
+    hasher: &mut StampHasher,
+    pool: &InternPool,
+    name: StringId,
+    uir_index: usize,
+) -> Result<(), DeclarationError> {
+    valid_name(pool, name, uir_index)?;
+    hasher.write_u64(pool.string_hash(name));
+    Ok(())
+}
+
+struct TypeExprFingerprintCache {
+    values: Vec<Option<u64>>,
+    scheduled: Vec<bool>,
+    work: Vec<(TypeExprId, bool)>,
+}
+
+impl TypeExprFingerprintCache {
+    fn new(uir: &Uir) -> Self {
+        Self {
+            values: vec![None; uir.type_exprs.len()],
+            scheduled: vec![false; uir.type_exprs.len()],
+            work: Vec::new(),
+        }
+    }
+
+    fn fingerprint(
+        &mut self,
+        uir: &Uir,
+        pool: &InternPool,
+        root: TypeExprId,
+        uir_index: usize,
+    ) -> Result<u64, DeclarationError> {
+        if let Some(hash) = self.values.get(root.index()).and_then(|hash| *hash) {
+            return Ok(hash);
+        }
+        self.work.clear();
+        self.work.push((root, false));
+        while let Some((id, finish)) = self.work.pop() {
+            if self.values[id.index()].is_some() {
+                continue;
+            }
+            if finish {
+                let hash = self.finish_node(uir, pool, id, uir_index)?;
+                self.values[id.index()] = Some(hash);
+                continue;
+            }
+            if self.scheduled[id.index()] {
+                continue;
+            }
+            self.scheduled[id.index()] = true;
+            self.work.push((id, true));
+            match uir.type_expr(id).kind {
+                UirTypeExprKind::Name { .. } => {}
+                UirTypeExprKind::Anon { fields } => {
+                    self.work.extend(
+                        uir.type_field_list(fields)
+                            .iter()
+                            .rev()
+                            .map(|&(_, type_expr)| (type_expr, false)),
+                    );
+                }
+                UirTypeExprKind::Positional(list) => {
+                    self.work.extend(
+                        uir.type_expr_list(list)
+                            .iter()
+                            .rev()
+                            .map(|&type_expr| (type_expr, false)),
+                    );
+                }
+                UirTypeExprKind::ErrorUnion {
+                    error_set,
+                    success,
+                    inferred: _,
+                } => {
+                    self.work.push((success, false));
+                    self.work.extend(
+                        uir.type_expr_list(error_set)
+                            .iter()
+                            .rev()
+                            .map(|&type_expr| (type_expr, false)),
+                    );
+                }
+            }
+        }
+        self.values[root.index()].ok_or(DeclarationError::InvalidTypeExpression { uir_index })
+    }
+
+    fn finish_node(
+        &self,
+        uir: &Uir,
+        pool: &InternPool,
+        id: TypeExprId,
+        uir_index: usize,
+    ) -> Result<u64, DeclarationError> {
+        let mut hasher = StampHasher::default();
+        match uir.type_expr(id).kind {
+            UirTypeExprKind::Name { name, is_view } => {
+                hasher.write_u32(0);
+                hasher.write_u8(u8::from(is_view));
+                hash_name(&mut hasher, pool, name, uir_index)?;
+            }
+            UirTypeExprKind::Anon { fields } => {
+                let fields = uir.type_field_list(fields);
+                hasher.write_u32(1);
+                hasher.write_usize(fields.len());
+                for &(name, child) in fields {
+                    hash_name(&mut hasher, pool, name, uir_index)?;
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
+                }
+            }
+            UirTypeExprKind::Positional(list) => {
+                let elements = uir.type_expr_list(list);
+                hasher.write_u32(2);
+                hasher.write_usize(elements.len());
+                for child in elements {
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
+                }
+            }
+            UirTypeExprKind::ErrorUnion {
+                error_set,
+                success,
+                inferred,
+            } => {
+                let elements = uir.type_expr_list(error_set);
+                hasher.write_u32(3);
+                hasher.write_u8(u8::from(inferred));
+                hasher.write_usize(elements.len());
+                for child in elements {
+                    hasher.write_u64(
+                        self.values[child.index()]
+                            .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                    );
+                }
+                hasher.write_u64(
+                    self.values[success.index()]
+                        .ok_or(DeclarationError::InvalidTypeExpression { uir_index })?,
+                );
+            }
+        }
+        Ok(hasher.finish())
+    }
+}
+
+fn hash_type_expr(
+    hasher: &mut StampHasher,
+    uir: &Uir,
+    pool: &InternPool,
+    root: TypeExprId,
+    uir_index: usize,
+    cache: &mut TypeExprFingerprintCache,
+) -> Result<(), DeclarationError> {
+    let hash = cache.fingerprint(uir, pool, root, uir_index)?;
+    hasher.write_u64(hash);
+    Ok(())
+}
+
+fn hash_variant(
+    hasher: &mut StampHasher,
+    uir: &Uir,
+    pool: &InternPool,
+    variant: &UirEnumVariant,
+    uir_index: usize,
+    cache: &mut TypeExprFingerprintCache,
+) -> Result<(), DeclarationError> {
+    hash_name(hasher, pool, variant.name, uir_index)?;
+    hasher.write_u8(match variant.kind {
+        VariantKind::Unit => 0,
+        VariantKind::Tuple => 1,
+        VariantKind::Named => 2,
+    });
+    hasher.write_usize(variant.fields.len());
+    for field in &variant.fields {
+        hash_name(hasher, pool, field.name, uir_index)?;
+        hash_type_expr(hasher, uir, pool, field.type_expr, uir_index, cache)?;
+    }
+    Ok(())
+}
+
+fn nominal_fingerprint(
+    uir: &Uir,
+    pool: &InternPool,
+    kind: DeclarationKind,
+    index: usize,
+    cache: &mut TypeExprFingerprintCache,
+) -> Result<u64, DeclarationError> {
+    let mut hasher = StampHasher::default();
+    hasher.write_u32(match kind {
+        DeclarationKind::Struct => 1,
+        DeclarationKind::Enum => 2,
+        DeclarationKind::Error => 3,
+        DeclarationKind::ErrorFamily => 4,
+        DeclarationKind::Function => unreachable!("functions have no nominal fingerprint"),
+    });
+    match kind {
+        DeclarationKind::Struct => {
+            let decl = &uir.struct_decls[index];
+            hasher.write_u8(u8::from(decl.attrs.derive_eq));
+            hasher.write_u8(u8::from(decl.attrs.repr_c));
+            hasher.write_usize(decl.fields.len());
+            for field in &decl.fields {
+                hash_name(&mut hasher, pool, field.name, index)?;
+                hash_type_expr(&mut hasher, uir, pool, field.type_expr, index, cache)?;
+            }
+        }
+        DeclarationKind::Enum => {
+            let decl = &uir.enum_decls[index];
+            hasher.write_u8(u8::from(decl.attrs.derive_eq));
+            hasher.write_usize(decl.variants.len());
+            for variant in &decl.variants {
+                hash_variant(&mut hasher, uir, pool, variant, index, cache)?;
+            }
+        }
+        DeclarationKind::Error => {
+            let decl = &uir.error_decls[index];
+            if let Some(link) = decl.family {
+                hasher.write_u8(1);
+                hasher.write_u32(link.family);
+                hasher.write_u32(link.member);
+            } else {
+                hasher.write_u8(0);
+            }
+            hash_variant(&mut hasher, uir, pool, &decl.payload, index, cache)?;
+        }
+        DeclarationKind::ErrorFamily => {
+            let decl = &uir.error_families[index];
+            hasher.write_u8(match decl.visibility {
+                crate::ast::DeclVisibility::Module => 0,
+                crate::ast::DeclVisibility::Public => 1,
+                crate::ast::DeclVisibility::Package => 2,
+            });
+            hasher.write_usize(decl.member_names.len());
+            hasher.write_usize(decl.members.len());
+            let root = valid_name(pool, decl.name, index)?;
+            let mut linked_count = 0;
+            for (error_index, error) in uir.error_decls.iter().enumerate() {
+                let Some(link) = error.family.filter(|link| link.family as usize == index) else {
+                    continue;
+                };
+                linked_count += 1;
+                hasher.write_usize(error_index);
+                hasher.write_u32(link.member);
+                let member = link.member as usize;
+                let valid = match (decl.member_names.get(member), decl.members.get(member)) {
+                    (Some(&short), Some(&qualified)) => {
+                        let short = valid_name(pool, short, index)?;
+                        let qualified = valid_name(pool, qualified, index)?;
+                        let error_name = valid_name(pool, error.name, index)?;
+                        qualified == error_name
+                            && qualified.starts_with(root)
+                            && qualified.as_bytes().get(root.len()) == Some(&b'.')
+                            && qualified.ends_with(short)
+                    }
+                    _ => false,
+                };
+                hasher.write_u8(u8::from(valid));
+            }
+            hasher.write_usize(linked_count);
+            if linked_count == 0 {
+                for &short in &decl.member_names {
+                    hash_name(&mut hasher, pool, short, index)?;
+                }
+                for &qualified in &decl.members {
+                    hash_name(&mut hasher, pool, qualified, index)?;
+                }
+            }
+        }
+        DeclarationKind::Function => unreachable!(),
+    }
+    Ok(hasher.finish())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IntrinsicDecl {
+    Utf8Error,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RegistrationKey {
-    Sourced { source: SourceId, uir_index: usize },
-    SourceLess { uir: ArtifactId, uir_index: usize },
+    Sourced {
+        kind: DeclarationKind,
+        source: SourceId,
+        uir_index: usize,
+    },
+    SourceLess {
+        kind: DeclarationKind,
+        uir: ArtifactId,
+        uir_index: usize,
+    },
+    Intrinsic(IntrinsicDecl),
 }
 
 #[derive(Debug)]
 pub struct DeclarationTable {
     context: CompilationContextId,
-    declarations: Vec<FunctionDecl>,
+    declarations: Vec<Declaration>,
     names: Vec<crate::extra::ExtraRange>,
     name_bytes: Vec<u8>,
     by_registration_key: HashMap<RegistrationKey, DeclId>,
+}
+
+struct RegistrationBatch {
+    declaration_count: usize,
+    name_count: usize,
+    name_byte_count: usize,
+    mappings: Vec<(RegistrationKey, DeclId)>,
+}
+
+impl RegistrationBatch {
+    fn new(table: &DeclarationTable) -> Self {
+        Self {
+            declaration_count: table.declarations.len(),
+            name_count: table.names.len(),
+            name_byte_count: table.name_bytes.len(),
+            mappings: Vec::new(),
+        }
+    }
+
+    fn commit(self, table: &mut DeclarationTable) {
+        for (key, id) in self.mappings {
+            table.by_registration_key.insert(key, id);
+        }
+    }
+
+    fn rollback(self, table: &mut DeclarationTable) {
+        table.declarations.truncate(self.declaration_count);
+        table.names.truncate(self.name_count);
+        table.name_bytes.truncate(self.name_byte_count);
+    }
 }
 
 impl DeclarationTable {
@@ -139,74 +522,219 @@ impl DeclarationTable {
         }
     }
 
-    pub(crate) fn register_functions(
-        &mut self,
-        uir: &Uir,
-        pool: &crate::types::InternPool,
-    ) -> Result<Vec<DeclId>, DeclarationError> {
-        let mut ids = Vec::with_capacity(uir.func_bodies.len());
-        let mut new_declarations = Vec::with_capacity(uir.func_bodies.len());
-        let mut new_names = Vec::with_capacity(uir.func_bodies.len());
-        let mut new_name_bytes = Vec::with_capacity(uir.func_bodies.len().saturating_mul(16));
-        let mut new_mappings = Vec::with_capacity(uir.func_bodies.len());
-        let name_base = self.name_bytes.len();
-        for (uir_index, body) in uir.func_bodies.iter().enumerate() {
-            let key = if body.span.source == SourceId::NONE {
-                RegistrationKey::SourceLess {
-                    uir: uir.identity(),
-                    uir_index,
-                }
-            } else {
-                RegistrationKey::Sourced {
-                    source: body.span.source,
-                    uir_index,
-                }
-            };
-            if let Some(existing) = self.by_registration_key.get(&key).copied() {
-                let declaration = &self.declarations[existing.index()];
-                let registered_name = &self.name_bytes[self.names[existing.index()].as_range()];
-                if registered_name == pool.str(body.name).as_bytes()
-                    && declaration.span == body.span
-                {
-                    ids.push(existing);
-                    continue;
-                }
-                return Err(DeclarationError::ConflictingRegistration { uir_index });
-            }
-            let id = DeclId {
-                context: self.context,
-                index: u32::try_from(self.declarations.len() + new_declarations.len())
-                    .expect("declaration index space exhausted"),
-            };
-            new_declarations.push(FunctionDecl {
-                id,
-                name: body.name,
+    fn key(uir: &Uir, kind: DeclarationKind, uir_index: usize, span: Span) -> RegistrationKey {
+        if span.source == SourceId::NONE {
+            RegistrationKey::SourceLess {
+                kind,
+                uir: uir.identity(),
                 uir_index,
-                span: body.span,
-            });
-            push_name(
-                &mut new_names,
-                &mut new_name_bytes,
-                name_base,
-                pool.str(body.name),
-            )?;
-            new_mappings.push((key, id));
-            ids.push(id);
+            }
+        } else {
+            RegistrationKey::Sourced {
+                kind,
+                source: span.source,
+                uir_index,
+            }
         }
-        self.declarations.reserve(new_declarations.len());
-        self.names.reserve(new_names.len());
-        self.name_bytes.reserve(new_name_bytes.len());
-        self.by_registration_key.reserve(new_mappings.len());
-        self.declarations.extend(new_declarations);
-        self.names.extend(new_names);
-        self.name_bytes.extend(new_name_bytes);
-        for (key, id) in new_mappings {
-            self.by_registration_key.insert(key, id);
-        }
-        Ok(ids)
     }
 
-    pub fn get(&self, id: DeclId) -> Result<&FunctionDecl, DeclarationError> {
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        &mut self,
+        batch: &mut RegistrationBatch,
+        key: RegistrationKey,
+        kind: DeclarationKind,
+        source_name: Option<StringId>,
+        name: &str,
+        uir_index: Option<usize>,
+        span: Span,
+        metadata_fingerprint: u64,
+    ) -> Result<DeclId, DeclarationError> {
+        if let Some(existing) = self.by_registration_key.get(&key).copied() {
+            let declaration = &self.declarations[existing.index()];
+            let registered_name = &self.name_bytes[self.names[existing.index()].as_range()];
+            if declaration.kind == kind
+                && declaration.uir_index == uir_index
+                && declaration.span == span
+                && declaration.metadata_fingerprint == metadata_fingerprint
+                && registered_name == name.as_bytes()
+            {
+                return Ok(existing);
+            }
+            return Err(DeclarationError::ConflictingRegistration {
+                uir_index: uir_index.unwrap_or(0),
+            });
+        }
+        let id = DeclId {
+            context: self.context,
+            index: u32::try_from(self.declarations.len())
+                .expect("declaration index space exhausted"),
+        };
+        push_name(&mut self.names, &mut self.name_bytes, 0, name)?;
+        self.declarations.push(Declaration {
+            id,
+            kind,
+            name: source_name,
+            uir_index,
+            span,
+            metadata_fingerprint,
+        });
+        batch.mappings.push((key, id));
+        Ok(id)
+    }
+
+    pub(crate) fn register_declarations(
+        &mut self,
+        uir: &Uir,
+        pool: &InternPool,
+    ) -> Result<DeclarationIds, DeclarationError> {
+        let nominal_count = uir.struct_decls.len()
+            + uir.enum_decls.len()
+            + uir.error_decls.len()
+            + uir.error_families.len();
+        let declaration_count = uir.func_bodies.len() + nominal_count;
+        self.declarations.reserve(declaration_count);
+        self.names.reserve(declaration_count);
+        self.name_bytes
+            .reserve(declaration_count.saturating_mul(16));
+        self.by_registration_key.reserve(declaration_count);
+        let mut batch = RegistrationBatch::new(self);
+        let result = (|| {
+            let mut ids = DeclarationIds {
+                functions: vec![DeclId::NONE; uir.func_bodies.len()],
+                structs: vec![DeclId::NONE; uir.struct_decls.len()],
+                enums: vec![DeclId::NONE; uir.enum_decls.len()],
+                errors: vec![DeclId::NONE; uir.error_decls.len()],
+                error_families: vec![DeclId::NONE; uir.error_families.len()],
+            };
+            for (index, body) in uir.func_bodies.iter().enumerate() {
+                let name = valid_name(pool, body.name, index)?;
+                ids.functions[index] = self.stage(
+                    &mut batch,
+                    Self::key(uir, DeclarationKind::Function, index, body.span),
+                    DeclarationKind::Function,
+                    Some(body.name),
+                    name,
+                    Some(index),
+                    body.span,
+                    0,
+                )?;
+            }
+
+            let mut order = Vec::with_capacity(nominal_count);
+            for (index, decl) in uir.struct_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Struct, index));
+            }
+            for (index, decl) in uir.enum_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Enum, index));
+            }
+            for (index, decl) in uir.error_families.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::ErrorFamily, index));
+            }
+            for (index, decl) in uir.error_decls.iter().enumerate() {
+                order.push((decl.source_index, DeclarationKind::Error, index));
+            }
+            order.sort_by_key(|&(source_index, _, _)| source_index);
+            let mut cache = if order.is_empty() {
+                None
+            } else {
+                Some(TypeExprFingerprintCache::new(uir))
+            };
+            for (_, kind, index) in order {
+                let (name, span) = match kind {
+                    DeclarationKind::Struct => {
+                        let decl = &uir.struct_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Enum => {
+                        let decl = &uir.enum_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Error => {
+                        let decl = &uir.error_decls[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::ErrorFamily => {
+                        let decl = &uir.error_families[index];
+                        (decl.name, decl.span)
+                    }
+                    DeclarationKind::Function => unreachable!(),
+                };
+                let name = valid_name(pool, name, index)?;
+                let fingerprint = nominal_fingerprint(
+                    uir,
+                    pool,
+                    kind,
+                    index,
+                    cache
+                        .as_mut()
+                        .expect("nominal declarations require a fingerprint cache"),
+                )?;
+                let id = self.stage(
+                    &mut batch,
+                    Self::key(uir, kind, index, span),
+                    kind,
+                    Some(name_id_for_kind(uir, kind, index)),
+                    name,
+                    Some(index),
+                    span,
+                    fingerprint,
+                )?;
+                match kind {
+                    DeclarationKind::Struct => ids.structs[index] = id,
+                    DeclarationKind::Enum => ids.enums[index] = id,
+                    DeclarationKind::Error => ids.errors[index] = id,
+                    DeclarationKind::ErrorFamily => ids.error_families[index] = id,
+                    DeclarationKind::Function => unreachable!(),
+                }
+            }
+            Ok(ids)
+        })();
+        match result {
+            Ok(ids) => {
+                batch.commit(self);
+                Ok(ids)
+            }
+            Err(error) => {
+                batch.rollback(self);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn register_utf8_error(&mut self) -> Result<DeclId, DeclarationError> {
+        let mut batch = RegistrationBatch::new(self);
+        let result = self.stage(
+            &mut batch,
+            RegistrationKey::Intrinsic(IntrinsicDecl::Utf8Error),
+            DeclarationKind::Error,
+            None,
+            "Utf8Error",
+            None,
+            Span::EMPTY,
+            0,
+        );
+        match result {
+            Ok(id) => {
+                batch.commit(self);
+                Ok(id)
+            }
+            Err(error) => {
+                batch.rollback(self);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.declarations.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.declarations.is_empty()
+    }
+
+    pub fn get(&self, id: DeclId) -> Result<&Declaration, DeclarationError> {
         if id.context != self.context {
             return Err(DeclarationError::WrongContext {
                 expected: self.context,
@@ -219,11 +747,32 @@ impl DeclarationTable {
             .ok_or(DeclarationError::UnknownDeclaration(id))
     }
 
+    pub fn function(&self, id: DeclId) -> Result<&Declaration, DeclarationError> {
+        let declaration = self.get(id)?;
+        if declaration.kind != DeclarationKind::Function {
+            return Err(DeclarationError::WrongKind {
+                expected: DeclarationKind::Function,
+                actual: declaration.kind,
+            });
+        }
+        Ok(declaration)
+    }
+
     pub fn name(&self, id: DeclId) -> Result<&str, DeclarationError> {
         self.get(id)?;
         let range = self.names[id.index()].as_range();
         Ok(std::str::from_utf8(&self.name_bytes[range])
             .expect("declaration names are validated UTF-8"))
+    }
+}
+
+fn name_id_for_kind(uir: &Uir, kind: DeclarationKind, index: usize) -> StringId {
+    match kind {
+        DeclarationKind::Struct => uir.struct_decls[index].name,
+        DeclarationKind::Enum => uir.enum_decls[index].name,
+        DeclarationKind::Error => uir.error_decls[index].name,
+        DeclarationKind::ErrorFamily => uir.error_families[index].name,
+        DeclarationKind::Function => uir.func_bodies[index].name,
     }
 }
 
@@ -247,6 +796,34 @@ mod tests {
         }
     }
 
+    fn register_functions(
+        context: &mut CompilationContext,
+        uir: &Uir,
+        pool: &InternPool,
+    ) -> Result<Vec<DeclId>, DeclarationError> {
+        context
+            .register_declarations(uir, pool)
+            .map(|registration| registration.ids.functions)
+    }
+
+    trait FunctionRegistration {
+        fn register_functions(
+            &mut self,
+            uir: &Uir,
+            pool: &InternPool,
+        ) -> Result<Vec<DeclId>, DeclarationError>;
+    }
+
+    impl FunctionRegistration for CompilationContext {
+        fn register_functions(
+            &mut self,
+            uir: &Uir,
+            pool: &InternPool,
+        ) -> Result<Vec<DeclId>, DeclarationError> {
+            register_functions(self, uir, pool)
+        }
+    }
+
     #[test]
     fn allocation_is_source_ordered_unique_and_preserves_spans() {
         let mut context = CompilationContext::new();
@@ -258,15 +835,15 @@ mod tests {
         uir.func_bodies
             .push(function(&mut pool, "main", source, 20));
 
-        let ids = context.register_functions(&uir, &pool).unwrap();
+        let ids = register_functions(&mut context, &uir, &pool).unwrap();
 
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0].index(), 0);
         assert_eq!(ids[1].index(), 1);
         assert_ne!(ids[0], ids[1]);
         let first = context.declarations().get(ids[0]).unwrap();
-        assert_eq!(first.name, pool.intern_str("main"));
-        assert_eq!(first.uir_index, 0);
+        assert_eq!(first.name, Some(pool.intern_str("main")));
+        assert_eq!(first.uir_index, Some(0));
         assert_eq!(first.span, Span::in_source(source, 10, 14));
         assert_eq!(
             context.declarations().get(ids[1]).unwrap().span,
@@ -283,9 +860,9 @@ mod tests {
         let mut uir = Uir::new().with_layout_context(&pool);
         uir.func_bodies
             .push(function(&mut pool, "main", source, 10));
-        let first = context.register_functions(&uir, &pool).unwrap();
+        let first = register_functions(&mut context, &uir, &pool).unwrap();
 
-        let second = context.register_functions(&uir, &pool).unwrap();
+        let second = register_functions(&mut context, &uir, &pool).unwrap();
         assert_eq!(first, second);
     }
 
@@ -307,12 +884,12 @@ mod tests {
         let first_uir = make_uir(&mut pool);
         let second_uir = make_uir(&mut pool);
 
-        let first = context.register_functions(&first_uir, &pool).unwrap();
-        let second = context.register_functions(&second_uir, &pool).unwrap();
+        let first = register_functions(&mut context, &first_uir, &pool).unwrap();
+        let second = register_functions(&mut context, &second_uir, &pool).unwrap();
 
         assert_ne!(first[0], second[0]);
         assert_eq!(
-            context.register_functions(&first_uir, &pool).unwrap(),
+            register_functions(&mut context, &first_uir, &pool).unwrap(),
             first
         );
     }
@@ -326,7 +903,7 @@ mod tests {
         first_uir
             .func_bodies
             .push(function(&mut first_pool, "main", source, 10));
-        let first = context.register_functions(&first_uir, &first_pool).unwrap();
+        let first = register_functions(&mut context, &first_uir, &first_pool).unwrap();
         let mut second_pool = InternPool::new();
         second_pool.intern_str("padding");
         let mut second_uir = Uir::new().with_layout_context(&second_pool);
@@ -369,7 +946,7 @@ mod tests {
         local
             .func_bodies
             .push(function(&mut pool, "main", local_source, 10));
-        let ids = context.register_functions(&local, &pool).unwrap();
+        let ids = register_functions(&mut context, &local, &pool).unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].index(), 0);
         assert_eq!(context.declarations().name(ids[0]).unwrap(), "main");
@@ -392,7 +969,7 @@ mod tests {
             .expect_err("UIR must be registered through its producer pool");
         assert!(error.to_string().contains("layout"), "{error}");
 
-        let ids = context.register_functions(&uir, &producer).unwrap();
+        let ids = register_functions(&mut context, &uir, &producer).unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(context.declarations().name(ids[0]).unwrap(), "main");
     }
@@ -425,7 +1002,7 @@ mod tests {
         assert!(error.to_string().contains("declaration name"));
 
         uir.func_bodies[0].name = pool.intern_str("main");
-        let ids = context.register_functions(&uir, &pool).unwrap();
+        let ids = register_functions(&mut context, &uir, &pool).unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].index(), 0);
     }
@@ -439,20 +1016,20 @@ mod tests {
         uir.func_bodies
             .push(function(&mut pool, "main", source, 10));
         let original_uir = uir.clone();
-        let original = context.register_functions(&uir, &pool).unwrap();
+        let original = register_functions(&mut context, &uir, &pool).unwrap();
         uir.func_bodies[0].name = pool.intern_str("other");
 
-        let result = context.register_functions(&uir, &pool);
+        let result = register_functions(&mut context, &uir, &pool);
         assert!(matches!(
             result,
             Err(DeclarationError::ConflictingRegistration { .. })
         ));
         assert_eq!(
             context.declarations().get(original[0]).unwrap().name,
-            pool.intern_str("main")
+            Some(pool.intern_str("main"))
         );
         assert_eq!(
-            context.register_functions(&original_uir, &pool).unwrap(),
+            register_functions(&mut context, &original_uir, &pool).unwrap(),
             original
         );
     }
@@ -469,14 +1046,14 @@ mod tests {
                 .push(function(&mut pool, "main", old_source, 10));
             uir
         };
-        let old_id = context.register_functions(&old_uir, &pool).unwrap()[0];
+        let old_id = register_functions(&mut context, &old_uir, &pool).unwrap()[0];
         let new_uir = {
             let mut uir = Uir::new().with_layout_context(&pool);
             uir.func_bodies
                 .push(function(&mut pool, "main", new_source, 10));
             uir
         };
-        let new_id = context.register_functions(&new_uir, &pool).unwrap()[0];
+        let new_id = register_functions(&mut context, &new_uir, &pool).unwrap()[0];
 
         assert_ne!(old_id, new_id);
         assert_eq!(
@@ -524,11 +1101,11 @@ mod tests {
         assert!(first.declarations().get(second_id).is_err());
         assert_eq!(
             first.declarations().get(first_id).unwrap().name,
-            pool.intern_str("same")
+            Some(pool.intern_str("same"))
         );
         assert_eq!(
             second.declarations().get(second_id).unwrap().name,
-            pool.intern_str("same")
+            Some(pool.intern_str("same"))
         );
     }
 
@@ -555,7 +1132,7 @@ mod tests {
         let mut uir = Uir::new().with_layout_context(&pool);
         uir.func_bodies
             .push(function(&mut pool, "main", source, 10));
-        let id = context.register_functions(&uir, &pool).unwrap()[0];
+        let id = register_functions(&mut context, &uir, &pool).unwrap()[0];
         let unknown = DeclId::from_raw_parts(id.raw_parts().0, 999);
 
         assert!(matches!(
@@ -583,15 +1160,15 @@ mod tests {
                 .push(function(&mut pool, "main", new_source, 10));
             uir
         };
-        let old_ids = context.register_functions(&old_uir, &pool).unwrap();
-        let new_ids = context.register_functions(&new_uir, &pool).unwrap();
+        let old_ids = register_functions(&mut context, &old_uir, &pool).unwrap();
+        let new_ids = register_functions(&mut context, &new_uir, &pool).unwrap();
 
         assert_eq!(
-            context.register_functions(&old_uir, &pool).unwrap(),
+            register_functions(&mut context, &old_uir, &pool).unwrap(),
             old_ids
         );
         assert_eq!(
-            context.register_functions(&new_uir, &pool).unwrap(),
+            register_functions(&mut context, &new_uir, &pool).unwrap(),
             new_ids
         );
     }
@@ -610,7 +1187,7 @@ mod tests {
                 .push(function(&mut pool, "helper", old_source, 20));
             uir
         };
-        let original = context.register_functions(&original_uir, &pool).unwrap();
+        let original = register_functions(&mut context, &original_uir, &pool).unwrap();
         let mut conflicting = Uir::new().with_layout_context(&pool);
         conflicting
             .func_bodies
@@ -625,7 +1202,7 @@ mod tests {
             context.declarations().name_bytes.len(),
         );
         assert!(matches!(
-            context.register_functions(&conflicting, &pool),
+            register_functions(&mut context, &conflicting, &pool),
             Err(DeclarationError::ConflictingRegistration { uir_index: 1 })
         ));
         assert_eq!(
@@ -642,20 +1219,363 @@ mod tests {
             Err(DeclarationError::UnknownDeclaration(_))
         ));
         assert_eq!(
-            context.register_functions(&original_uir, &pool).unwrap(),
+            register_functions(&mut context, &original_uir, &pool).unwrap(),
             original
         );
 
         conflicting.func_bodies[1].name = pool.intern_str("helper");
-        let registered = context.register_functions(&conflicting, &pool).unwrap();
+        let registered = register_functions(&mut context, &conflicting, &pool).unwrap();
         assert_eq!(registered, vec![next_unused, original[1]]);
         assert_eq!(
             context.declarations().get(next_unused).unwrap().name,
-            pool.intern_str("main")
+            Some(pool.intern_str("main"))
         );
         assert_eq!(
             context.declarations().get(next_unused).unwrap().span.source,
             new_source
         );
+    }
+
+    use crate::ast::DeclVisibility;
+    use crate::types::VariantKind;
+    use crate::uir::{
+        UirBuilder, UirEnumDecl, UirEnumField, UirEnumVariant, UirErrorDecl, UirErrorFamilyDecl,
+        UirErrorMemberLink, UirStructDecl, UirStructField,
+    };
+
+    fn nominal_uir(pool: &mut InternPool, source: SourceId, include_function: bool) -> Uir {
+        let span = if source == SourceId::NONE {
+            Span::EMPTY
+        } else {
+            Span::in_source(source, 10, 14)
+        };
+        let mut builder = UirBuilder::new();
+        if include_function {
+            builder.add_function(pool.intern_str("main"), vec![], None, &[], span);
+        }
+        let struct_type = builder.type_name(pool.intern_str("int"), false, span);
+        builder.add_struct_decl(UirStructDecl {
+            name: pool.intern_str("Point"),
+            name_span: span,
+            attrs: crate::ast::StructAttrs::default(),
+            fields: vec![UirStructField {
+                name: pool.intern_str("value"),
+                type_expr: struct_type,
+                span,
+            }],
+            span,
+            source_index: 1,
+        });
+        let enum_type = builder.type_name(pool.intern_str("int"), false, span);
+        builder.add_enum_decl(UirEnumDecl {
+            name: pool.intern_str("Choice"),
+            name_span: span,
+            attrs: crate::ast::EnumAttrs::default(),
+            variants: vec![UirEnumVariant {
+                name: pool.intern_str("Value"),
+                name_span: span,
+                kind: VariantKind::Tuple,
+                fields: vec![UirEnumField {
+                    name: pool.intern_str("0"),
+                    type_expr: enum_type,
+                    span,
+                }],
+                span,
+            }],
+            span,
+            source_index: 2,
+        });
+        builder.add_error_family_decl(UirErrorFamilyDecl {
+            name: pool.intern_str("Family"),
+            name_span: span,
+            member_names: vec![pool.intern_str("Failed")],
+            members: vec![pool.intern_str("Family.Failed")],
+            visibility: DeclVisibility::Module,
+            span,
+            source_index: 3,
+        });
+        let error_type = builder.type_name(pool.intern_str("int"), false, span);
+        builder.add_error_decl(UirErrorDecl {
+            name: pool.intern_str("Family.Failed"),
+            family: Some(UirErrorMemberLink {
+                family: 0,
+                member: 0,
+            }),
+            payload: UirEnumVariant {
+                name: pool.intern_str("Family.Failed"),
+                name_span: span,
+                kind: VariantKind::Tuple,
+                fields: vec![UirEnumField {
+                    name: pool.intern_str("0"),
+                    type_expr: error_type,
+                    span,
+                }],
+                span,
+            },
+            span,
+            source_index: 4,
+        });
+        builder.finish().with_layout_context(pool)
+    }
+
+    #[test]
+    fn mixed_declaration_kinds_have_distinct_ids_and_accessors() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let uir = nominal_uir(&mut pool, source, true);
+
+        let ids = context.register_declarations(&uir, &pool).unwrap();
+
+        let all = [
+            ids.functions[0],
+            ids.structs[0],
+            ids.enums[0],
+            ids.errors[0],
+            ids.error_families[0],
+        ];
+        assert_eq!(
+            all.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            5
+        );
+        assert_eq!(context.declarations().len(), 5);
+        assert_eq!(
+            context.declarations().get(ids.structs[0]).unwrap().kind,
+            DeclarationKind::Struct
+        );
+        assert_eq!(
+            context.declarations().get(ids.enums[0]).unwrap().kind,
+            DeclarationKind::Enum
+        );
+        assert_eq!(
+            context.declarations().get(ids.errors[0]).unwrap().kind,
+            DeclarationKind::Error
+        );
+        assert_eq!(
+            context
+                .declarations()
+                .get(ids.error_families[0])
+                .unwrap()
+                .kind,
+            DeclarationKind::ErrorFamily
+        );
+        assert!(context.declarations().function(ids.structs[0]).is_err());
+        assert_eq!(
+            context
+                .declarations()
+                .function(ids.functions[0])
+                .unwrap()
+                .uir_index,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn sourceless_nominal_registration_distinguishes_uirs_and_replays() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let first_uir = nominal_uir(&mut pool, SourceId::NONE, false);
+        let second_uir = nominal_uir(&mut pool, SourceId::NONE, false);
+
+        let first = context.register_declarations(&first_uir, &pool).unwrap();
+        let second = context.register_declarations(&second_uir, &pool).unwrap();
+
+        assert_ne!(first.structs[0], second.structs[0]);
+        assert_eq!(
+            context.register_declarations(&first_uir, &pool).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn nominal_replay_accepts_different_pool_name_ids() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut first_pool = InternPool::new();
+        let first_uir = nominal_uir(&mut first_pool, source, true);
+        let first = context
+            .register_declarations(&first_uir, &first_pool)
+            .unwrap();
+        let mut second_pool = InternPool::new();
+        second_pool.intern_str("padding");
+        let second_uir = nominal_uir(&mut second_pool, source, true);
+        assert_ne!(
+            first_uir.struct_decls[0].name,
+            second_uir.struct_decls[0].name
+        );
+
+        let second = context
+            .register_declarations(&second_uir, &second_pool)
+            .unwrap();
+
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn nominal_metadata_conflict_rolls_back_entire_batch() {
+        let mut context = CompilationContext::new();
+        let old_source = context.register_source(PathBuf::from("main.ryo"), "old".into());
+        let mut pool = InternPool::new();
+        let original_uir = nominal_uir(&mut pool, old_source, true);
+        let original = context.register_declarations(&original_uir, &pool).unwrap();
+        let new_source = context.replace_source(old_source, "new".into()).unwrap();
+        let mut conflicting = nominal_uir(&mut pool, new_source, true);
+        conflicting.error_decls[0].span.source = old_source;
+        let error_type = conflicting.error_decls[0].payload.fields[0].type_expr;
+        conflicting.type_exprs[error_type.index()].kind = crate::uir::UirTypeExprKind::Name {
+            name: pool.intern_str("str"),
+            is_view: false,
+        };
+        let table_shape = (
+            context.declarations().declarations.len(),
+            context.declarations().names.len(),
+            context.declarations().name_bytes.len(),
+            context.declarations().by_registration_key.len(),
+        );
+
+        let result = context.register_declarations(&conflicting, &pool);
+
+        assert!(matches!(
+            result,
+            Err(DeclarationError::ConflictingRegistration { .. })
+        ));
+        assert_eq!(
+            table_shape,
+            (
+                context.declarations().declarations.len(),
+                context.declarations().names.len(),
+                context.declarations().name_bytes.len(),
+                context.declarations().by_registration_key.len(),
+            )
+        );
+        let next_unused = DeclId::from_raw_parts(
+            original.functions[0].raw_parts().0,
+            context.declarations().len() as u32,
+        );
+        assert!(matches!(
+            context.declarations().get(next_unused),
+            Err(DeclarationError::UnknownDeclaration(_))
+        ));
+
+        conflicting.type_exprs[error_type.index()].kind = crate::uir::UirTypeExprKind::Name {
+            name: pool.intern_str("int"),
+            is_view: false,
+        };
+        let registered = context.register_declarations(&conflicting, &pool).unwrap();
+        assert_eq!(registered.functions[0], next_unused);
+        assert_eq!(registered.errors[0], original.errors[0]);
+        assert_eq!(context.declarations().len(), table_shape.0 + 4);
+    }
+
+    #[test]
+    fn nominal_family_member_list_mutation_conflicts() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "family".into());
+        let mut pool = InternPool::new();
+        let uir = nominal_uir(&mut pool, source, false);
+        context.register_declarations(&uir, &pool).unwrap();
+        let mut mutated = uir.clone();
+        mutated.error_families[0]
+            .member_names
+            .push(pool.intern_str("Unpaired"));
+
+        let result = context.register_declarations(&mutated, &pool);
+
+        assert!(matches!(
+            result,
+            Err(DeclarationError::ConflictingRegistration { .. })
+        ));
+    }
+
+    fn shared_nested_type(pool: &mut InternPool) -> (Uir, TypeExprId) {
+        let mut builder = UirBuilder::new();
+        let int = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+        let mut current = int;
+        for _ in 0..30 {
+            current = builder.type_positional(&[current, current], Span::EMPTY);
+        }
+        (builder.finish().with_layout_context(pool), current)
+    }
+
+    #[test]
+    fn shared_type_exprs_are_hashed_once_and_match_copies() {
+        let mut first_pool = InternPool::new();
+        let (first_uir, first_root) = shared_nested_type(&mut first_pool);
+        let mut first_cache = TypeExprFingerprintCache::new(&first_uir);
+
+        let first = first_cache
+            .fingerprint(&first_uir, &first_pool, first_root, 0)
+            .unwrap();
+
+        assert_eq!(first_cache.values.iter().flatten().count(), 31);
+        assert_eq!(
+            first_cache
+                .fingerprint(&first_uir, &first_pool, first_root, 0)
+                .unwrap(),
+            first
+        );
+        let mut second_pool = InternPool::new();
+        second_pool.intern_str("padding");
+        let (second_uir, second_root) = shared_nested_type(&mut second_pool);
+        let mut second_cache = TypeExprFingerprintCache::new(&second_uir);
+        assert_eq!(
+            second_cache
+                .fingerprint(&second_uir, &second_pool, second_root, 0)
+                .unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn direct_registration_rejects_out_of_range_type_expr_and_rolls_back() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let mut uir = nominal_uir(&mut pool, source, true);
+        let original = uir.struct_decls[0].fields[0].type_expr;
+        uir.struct_decls[0].fields[0].type_expr = TypeExprId::from_raw(999);
+
+        let result = context.register_declarations(&uir, &pool);
+
+        assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
+        assert!(context.declarations().is_empty());
+        uir.struct_decls[0].fields[0].type_expr = original;
+        let ids = context.register_declarations(&uir, &pool).unwrap();
+        assert_eq!(ids.functions[0].index(), 0);
+        assert_eq!(ids.structs[0].index(), 1);
+    }
+
+    #[test]
+    fn direct_registration_rejects_type_expr_cycles() {
+        let mut context = CompilationContext::new();
+        let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
+        let mut pool = InternPool::new();
+        let mut builder = UirBuilder::new();
+        let int = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+        let cycle = builder.type_positional(&[int], Span::EMPTY);
+        builder.add_function(pool.intern_str("main"), vec![], None, &[], Span::EMPTY);
+        builder.add_struct_decl(UirStructDecl {
+            name: pool.intern_str("Point"),
+            name_span: Span::EMPTY,
+            attrs: crate::ast::StructAttrs::default(),
+            fields: vec![UirStructField {
+                name: pool.intern_str("value"),
+                type_expr: cycle,
+                span: Span::EMPTY,
+            }],
+            span: Span::EMPTY,
+            source_index: 0,
+        });
+        let mut uir = builder.finish().with_layout_context(&pool);
+        uir.type_expr_lists[0] = cycle;
+        uir.func_bodies[0].span.source = source;
+        uir.struct_decls[0].span.source = source;
+
+        let result = context.register_declarations(&uir, &pool);
+
+        assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
+        assert!(context.declarations().is_empty());
     }
 }

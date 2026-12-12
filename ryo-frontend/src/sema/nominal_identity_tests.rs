@@ -1,0 +1,204 @@
+use super::*;
+use crate::astgen;
+use ryo_core::source::SourceId;
+use std::path::PathBuf;
+
+fn lower_source_with_pool(
+    context: &CompilationContext,
+    source_id: SourceId,
+    pool: &mut InternPool,
+) -> (Uir, DiagSink) {
+    let source = context.sources().get(source_id).unwrap();
+    let (program, parse_diags) =
+        crate::parse::parse_source_with_source(source, pool).expect("parse");
+    assert!(parse_diags.is_empty());
+    let mut sink = DiagSink::new();
+    let uir = astgen::generate(&program, pool, &mut sink);
+    (uir, sink)
+}
+
+fn nominal_source(ty: &str) -> String {
+    format!(
+        "struct Point:\n\tvalue: {ty}\nenum Choice:\n\tValue({ty})\nerror Failure(value: {ty})\nfn make(value: {ty}) -> Point:\n\treturn Point{{value=value}}\nfn main():\n\treturn\n"
+    )
+}
+
+#[test]
+fn same_uir_replay_preserves_ids_and_layouts() {
+    let input = nominal_source("int");
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.clone());
+    let mut pool = InternPool::new();
+    let (uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
+    let first_ids = context.register_declarations(&uir, &pool).unwrap();
+    let first_tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut first_sink,
+        &input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+    let first_struct = pool.nominal_type(first_ids.structs[0]).unwrap();
+    let first_enum = pool.nominal_type(first_ids.enums[0]).unwrap();
+    let first_error = pool.nominal_type(first_ids.errors[0]).unwrap();
+
+    let mut replay_sink = DiagSink::new();
+    let replay_tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut replay_sink,
+        &input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    let replay_ids = context.register_declarations(&uir, &pool).unwrap();
+
+    assert!(!replay_sink.has_errors(), "{replay_sink:?}");
+    assert_eq!(first_ids, replay_ids);
+    assert_eq!(first_tirs.len(), replay_tirs.len());
+    assert_eq!(pool.nominal_type(replay_ids.structs[0]), Some(first_struct));
+    assert_eq!(pool.nominal_type(replay_ids.enums[0]), Some(first_enum));
+    assert_eq!(pool.nominal_type(replay_ids.errors[0]), Some(first_error));
+}
+
+#[test]
+fn source_revision_allocates_new_nominal_types_and_layouts() {
+    let first_input = nominal_source("int");
+    let second_input = nominal_source("str");
+    let mut context = CompilationContext::new();
+    let old_source = context.register_source(PathBuf::from("test.ryo"), first_input.clone());
+    let mut pool = InternPool::new();
+    let (first_uir, mut first_sink) = lower_source_with_pool(&context, old_source, &mut pool);
+    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    analyze(
+        &first_uir,
+        &mut pool,
+        &mut first_sink,
+        &first_input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+    let old_struct = pool.nominal_type(first_ids.structs[0]).unwrap();
+    let old_enum = pool.nominal_type(first_ids.enums[0]).unwrap();
+    let old_error = pool.nominal_type(first_ids.errors[0]).unwrap();
+
+    let new_source = context
+        .replace_source(old_source, second_input.clone())
+        .unwrap();
+    let (second_uir, mut second_sink) = lower_source_with_pool(&context, new_source, &mut pool);
+    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let second_tirs = analyze(
+        &second_uir,
+        &mut pool,
+        &mut second_sink,
+        &second_input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!second_sink.has_errors(), "{second_sink:?}");
+    let new_struct = pool.nominal_type(second_ids.structs[0]).unwrap();
+    let new_enum = pool.nominal_type(second_ids.enums[0]).unwrap();
+    let new_error = pool.nominal_type(second_ids.errors[0]).unwrap();
+
+    assert_ne!(old_struct, new_struct);
+    assert_ne!(old_enum, new_enum);
+    assert_ne!(old_error, new_error);
+    assert_eq!(pool.struct_view(old_struct).fields[0].ty, pool.int());
+    assert_eq!(pool.struct_view(new_struct).fields[0].ty, pool.str_());
+    assert_eq!(
+        pool.enum_view(new_enum).variants().next().unwrap().fields[0].ty,
+        pool.str_()
+    );
+    assert_eq!(
+        pool.enum_view(new_error).variants().next().unwrap().fields[0].ty,
+        pool.str_()
+    );
+    let make = pool.find_str("make").unwrap();
+    let make_tir = second_tirs.iter().find(|tir| tir.name == make).unwrap();
+    assert_eq!(make_tir.return_type, new_struct);
+}
+
+#[test]
+fn utf8_error_registration_is_lazy_and_idempotent() {
+    let input = "fn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert_eq!(sema.context.declarations().len(), 1);
+
+    let first_type = resolution::utf8_error(&mut sema);
+    let first_decl = sema.context.register_utf8_error(sema.pool).unwrap();
+    let second_type = resolution::utf8_error(&mut sema);
+    let second_decl = sema.context.register_utf8_error(sema.pool).unwrap();
+
+    assert_eq!(first_decl, second_decl);
+    assert_eq!(first_type, second_type);
+    assert_eq!(sema.pool.nominal_type(first_decl), Some(first_type));
+    assert_eq!(sema.context.declarations().len(), 2);
+    assert!(!sema.sink.has_errors(), "{:?}", sema.sink);
+}
+
+#[test]
+fn incomplete_nominal_field_annotation_emits_diagnostic_without_panic() {
+    let input = "struct Point:\n\tvalue:\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let registered = context.sources().get(source).unwrap();
+    let (program, parse_diags) =
+        crate::parse::parse_source_with_source(registered, &mut pool).expect("parse recovery");
+    assert!(!parse_diags.is_empty());
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = astgen::generate(&program, &mut pool, &mut sink);
+
+    analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+
+    assert!(sink.has_errors(), "{sink:?}");
+}
+
+#[test]
+fn inferred_body_mapping_ignores_nominal_declaration_ids() {
+    let input = "error Failure\nfn inferred(flag: bool) -> !int:\n\tif flag:\n\t\treturn Failure\n\treturn 1\nfn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    sema.resolve_signatures();
+
+    for (index, &decl) in sema.declaration_ids.functions.iter().enumerate() {
+        assert_eq!(sema.body_index(decl), index);
+    }
+    let inferred_name = sema.pool.find_str("inferred").unwrap();
+    let inferred_decl = sema.name_to_decl[&inferred_name];
+    assert!(error_inference::is_inferred(&sema, inferred_decl));
+}

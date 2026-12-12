@@ -1457,7 +1457,7 @@ fn emit_unknown_variant(
                 .error_family_member_decls
                 .get(&variant)
                 .and_then(|members| members.first())
-                .map(|&name| sema.pool.str(name))
+                .map(|&decl| sema.pool.str(sema.declaration_name(decl)))
                 .unwrap_or("Family.Member")
                 .to_string();
             sema.sink.emit(Diag::error(
@@ -1476,9 +1476,11 @@ fn emit_unknown_variant(
             .error_family_member_decls
             .iter()
             .filter(|(_, members)| {
-                members
-                    .iter()
-                    .any(|&decl| sema.pool.str(decl).ends_with(&suffix))
+                members.iter().any(|&decl| {
+                    sema.pool
+                        .str(sema.declaration_name(decl))
+                        .ends_with(&suffix)
+                })
             })
             .map(|(&family, _)| family)
             .collect();

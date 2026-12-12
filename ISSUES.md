@@ -788,15 +788,15 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 **Severity:** Correctness / Hygiene
 **Area:** core-ir
 
-**Files:** ryo-frontend/src/sema/expr/mod.rs:30; ryo-core/src/tir/wires.rs:19; ryo-core/src/flow/build.rs:251; ryo-core/src/types.rs:953; ryo-backend/src/codegen/binding_storage.rs:7
+**Files:** ryo-core/src/compilation.rs; ryo-core/src/declaration.rs; ryo-core/src/types.rs; ryo-frontend/src/sema/resolution.rs
 
-**Summary:** Sema checks local names but emits StringId reads and callees. Flow repeats lexical resolution, while backend slot tables require scope restoration. Nominal structs, enums, and errors also deduplicate by spelling alone. These representations cannot distinguish same-named declarations across modules or generic instances without conventions that every consumer must repeat.
+**Summary:** CompilationContext owns sources and a unified declaration table, but interned semantic types remain outside that context, and module declaration environments do not exist. Functions, nominal types, local bindings, direct calls, and backend storage now use resolved identities. Future modules and generic instances still need compilation-owned semantic-type storage and module tables that preserve those invariants.
 
-**Resolution:** Introduce a compilation context that owns sources, module and declaration tables, and interned semantic types. Assign compilation-local DeclIds, body-local BindingIds, and SourceIds. Store resolved identities in typed reads, writes, and calls. Key nominal types by declaration identity and future generic instances by declaration plus type arguments. Derive backend symbols from declaration identity. Use names for lookup during resolution and for diagnostic labels afterward. Migrate backend storage to resolved places.
+**Resolution:** Move interned semantic types under compilation-context ownership and add module declaration tables when module work starts. Preserve the existing DeclId, BindingId, and SourceId contracts, nominal types keyed by declaration identity, declaration-derived backend symbols, and resolved backend places. Key future generic instances by declaration plus type arguments. Use names for lookup during resolution and for diagnostic labels afterward.
 
 **State machine:** The compilation context owns identity allocation. Separate signature resolution from body resolution so recursive function signatures do not require completed bodies. Each resolution progresses through Unresolved -> Resolving -> Resolved or Failed. Publish only complete results. Guard reentrant resolution with dependency-kind checks and cycle diagnostics. Failed resolution returns an error result without publishing an executable body. Reject cross-context handles and invalidate dependent analysis when a body changes.
 
-**Migration:** Architectural priority 1. Coordinate source ownership with I-288 and Sema-owned centralized semantic resolution. Establish identities before the Flow redesign in I-286. Then separate ownership passes in I-287 and physical lowering in I-293. Complete execution contexts in I-290 before task integration. Keep existing crate boundaries during this migration.
+**Migration:** Function, body-local binding, backend-symbol, and nominal-identity work is complete, so the Flow redesign in I-286 can proceed. Remaining context-owned semantic-type storage and module tables belong to future module and generic work. Then separate ownership passes in I-287 and physical lowering in I-293. Complete execution contexts in I-290 before task integration. Keep existing crate boundaries during this migration.
 
 **Validation:** Test shadowed bindings, duplicate spellings in separate declaration environments, recursive signatures, failed dependencies, reentrant resolution, and cross-context rejection. Preserve current diagnostics and execution behavior. Future generic instantiation must distinguish argument sets without renaming source identifiers.
 

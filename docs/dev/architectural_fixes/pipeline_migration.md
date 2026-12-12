@@ -105,37 +105,38 @@ direct named-call graph and call-argument collection scan exact body membership,
 ranges. Adding a UIR child shape requires extending this checked traversal and its regression
 coverage.
 
-Sema registers every UIR function body before name resolution. A `DeclId` combines the context
-identity with a declaration-table index. Sourced declarations are keyed by source revision and UIR
-body index; source-less declarations are keyed by stable UIR identity and body index. Identical
-registration returns the existing ID even when revisions are revisited. Registration validates
-every source-backed body's `SourceId` against the compilation context before mutating the table.
-Retained revisions from that context remain valid; foreign and unknown sources reject the whole
-batch. Independent source-less UIRs receive distinct declaration identities in one context, while
-replaying the same UIR preserves its IDs.
-AstGen records its producer pool on the UIR. This stamp is a trusted-producer assertion, not
-proof that arbitrarily mutated raw arenas contain handles from that pool. Registration rejects
-missing or mismatched pool identity before source or name validation and before any table
-mutation. Declaration name handles
-are bounds-checked and required to contain UTF-8 before registration can mutate the table. Names
-are compared by resolved text, not pool-local `StringId` values, so revisiting a revision through
-another intern pool remains idempotent. Canonical name bytes live in one table-owned arena with
-a range per declaration. Name ranges and arena bytes are staged with their declarations until
-every body validates; a conflict leaves the table and all returned IDs unchanged.
-Conflicting metadata for the same source revision emits an internal error and prevents executable
-publication. A new source revision allocates fresh IDs, so new semantic artifacts cannot reuse
-declaration identities from the old revision. Old IDs remain associated with their retained source
-revisions for diagnostics. Duplicate spellings still receive distinct IDs, with the existing
-first-wins lookup and duplicate-definition diagnostic. Sema maps those context-global IDs to
-current-UIR-local slots instead of indexing bodies by the declaration-table index.
+`CompilationContext::register_declarations` registers functions, structs, enums, declared errors,
+and error families in one atomic batch before name resolution. A `DeclId` combines the context
+identity with a declaration-table index in the shared ID space. Registration keys include the
+declaration kind. Sourced keys add the source revision and per-kind UIR index; source-less keys add
+stable UIR identity and that index. Function IDs allocate first in UIR order, followed by nominal
+IDs in source order. Sema uses an explicit `DeclId -> current body slot` map rather than treating
+the context-global index as a body index.
+
+Registration validates pool identity, source handles, and UTF-8 names before table mutation. Canonical
+name bytes live in one table-owned arena with a range per declaration. Nominal entries also carry a
+canonical metadata fingerprint over attributes, fields, variants, payload forms, family links, and
+type-expression structure. Names hash by text rather than pool-local `StringId` values. Changed
+metadata for one registration key is a conflict even when its name and span match. Entries,
+fingerprints, name ranges, bytes, and mappings are staged until the whole batch validates. A conflict
+or invalid handle leaves the table unchanged and consumes no IDs. Replaying equal metadata through
+another pool returns the original IDs. Independent source-less UIRs receive distinct IDs, and replay
+of one UIR preserves them. A new source revision allocates fresh IDs while old revisions remain
+available for diagnostics. Duplicate spellings receive distinct IDs with the existing first-wins
+lookup and duplicate-definition diagnostic. `Utf8Error` uses a reserved intrinsic key and registers
+lazily on first resolution.
 
 `sema/resolution.rs` declares nominal shells and resolves their fields and layouts with explicit
-pending/in-progress/defined/failed states. Empty nominal programs skip resolver allocation, and
-`Utf8Error` is laid out on first name resolution. Acyclic declarations use dependency post-order so
-valid layouts are constructed once; cycles and duplicate-field units return to the source-order
-work-stack resolver, preserving diagnostic order and `InfiniteSize` behavior. Resumable declarations
-retain per-field progress and accumulated failure state, and each cycle is diagnosed at most once
-per declaration field and dependency. Type-expression
+pending/in-progress/defined/failed states keyed by `DeclId`. `InternPool` uses one `DeclId -> TypeId`
+map for structs, enums, and declared errors, so equal names with different declaration IDs have
+different types and independent layout entries. Physical layouts may be identical when fields and
+flags match. Error-family member links also carry declaration IDs. Canonical names
+remain lookup inputs and diagnostic labels. Replaying an already-defined layout is idempotent, and
+`Utf8Error` is laid out on first name resolution. Empty nominal programs skip resolver allocation.
+Acyclic declarations use dependency post-order so valid layouts are constructed once; cycles and
+duplicate-field units return to the source-order work-stack resolver, preserving diagnostic order
+and `InfiniteSize` behavior. Resumable declarations retain per-field progress and accumulated failure
+state, and each cycle is diagnosed at most once per declaration field and dependency. Type-expression
 collection and resolution use explicit stacks rather than the Rust call stack. Error-family member
 links preserve first-wins lookup and a lexically ordered owner index. Sema resolves every parameter
 and return signature before body scheduling. Programs without inferred unions analyze directly in
@@ -183,7 +184,8 @@ declarations, direct calls, recursion metadata, and tail-call metadata are keyed
 Only the selected hosted entry retains the exported `main` symbol and ABI. Every other function
 symbol is `__ryo_fn_<declaration-index>_<name>`: deterministic within the compilation and
 independent of the process-local context number. Compatibility names remain diagnostic labels
-and entry-point lookup inputs. Nominal identity remains separate I-284 work.
+and entry-point lookup inputs. The nominal-identity slice of I-284 is complete; remaining work covers
+compilation-owned semantic-type storage and future module tables.
 
 Declared Flow places carry their `BindingId`, but `PlaceId` remains distinct storage identity for
 temporaries, views, match results, and bindings. Flow publishes a dense `BindingId -> PlaceId` lookup

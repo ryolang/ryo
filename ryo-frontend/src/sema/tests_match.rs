@@ -722,7 +722,7 @@ fn source_ok_and_err_patterns_point_to_catch() {
 fn compiler_error_union_dispatch_synthesizes_hidden_alternatives() {
     let mut pool = InternPool::new();
     let error_name = pool.intern_str("A");
-    let error = pool.declare_error(error_name);
+    let error = pool.declare_error(DeclId::synthetic(0), error_name);
     pool.define_error(
         error,
         ryo_core::types::EnumVariantDef {
