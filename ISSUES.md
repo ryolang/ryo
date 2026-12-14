@@ -978,6 +978,97 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
+### I-296 — Unify language builtin definitions and route builtin calls through shared checking
+
+**Severity:** Correctness / Hygiene
+**Area:** sema
+
+**Files:** ryo-core/src/builtins.rs, ryo-frontend/src/builtins.rs, ryo-frontend/src/sema/builtins.rs, ryo-backend/src/codegen/mod.rs, ryo-backend/src/codegen/jit.rs
+
+**Summary:** Language builtins are fragmented across five tables and string-keyed lookups: BUILTINS and ABI_CALLEES in ryo-core (where ABI_CALLEES omits parameter types and modes), BuiltinNameIds in ryo-frontend, custom handlers in sema/builtins.rs (emit_builtin_call), CodegenNameIds and CODEGEN_INLINED_BUILTINS in ryo-backend, and runtime_symbols in JIT setup. Builtin call checking bypasses check_call and duplicates mode/argument handling, causing ownership bugs such as skipping ToView coercion on str_push.
+
+**Resolution:** Define a single canonical builtin specification table in ryo-core carrying parameter types, parameter modes, return type, and lowering kind (intrinsic vs runtime ABI symbol). Derive frontend and backend builtin IDs from that table without string re-matching, and route builtin type checking and ownership mode coercions through the shared call checker instead of parallel per-builtin branches.
+
+---
+
+### I-297 — Eliminate parser casing heuristics and mid-Sema AST mutation for names and variants
+
+**Severity:** Correctness / Hygiene
+**Area:** frontend-parser
+
+**Files:** ryo-frontend/src/grammar.rs, ryo-frontend/src/grammar/errors.rs, ryo-frontend/src/grammar/enums.rs, ryo-frontend/src/sema/expr/candidates.rs
+
+**Summary:** The parser uses ASCII uppercase heuristics (type_name_ident, postfix_head_enum, is_uppercase_name) to decide syntax categories during parsing, misclassifying lowercase enum or error names. To compensate, sema/expr/candidates.rs runs fallback variant/error resolution and mutates prior AST/sema state in place (such as setting sema.call_arg_refs on callee-like nodes during resolution).
+
+**Resolution:** Parse paths, member accesses, and qualified constructions uniformly into casing-neutral AST nodes regardless of identifier case. Defer variant, error, type, and function disambiguation cleanly to semantic resolution without mutating upstream parse artifacts or AST tables mid-pass.
+
+---
+
+### I-298 — Deduplicate deep expression-walker state machines across compiler passes
+
+**Severity:** Cleanup
+**Area:** core-ir
+
+**Files:** ryo-frontend/src/astgen/expr.rs, ryo-frontend/src/sema/expr/walker.rs, ryo-core/src/flow/build.rs, ryo-backend/src/codegen/expr/walker.rs, ryo/src/main.rs
+
+**Summary:** Four compiler stages (AstGen, Sema, Flow building, and Cranelift codegen) implement separate hybrid recursive plus explicit work-stack expression walkers to avoid call-stack overflow on deep expressions, alongside an explicit 32 MiB CLI worker thread stack in ryo/src/main.rs. Structural expression changes require synchronized updates across four independent state machines.
+
+**Resolution:** Extract a shared iterative post-order/frame traversal utility in ryo-core for expression trees or migrate stages onto flat SSA/Flow blocks where deep expression nesting is flattened once at lowering time, reducing duplicated stack-machine boilerplate and reliance on an oversized CLI thread stack.
+
+---
+
+### I-299 — Decouple whole-program UIR, positional sidecars, and single-writer type pool for incremental and parallel compilation
+
+**Severity:** Correctness / Hygiene
+**Area:** core-ir
+
+**Files:** ryo-core/src/uir.rs, ryo-core/src/ownership.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs, ryo-backend/src/codegen/input.rs
+
+**Summary:** Compiler passes operate on a whole-program UIR arena, pass OwnershipSidecar.functions positionally aligned by slice index alongside TIR and Flow bodies, and hold exclusive mutable access to InternPool inside Sema expression checking. These global index-coupled structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
+
+**Resolution:** Partition compilation inputs into per-module/per-declaration units keyed by DeclId, replace positionally aligned sidecar vectors with DeclId-keyed immutable artifacts verified at phase boundaries, and split signature/type registration from read-mostly per-body analysis with local type-query caches or concurrent interning.
+
+---
+
+### I-300 — Add inference-variable and callable representations to InternPool and TIR before generics or closures
+
+**Severity:** Correctness / Hygiene
+**Area:** core-ir
+
+**Files:** ryo-core/src/types.rs, ryo-core/src/types/errors.rs, ryo-core/src/tir.rs, ryo-frontend/src/sema/mod.rs, ryo-frontend/src/sema/error_inference.rs
+
+**Summary:** Aside from `Tag::InferredErrorUnion` (`TypeKind::InferredErrorUnion`), a single-purpose placeholder created by `inferred_error_union` (`ryo-core/src/types/errors.rs`) for unresolved inferred error-union return types (`!T`) during `sema/error_inference.rs`, `InternPool` (`Tag`) and `TirTag` model only concrete, monomorphic constructs with no general type inference variables, type parameters, constraint predicates, function/closure value types, or indirect-call operations. Supporting polymorphic generics, closures, or trait/interface bounds later would require rewriting both semantic type representation and every TIR consumer alongside reconciling that bespoke placeholder.
+
+**Resolution:** Keep ground concrete types intact while extending `InternPool` and TIR to distinguish polymorphic type parameters, general inference variables, and first-class callable signatures cleanly from monomorphized concrete types consumed by Flow and physical lowering, explicitly reconciling or unifying the existing `InferredErrorUnion` mechanism (`inferred_error_union` / `InferenceState`) with that inference model. Gate any surface generic or closure syntax behind explicit language-design approval.
+
+---
+
+### I-301 — Move target-independent range-guard elision out of Cranelift codegen onto Flow
+
+**Severity:** Cleanup
+**Area:** codegen
+
+**Files:** ryo-backend/src/codegen/ranges.rs, ryo-core/src/flow.rs
+
+**Summary:** Range-guard elision in ryo-backend/src/codegen/ranges.rs executes inside the Cranelift backend pass rather than as an IR analysis/rewrite over Flow. Any non-Cranelift backend (interpreter, WASM, or LLVM) would lose those elisions or have to reimplement value-range tracking.
+
+**Resolution:** Express checked range operations and elision facts directly in Flow once Flow is self-contained (I-286), running range-guard elimination as a backend-agnostic IR optimization pass before target codegen.
+
+---
+
+### I-302 — Decouple backend tests from frontend and unify backend errors with compiler diagnostics
+
+**Severity:** Cleanup
+**Area:** codegen
+
+**Files:** ryo-backend/Cargo.toml, ryo-backend/src/codegen/mod.rs, ryo-frontend/src/pipeline.rs, ryo-core/src/errors.rs, ryo-core/src/diag.rs
+
+**Summary:** ryo-backend takes ryo-frontend as a dev-dependency so its clif tests parse and type-check full Ryo source rather than exercising backend inputs constructed directly from ryo-core IR, and backend failures return CodegenError(String) rather than structured DiagCode diagnostics.
+
+**Resolution:** Provide minimal ryo-core IR builders/fixtures so backend CLIF and ABI tests execute without depending on ryo-frontend, and route backend compilation failures through structured compiler error/diagnostic codes.
+
+---
+
 ## Cross-References
 
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
@@ -988,4 +1079,18 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-<!-- issue-id high-water: 295 -->
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+<!-- issue-id high-water: 302 -->
