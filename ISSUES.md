@@ -978,6 +978,19 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
+### I-296 — Reduce compatibility traversal costs and the CodSpeed regression
+
+**Severity:** Correctness / Hygiene
+**Area:** ci-benchmarks
+
+**Files:** ryo-core/src/types.rs; ryo-core/src/types/errors.rs; ryo-backend/src/codegen/abi.rs; benchmarks/
+
+**Summary:** The nominal-identity migration on e1b1dbd leaves CodSpeed Performance Analysis failing. Iterative compatibility and join traversals avoid stack overflow, but shared anonymous-struct graphs revisit identical type pairs exponentially. Memoization and regression reduction were deliberately deferred while correctness and structural migration work took priority.
+
+**Resolution:** Add per-traversal pair memoization for InternPool::compatible, InternPool::join_compatible, and backend same_abi, caching only completed results and preserving None for conflicts. Add shared-child and deep-graph A/B benchmarks against main, then investigate and reduce the measured CodSpeed regression without changing identity, layout, or validation semantics.
+
+---
+
 ## Cross-References
 
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
@@ -988,4 +1001,6 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-<!-- issue-id high-water: 295 -->
+---
+
+<!-- issue-id high-water: 296 -->
