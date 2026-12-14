@@ -495,6 +495,8 @@ pub struct InternPool {
 
     /// Nominal structs, enums, and declared errors keyed by compilation identity.
     nominal_types: std::collections::HashMap<DeclId, TypeId>,
+    /// Declaration provenance retained for every nominal type revision, indexed by `TypeId`.
+    nominal_declarations: Vec<Option<DeclId>>,
 
     /// Structural error sets and unions have independent canonical dedup domains.
     error_sets: std::collections::HashMap<Vec<TypeId>, TypeId>,
@@ -600,6 +602,22 @@ impl InternPool {
         self.nominal_types.get(&decl).copied()
     }
 
+    fn record_nominal_declaration(&mut self, ty: TypeId, decl: DeclId) {
+        let index = ty.raw() as usize;
+        if self.nominal_declarations.len() <= index {
+            self.nominal_declarations.resize(index + 1, None);
+        }
+        self.nominal_declarations[index] = Some(decl);
+    }
+
+    /// Reverse nominal lookup, including historical layout revisions.
+    pub fn nominal_declaration(&self, ty: TypeId) -> Option<DeclId> {
+        self.nominal_declarations
+            .get(ty.raw() as usize)
+            .copied()
+            .flatten()
+    }
+
     pub fn new() -> Self {
         let mut pool = Self {
             identity: crate::artifact::ArtifactId::fresh(),
@@ -611,6 +629,7 @@ impl InternPool {
             string_dedup: HashTable::new(),
             string_metadata: Vec::new(),
             nominal_types: std::collections::HashMap::new(),
+            nominal_declarations: Vec::new(),
             error_sets: std::collections::HashMap::new(),
             error_unions: std::collections::HashMap::new(),
             inferred_error_unions: std::collections::HashMap::new(),
@@ -962,6 +981,7 @@ impl InternPool {
             tag: Tag::Struct,
             data: u32::MAX,
         });
+        self.record_nominal_declaration(id, decl);
         self.nominal_types.insert(decl, id);
         id
     }
@@ -987,32 +1007,71 @@ impl InternPool {
         )
     }
 
-    /// Fill a declared struct's payload: field list, computed layout
-    /// (offsets, size, align), the inferred Copy flag, and the M9.1
-    /// attribute flags.
+    fn fresh_nominal_type(&mut self, id: TypeId) -> TypeId {
+        let item = self.items[id.0 as usize];
+        let decl = self
+            .nominal_types
+            .iter()
+            .find_map(|(&decl, &current)| (current == id).then_some(decl))
+            .expect("nominal layout revision requires the declaration's current type");
+        let fresh = TypeId(
+            u32::try_from(self.items.len())
+                .expect("type pool overflow: more than u32::MAX types interned"),
+        );
+        self.items.push(Item {
+            tag: item.tag,
+            data: u32::MAX,
+        });
+        self.record_nominal_declaration(fresh, decl);
+        let previous = self.nominal_types.insert(decl, fresh);
+        debug_assert_eq!(previous, Some(id));
+        fresh
+    }
+
+    /// Install or revise a declared struct's field list, computed layout
+    /// (offsets, size, align), inferred Copy flag, and attribute flags.
+    /// Equal metadata replays to `id`; changed metadata preserves `id`
+    /// and returns a fresh current type for the same declaration.
+    /// Changed metadata requires `id` to be current. After a revision,
+    /// use the returned ID or `nominal_type` before another change;
+    /// exact replay of an older ID is still accepted.
     ///
     /// Layout is declaration order with natural alignment, computed
-    /// once here so sema, ownership, and codegen all read it from the
-    /// pool. `repr_c` in `flags` is recorded, not branched on: the
-    /// default layout computes identically. Every field type must be
-    /// fully defined before the call — the producer's DFS guarantees
-    /// that or errors first.
+    /// here so sema, ownership, and codegen all read it from the pool.
+    /// `repr_c` in `flags` is recorded, not branched on: the default
+    /// layout computes identically. Every field type must be fully
+    /// defined before the call — the producer's DFS guarantees that or
+    /// errors first.
     ///
     /// Extra block at `data`:
     /// `[name, n_fields, size, align, flags]` then per field
     /// `[field_name, field_type, offset]` (3 words each). The `flags`
     /// word packs `is_copy` (bit 0), `derive_eq` (bit 1), and
-    /// `repr_c` (bit 2) — the pre-M9.1 `is_copy` word widened in
-    /// place, so the payload gains no words.
+    /// `repr_c` (bit 2).
     pub fn define_struct(
         &mut self,
         id: TypeId,
         name: StringId,
         fields: &[(StringId, TypeId)],
         flags: StructFlags,
-    ) {
+    ) -> TypeId {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Struct));
-        debug_assert!(!self.is_defined_struct(id), "struct redefined");
+        let id = if self.is_defined_struct(id) {
+            let current = self.struct_view(id);
+            if current.name == name
+                && current.flags == flags
+                && current
+                    .fields
+                    .iter()
+                    .map(|field| (field.name, field.ty))
+                    .eq(fields.iter().copied())
+            {
+                return id;
+            }
+            self.fresh_nominal_type(id)
+        } else {
+            id
+        };
         let mut offset = 0u32;
         let mut align = 1u32;
         let mut offsets = Vec::with_capacity(fields.len());
@@ -1045,6 +1104,7 @@ impl InternPool {
             self.extra.push(*field_offset);
         }
         self.items[id.0 as usize].data = data;
+        id
     }
 
     /// Read back a defined struct's payload (or an anon struct's,
@@ -1115,6 +1175,7 @@ impl InternPool {
             tag: Tag::Enum,
             data: u32::MAX,
         });
+        self.record_nominal_declaration(id, decl);
         self.nominal_types.insert(decl, id);
         id
     }
@@ -1135,18 +1196,21 @@ impl InternPool {
     /// `enum_fields` side arena, which holds the full `StructField`
     /// records so `enum_view` borrows slices, never a per-decode `Vec`.
     ///
-    /// Trusted-producer contract: panics on an undefined or
-    /// already-defined id, zero variants, or duplicate variant names
-    /// (Sema pre-validates all three).
+    /// Trusted-producer contract: panics on zero variants or duplicate
+    /// variant names (Sema pre-validates both). Equal metadata replays
+    /// to `id`; changed metadata preserves `id` and returns a fresh
+    /// current type for the same declaration. Changed metadata requires
+    /// `id` to be current; use the returned ID or `nominal_type` before
+    /// another revision. Exact replay of an older ID is accepted.
     pub fn define_enum(
         &mut self,
         id: TypeId,
         name: StringId,
         variants: &[EnumVariantDef],
         flags: StructFlags,
-    ) {
+    ) -> TypeId {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Enum));
-        self.define_enum_layout(id, name, variants, flags, false);
+        self.define_enum_layout(id, name, variants, flags, false)
     }
 
     fn define_enum_layout(
@@ -1156,9 +1220,7 @@ impl InternPool {
         variants: &[EnumVariantDef],
         flags: StructFlags,
         allow_duplicate_variants: bool,
-    ) {
-        let item = self.items[id.0 as usize];
-        assert!(item.data == u32::MAX, "enum layout already defined");
+    ) -> TypeId {
         assert!(!variants.is_empty(), "enum needs at least one variant");
         if !allow_duplicate_variants {
             let mut seen = std::collections::HashSet::with_capacity(variants.len());
@@ -1166,6 +1228,30 @@ impl InternPool {
                 assert!(seen.insert(v.name), "duplicate variant name");
             }
         }
+        let id = if self.is_defined_nominal(id) {
+            let current = self.enum_view(id);
+            let current_flags = StructFlags::unpack(current.pool.extra[current.start + 4]).1;
+            if current.name() == name
+                && current_flags == flags
+                && current.len() == variants.len()
+                && current.variants().zip(variants).all(|(current, variant)| {
+                    current.name == variant.name
+                        && current.kind == variant.kind
+                        && current
+                            .fields
+                            .iter()
+                            .map(|field| (field.name, field.ty))
+                            .eq(variant.fields.iter().copied())
+                })
+            {
+                return id;
+            }
+            self.fresh_nominal_type(id)
+        } else {
+            id
+        };
+        let item = self.items[id.0 as usize];
+        assert!(item.data == u32::MAX, "enum layout already defined");
 
         // Pass 1: per-variant payload layout (struct rules) plus the enum-wide accumulation.
         let mut end = ENUM_TAG_SIZE; // end of the largest payload
@@ -1230,6 +1316,7 @@ impl InternPool {
             }
         }
         self.items[id.0 as usize].data = data;
+        id
     }
 
     /// Read back a defined enum-shaped payload. Same trusted-producer

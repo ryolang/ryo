@@ -147,10 +147,10 @@ pub(super) fn bridge_method_call(
                 ));
                 return fcx.builder.unreachable(sema.pool.error_type(), span);
             }
-            (
-                "__ryo_bytes_to_str",
-                super::super::builtins::utf8_error_union(sema),
-            )
+            let Some(ret_ty) = super::super::builtins::utf8_error_union(sema) else {
+                return fcx.builder.unreachable(sema.pool.error_type(), span);
+            };
+            ("__ryo_bytes_to_str", ret_ty)
         }
         _ => {
             if !matches!(

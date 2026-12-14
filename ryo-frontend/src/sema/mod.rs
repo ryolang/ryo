@@ -441,6 +441,7 @@ pub struct Sema<'a> {
     /// and match resolution.
     pub(crate) error_types: HashMap<StringId, TypeId>,
     error_families: HashMap<StringId, Vec<TypeId>>,
+    failed_error_families: HashSet<StringId>,
     error_family_members: HashMap<StringId, Vec<StringId>>,
     error_family_owners: HashMap<StringId, Vec<StringId>>,
     error_family_member_decls: HashMap<StringId, Vec<DeclId>>,
@@ -541,7 +542,7 @@ impl<'a> Sema<'a> {
                 Ok(registration) => (Some(registration.body_map), registration.ids, None),
                 Err(error) => {
                     let message = if matches!(error, DeclarationError::InvalidUir(_)) {
-                        format!("invalid UIR: {error}")
+                        error.to_string()
                     } else {
                         format!("declaration registration failed: {error}")
                     };
@@ -610,6 +611,7 @@ impl<'a> Sema<'a> {
             enum_types: HashMap::new(),
             error_types: HashMap::new(),
             error_families: HashMap::new(),
+            failed_error_families: HashSet::new(),
             error_family_members: HashMap::new(),
             error_family_owners: HashMap::new(),
             error_family_member_decls: HashMap::new(),

@@ -134,6 +134,8 @@ pub(super) fn analyze_catch(
 mod plan;
 pub(crate) use plan::*;
 
+#[cfg(test)]
+mod identity_tests;
 fn analyze_match_impl(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
@@ -1268,6 +1270,7 @@ fn resolve_variant(
             scrutinee_kind,
             TypeKind::ErrorUnion | TypeKind::InferredErrorUnion
         );
+    let mut resolved_error = None;
     if scrutinee_kind != TypeKind::Enum && !error_pattern && !union_pattern {
         sema.sink.emit(Diag::error(
             analysis.span,
@@ -1291,7 +1294,10 @@ fn resolve_variant(
                         .error_set_view(scrutinee_ty)
                         .members
                         .contains(&error_ty)
-                        && sema.pool.enum_view(error_ty).name() == variant => {}
+                        && sema.pool.enum_view(error_ty).name() == variant =>
+                {
+                    resolved_error = Some(error_ty);
+                }
                 Some(_) => {
                     sema.sink.emit(Diag::error(
                         analysis.span,
@@ -1357,18 +1363,19 @@ fn resolve_variant(
         }
     }
 
-    let (ename, variants) = if error_pattern || (union_pattern && family_pattern) {
+    if (error_pattern || (union_pattern && family_pattern)) && resolved_error.is_none() {
+        resolved_error = super::resolution::error_type(sema, variant);
+    }
+    let (ename, variants, error_members) = if error_pattern || (union_pattern && family_pattern) {
         let error_set = if union_pattern {
             sema.pool.error_union_view(scrutinee_ty).error_set
         } else {
             scrutinee_ty
         };
-        let variants = sema
-            .pool
-            .error_set_view(error_set)
-            .members
-            .into_iter()
-            .map(|member| {
+        let members = sema.pool.error_set_view(error_set).members;
+        let variants = members
+            .iter()
+            .map(|&member| {
                 let view = sema.pool.enum_view(member);
                 let variant = view
                     .variants()
@@ -1377,7 +1384,7 @@ fn resolve_variant(
                 (view.name(), variant.kind, variant.fields.to_vec())
             })
             .collect::<Vec<_>>();
-        (None, variants)
+        (None, variants, Some(members))
     } else {
         let view = sema.pool.enum_view(scrutinee_ty);
         (
@@ -1385,9 +1392,14 @@ fn resolve_variant(
             view.variants()
                 .map(|v| (v.name, v.kind, v.fields.to_vec()))
                 .collect::<Vec<_>>(),
+            None,
         )
     };
-    let Some(vidx) = variants.iter().position(|&(n, _, _)| n == variant) else {
+    let vidx = match (resolved_error, error_members.as_deref()) {
+        (Some(expected), Some(members)) => members.iter().position(|&member| member == expected),
+        _ => variants.iter().position(|&(n, _, _)| n == variant),
+    };
+    let Some(vidx) = vidx else {
         let effective_ty = if union_pattern {
             sema.pool.error_union_view(scrutinee_ty).error_set
         } else {

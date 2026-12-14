@@ -30,21 +30,24 @@ impl InternPool {
             return id;
         }
         let id = self.push_error_item(Tag::DeclaredError, u32::MAX);
+        self.record_nominal_declaration(id, decl);
         self.nominal_types.insert(decl, id);
         id
     }
 
-    pub fn define_error(&mut self, id: TypeId, payload: EnumVariantDef) {
+    /// Install or revise an error payload. Changed metadata requires a
+    /// current `id`; use the returned ID or `nominal_type` before another
+    /// revision. Exact replay of an older ID is accepted.
+    pub fn define_error(&mut self, id: TypeId, payload: EnumVariantDef) -> TypeId {
         let item = self.items[id.0 as usize];
         debug_assert!(matches!(item.tag, Tag::DeclaredError));
-        assert!(item.data == u32::MAX, "define_error: error already defined");
         self.define_enum_layout(
             id,
             payload.name,
             std::slice::from_ref(&payload),
             StructFlags::default(),
             false,
-        );
+        )
     }
 
     pub fn error_set(&mut self, members: &[TypeId]) -> TypeId {

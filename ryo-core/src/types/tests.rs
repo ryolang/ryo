@@ -653,6 +653,111 @@ fn nominal_constructors_use_declaration_identity() {
 }
 
 #[test]
+fn struct_layout_replay_and_revision_preserve_old_types() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Payload");
+    let value = pool.intern_str("value");
+    let id = pool.declare_struct(decl, name);
+    let first = pool.define_struct(id, name, &[(value, pool.int())], StructFlags::default());
+
+    let replay = pool.define_struct(id, name, &[(value, pool.int())], StructFlags::default());
+    assert_eq!(replay, first);
+    assert_eq!(pool.nominal_type(decl), Some(first));
+
+    let flags = StructFlags {
+        derive_eq: true,
+        repr_c: true,
+    };
+    let revised = pool.define_struct(id, name, &[(value, pool.str_())], flags);
+
+    assert_ne!(revised, first);
+    assert_eq!(pool.declare_struct(decl, name), revised);
+    assert_eq!(pool.nominal_declaration(first), Some(decl));
+    assert_eq!(pool.nominal_declaration(revised), Some(decl));
+    assert_eq!(pool.struct_view(first).fields[0].ty, pool.int());
+    assert!(!pool.struct_view(first).is_eq());
+    assert!(!pool.struct_view(first).is_repr_c());
+    assert_eq!(pool.struct_view(revised).fields[0].ty, pool.str_());
+    assert!(pool.struct_view(revised).is_eq());
+    assert!(pool.struct_view(revised).is_repr_c());
+}
+
+#[test]
+fn enum_layout_replay_and_revision_preserve_old_types() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Result");
+    let variant = pool.intern_str("Success");
+    let field = pool.intern_str("0");
+    let id = pool.declare_enum(decl, name);
+    let unit = unit_variant(variant);
+    let first = pool.define_enum(id, name, &[unit], StructFlags::default());
+
+    let replay = pool.define_enum(id, name, &[unit_variant(variant)], StructFlags::default());
+    assert_eq!(replay, first);
+
+    let payload = tuple_variant(variant, vec![(field, pool.str_())]);
+    let revised = pool.define_enum(id, name, &[payload], EQ_FLAGS);
+
+    assert_ne!(revised, first);
+    assert_eq!(pool.nominal_type(decl), Some(revised));
+    assert_eq!(
+        pool.enum_view(first).variants().next().unwrap().kind,
+        VariantKind::Unit
+    );
+    assert!(!pool.enum_view(first).is_eq());
+    let revised_variant = pool.enum_view(revised).variants().next().unwrap();
+    assert_eq!(revised_variant.kind, VariantKind::Tuple);
+    assert_eq!(revised_variant.fields[0].ty, pool.str_());
+    assert!(pool.enum_view(revised).is_eq());
+}
+
+#[test]
+fn error_layout_replay_and_revision_produce_fresh_unions() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Failure");
+    let field = pool.intern_str("message");
+    let id = pool.declare_error(decl, name);
+    let payload = EnumVariantDef {
+        name,
+        kind: VariantKind::Named,
+        fields: vec![(field, pool.int())],
+    };
+    let first = pool.define_error(id, payload.clone());
+    let old_union = pool.error_union(first, pool.void());
+
+    let replay = pool.define_error(id, payload);
+    assert_eq!(replay, first);
+    assert_eq!(pool.error_union(replay, pool.void()), old_union);
+
+    let revised = pool.define_error(
+        id,
+        EnumVariantDef {
+            name,
+            kind: VariantKind::Named,
+            fields: vec![(field, pool.str_())],
+        },
+    );
+    let new_union = pool.error_union(revised, pool.void());
+
+    assert_ne!(revised, first);
+    assert_ne!(new_union, old_union);
+    assert_eq!(pool.nominal_type(decl), Some(revised));
+    assert_eq!(
+        pool.enum_view(first).variants().next().unwrap().fields[0].ty,
+        pool.int()
+    );
+    assert_eq!(
+        pool.enum_view(revised).variants().next().unwrap().fields[0].ty,
+        pool.str_()
+    );
+    assert_eq!(pool.error_union_view(old_union).error_set, first);
+    assert_eq!(pool.error_union_view(new_union).error_set, revised);
+}
+
+#[test]
 #[should_panic]
 fn nominal_declaration_cannot_change_kind() {
     let mut pool = InternPool::new();

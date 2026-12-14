@@ -113,11 +113,15 @@ stable UIR identity and that index. Function IDs allocate first in UIR order, fo
 IDs in source order. Sema uses an explicit `DeclId -> current body slot` map rather than treating
 the context-global index as a body index.
 
-Registration validates pool identity, source handles, and UTF-8 names before table mutation. Canonical
-name bytes live in one table-owned arena with a range per declaration. Nominal entries also carry a
-canonical metadata fingerprint over attributes, fields, variants, payload forms, family links, and
-type-expression structure. Names hash by text rather than pool-local `StringId` values. Changed
-metadata for one registration key is a conflict even when its name and span match. Entries,
+Registration validates pool identity, source handles, and error-family links before staging or
+capacity reservation. Validation completes before commit; a rejected batch rolls back its staged
+entries and consumes no IDs. Canonical
+name bytes live in one table-owned arena with a range per declaration. Function replay compares
+kind, UIR index, name, and span; signature or body changes alone do not change its fingerprint.
+Nominal entries additionally carry a canonical metadata fingerprint over attributes, fields,
+variants, payload forms, family links, and type-expression structure. Names hash by text rather than
+pool-local `StringId` values. Changed nominal metadata for one registration key is a conflict even
+when its name and span match. Entries,
 fingerprints, name ranges, bytes, and mappings are staged until the whole batch validates. A conflict
 or invalid handle leaves the table unchanged and consumes no IDs. Replaying equal metadata through
 another pool returns the original IDs. Independent source-less UIRs receive distinct IDs, and replay
@@ -126,14 +130,25 @@ available for diagnostics. Duplicate spellings receive distinct IDs with the exi
 lookup and duplicate-definition diagnostic. `Utf8Error` uses a reserved intrinsic key and registers
 lazily on first resolution.
 
-`sema/resolution.rs` declares nominal shells and resolves their fields and layouts with explicit
-pending/in-progress/defined/failed states keyed by `DeclId`. `InternPool` uses one `DeclId -> TypeId`
-map for structs, enums, and declared errors, so equal names with different declaration IDs have
+`sema/resolution.rs` rejects UIR containing stale nominal declaration sources before changing
+resolver or layout state, so historical replay cannot displace current types. It then declares
+nominal shells and resolves their fields and layouts with explicit pending/in-progress/defined/failed
+states keyed by `DeclId`. Resolver side tables map current nominal
+declaration IDs to dense local slots rather than allocating across the compilation's historical ID
+range. `InternPool` uses one `DeclId -> TypeId` map for structs, enums, and declared errors, so equal
+names with different declaration IDs have
 different types and independent layout entries. Physical layouts may be identical when fields and
-flags match. Error-family member links also carry declaration IDs. Canonical names
-remain lookup inputs and diagnostic labels. Replaying an already-defined layout is idempotent, and
-`Utf8Error` is laid out on first name resolution. Empty nominal programs skip resolver allocation.
-Acyclic declarations use dependency post-order so valid layouts are constructed once; cycles and
+flags match. Every error-family slot has exactly one explicit declaration claim; membership is never
+inferred from spelling alone. Error-set match dispatch selects the resolved member `TypeId` rather
+than the first display-name match. Canonical names
+remain lookup inputs and diagnostic labels. Replaying equal layout metadata returns the current
+`TypeId`; changed resolved metadata allocates a fresh `TypeId` without mutating the old layout, even
+when the `DeclId` is unchanged. Old artifacts retain their original field types. Failed replays do
+not publish previous layouts as current, and error-family member types are published only after
+member definition succeeds. Failed family lookups return the error sentinel rather than an empty
+error set. `Utf8Error` is laid out on first name resolution. Empty nominal programs
+skip resolver allocation. Acyclic declarations use dependency post-order so valid layouts are
+constructed once per resolution pass; cycles and
 duplicate-field units return to the declaration-kind-ordered work-stack resolver, preserving
 diagnostic order and `InfiniteSize` behavior. Resumable declarations retain per-field progress and accumulated failure
 state, and each cycle is diagnosed at most once per declaration field and dependency. Type-expression
@@ -217,8 +232,12 @@ and resolves every TIR body and direct user-call ID through the context's declar
 Each declaration must match its compatibility name by resolved text. Producer-bound TIR and every
 Flow must match the supplied pool's layout context, and every body span must carry the same
 source revision as its declaration. Source-backed declarations must refer to a current source
-revision; source-less
-synthetic declarations have no revision currency to check. Every direct callee must have its
+revision; source-less synthetic declarations have no revision currency to check. Every type reachable
+from TIR return types, parameters, bindings, instructions, and nested layouts receives the same
+nominal-source and declaration-kind check, including error-set members and union payloads. Nominal
+types must also be the declaration's current type revision, preventing retained callers from mixing with rebuilt callees using another
+layout. An append-only `TypeId -> DeclId` reverse map preserves provenance for both current and
+historical nominal revisions. Every direct callee must have its
 body in the backend batch, and duplicate declaration identities are rejected before emission.
 Equal compatibility names are valid when their declaration IDs differ. Direct calls to names
 dispatched as runtime callees are rejected so validation and emission select the same target. Declaration-free calls must name an executable builtin or

@@ -148,23 +148,68 @@ fn utf8_error_registration_is_lazy_and_idempotent() {
     assert_eq!(sema.pool.nominal_type(first_decl), Some(first_type));
     assert_eq!(sema.context.declarations().len(), 2);
     assert!(!sema.sink.has_errors(), "{:?}", sema.sink);
+    drop(sema);
+
+    let mut replay_sink = DiagSink::new();
+    let mut replay = Sema::new(
+        &uir,
+        &mut pool,
+        &mut replay_sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    let replay_type = resolution::utf8_error(&mut replay);
+
+    assert_eq!(replay_type, first_type);
+    assert_eq!(replay.context.declarations().len(), 2);
+    assert!(!replay.sink.has_errors(), "{:?}", replay.sink);
+}
+
+#[test]
+fn utf8_error_union_rejects_registration_recovery_sentinel() {
+    let input = "fn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    let name = sema.type_names.utf8_error;
+    let error = sema.pool.error_type();
+    sema.error_types.insert(name, error);
+
+    assert_eq!(crate::sema::builtins::utf8_error_union(&mut sema), None);
 }
 
 #[test]
 fn incomplete_nominal_field_annotation_emits_diagnostic_without_panic() {
-    let input = "struct Point:\n\tvalue:\n";
+    let input = "struct Point:\n\tvalue: int\n";
     let mut context = CompilationContext::new();
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
-    let registered = context.sources().get(source).unwrap();
-    let (program, parse_diags) =
-        crate::parse::parse_source_with_source(registered, &mut pool).expect("parse recovery");
-    assert!(!parse_diags.is_empty());
+    let span = ryo_core::uir::Span::in_source(source, 0, input.len());
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    builder.add_struct_decl(ryo_core::uir::UirStructDecl {
+        name: pool.intern_str("Point"),
+        name_span: span,
+        attrs: ryo_core::ast::StructAttrs::default(),
+        fields: vec![ryo_core::uir::UirStructField {
+            name: pool.intern_str("value"),
+            type_expr: ryo_core::uir::TypeExprId::from_raw(99),
+            span,
+        }],
+        span,
+        source_index: 0,
+    });
+    let uir = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    for diag in parse_diags {
-        sink.emit(diag);
-    }
-    let uir = astgen::generate(&program, &mut pool, &mut sink);
 
     analyze(
         &uir,
@@ -175,7 +220,14 @@ fn incomplete_nominal_field_annotation_emits_diagnostic_without_panic() {
         &mut context,
     );
 
-    assert!(sink.has_errors(), "{sink:?}");
+    let diags = sink.into_diags();
+    assert!(
+        diags.iter().any(|diag| {
+            diag.code == DiagCode::InternalError
+                && diag.message == "invalid UIR: invalid type-expression handle 99"
+        }),
+        "{diags:?}"
+    );
 }
 
 #[test]

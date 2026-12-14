@@ -150,16 +150,28 @@ fn invalid_replay_repeats_nominal_diagnostics() {
         Path::new("test.ryo"),
         &mut context,
     );
+    let expected_view_spans = [
+        uir.struct_decls[2].fields[0].span,
+        uir.enum_decls[0].variants[0].fields[0].span,
+        uir.error_decls[0].payload.fields[0].span,
+    ];
+    let view_spans = |diags: &[ryo_core::diag::Diag]| {
+        diags
+            .iter()
+            .filter(|diag| diag.code == DiagCode::ViewFieldType)
+            .map(|diag| diag.span)
+            .collect::<Vec<_>>()
+    };
     let first_diags = first_sink.into_diags();
-    let first_view_count = first_diags
-        .iter()
-        .filter(|diag| diag.code == DiagCode::ViewFieldType)
-        .count();
+    let first_view_spans = view_spans(&first_diags);
     let first_eq_count = first_diags
         .iter()
         .filter(|diag| diag.code == DiagCode::DeriveFieldNotEq)
         .count();
-    assert!(first_view_count > 0, "{first_diags:?}");
+    assert_eq!(first_view_spans.len(), expected_view_spans.len());
+    for span in expected_view_spans {
+        assert!(first_view_spans.contains(&span), "{first_diags:?}");
+    }
     assert_eq!(first_eq_count, 1, "{first_diags:?}");
 
     let mut replay_sink = DiagSink::new();
@@ -172,43 +184,311 @@ fn invalid_replay_repeats_nominal_diagnostics() {
         &mut context,
     );
     let replay_diags = replay_sink.into_diags();
-    let replay_view_count = replay_diags
-        .iter()
-        .filter(|diag| diag.code == DiagCode::ViewFieldType)
-        .count();
+    let replay_view_spans = view_spans(&replay_diags);
     let replay_eq_count = replay_diags
         .iter()
         .filter(|diag| diag.code == DiagCode::DeriveFieldNotEq)
         .count();
 
-    assert_eq!(replay_view_count, first_view_count, "{replay_diags:?}");
+    assert_eq!(replay_view_spans, first_view_spans, "{replay_diags:?}");
     assert_eq!(replay_eq_count, first_eq_count, "{replay_diags:?}");
 }
 
 #[test]
 fn resolver_storage_is_bounded_by_current_revision() {
+    let input = "struct Point:\n\tvalue: int\nfn main():\n\treturn\n";
     let mut context = CompilationContext::new();
-    let mut source =
-        context.register_source(PathBuf::from("test.ryo"), "fn main():\n\treturn\n".into());
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (original_uir, mut original_sink) = lower_source_with_pool(&context, source, &mut pool);
+    let original_ids = context.register_declarations(&original_uir, &pool).unwrap();
+    crate::sema::analyze(
+        &original_uir,
+        &mut pool,
+        &mut original_sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!original_sink.has_errors(), "{original_sink:?}");
+
+    let mut history = context.register_source(
+        PathBuf::from("history.ryo"),
+        "fn history():\n\treturn\n".into(),
+    );
     for _ in 0..8 {
-        let input = "fn main():\n\treturn\n";
-        source = context.replace_source(source, input.into()).unwrap();
-        let mut pool = InternPool::new();
-        let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+        let input = "fn history():\n\treturn\n";
+        history = context.replace_source(history, input.into()).unwrap();
+        let (uir, mut sink) = lower_source_with_pool(&context, history, &mut pool);
         crate::sema::analyze(
             &uir,
             &mut pool,
             &mut sink,
             input,
-            Path::new("test.ryo"),
+            Path::new("history.ryo"),
             &mut context,
         );
         assert!(!sink.has_errors(), "{sink:?}");
     }
-    let input = "struct Point:\n\tvalue: int\nfn main():\n\treturn\n";
-    source = context.replace_source(source, input.into()).unwrap();
+
+    let added_input = "fn added():\n\treturn\n";
+    let added_source = context.register_source(PathBuf::from("added.ryo"), added_input.into());
+    let added_span = Span::in_source(added_source, 0, added_input.len());
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let main = &original_uir.func_bodies[0];
+    builder.add_function(main.name, vec![], None, &[], main.span);
+    let point = &original_uir.struct_decls[0];
+    let int_name = pool.find_str("int").unwrap();
+    let int_expr = builder.type_name(int_name, false, point.fields[0].span);
+    assert_eq!(int_expr, point.fields[0].type_expr);
+    builder.add_struct_decl(point.clone());
+    let added_type = builder.type_name(int_name, false, added_span);
+    builder.add_struct_decl(ryo_core::uir::UirStructDecl {
+        name: pool.intern_str("Added"),
+        name_span: added_span,
+        attrs: ryo_core::ast::StructAttrs::default(),
+        fields: vec![ryo_core::uir::UirStructField {
+            name: pool.intern_str("value"),
+            type_expr: added_type,
+            span: added_span,
+        }],
+        span: added_span,
+        source_index: 1,
+    });
+    builder.add_function(pool.intern_str("added"), vec![], None, &[], added_span);
+    let current_uir = builder.finish().with_layout_context(&pool);
+    let mut current_sink = DiagSink::new();
+    let mut sema = Sema::new(
+        &current_uir,
+        &mut pool,
+        &mut current_sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+
+    assert!(sema.context.declarations().len() > 2);
+    assert_eq!(sema.declaration_ids.structs[0], original_ids.structs[0]);
+    let mut resolver = NominalResolver::new(&mut sema);
+
+    assert_eq!(resolver.by_id.len(), 2);
+    assert_eq!(resolver.states.len(), 2);
+    resolver.declare_all();
+    resolver.define_all();
+    drop(resolver);
+    assert!(!sema.sink.has_errors(), "{:?}", sema.sink);
+    for &decl in &sema.declaration_ids.structs {
+        let ty = sema.pool.nominal_type(decl).unwrap();
+        assert!(sema.pool.is_defined_nominal(ty));
+    }
+}
+
+fn mixed_source_uir(
+    pool: &mut InternPool,
+    carrier_source: SourceId,
+    payload_source: SourceId,
+    payload_type: &str,
+) -> Uir {
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let carrier_span = Span::in_source(carrier_source, 0, 10);
+    let payload_span = Span::in_source(payload_source, 20, 30);
+    builder.add_function(pool.intern_str("main"), vec![], None, &[], carrier_span);
+    let payload_type = builder.type_name(pool.intern_str(payload_type), false, payload_span);
+    let carrier_type = builder.type_name(pool.intern_str("Payload"), false, carrier_span);
+    builder.add_struct_decl(ryo_core::uir::UirStructDecl {
+        name: pool.intern_str("Payload"),
+        name_span: payload_span,
+        attrs: ryo_core::ast::StructAttrs::default(),
+        fields: vec![ryo_core::uir::UirStructField {
+            name: pool.intern_str("value"),
+            type_expr: payload_type,
+            span: payload_span,
+        }],
+        span: payload_span,
+        source_index: 0,
+    });
+    builder.add_struct_decl(ryo_core::uir::UirStructDecl {
+        name: pool.intern_str("Carrier"),
+        name_span: carrier_span,
+        attrs: ryo_core::ast::StructAttrs::default(),
+        fields: vec![ryo_core::uir::UirStructField {
+            name: pool.intern_str("item"),
+            type_expr: carrier_type,
+            span: carrier_span,
+        }],
+        span: carrier_span,
+        source_index: 1,
+    });
+    builder.add_error_family_decl(ryo_core::uir::UirErrorFamilyDecl {
+        name: pool.intern_str("Failures"),
+        name_span: carrier_span,
+        member_names: vec![pool.intern_str("Failed")],
+        members: vec![pool.intern_str("Failures.Failed")],
+        visibility: ryo_core::ast::DeclVisibility::Module,
+        span: carrier_span,
+        source_index: 2,
+    });
+    builder.add_error_decl(ryo_core::uir::UirErrorDecl {
+        name: pool.intern_str("Failures.Failed"),
+        family: Some(ryo_core::uir::UirErrorMemberLink {
+            family: 0,
+            member: 0,
+        }),
+        payload: ryo_core::uir::UirEnumVariant {
+            name: pool.intern_str("Failures.Failed"),
+            name_span: carrier_span,
+            kind: ryo_core::types::VariantKind::Named,
+            fields: vec![ryo_core::uir::UirEnumField {
+                name: pool.intern_str("payload"),
+                type_expr: carrier_type,
+                span: carrier_span,
+            }],
+            span: carrier_span,
+        },
+        span: carrier_span,
+        source_index: 3,
+    });
+    builder.finish().with_layout_context(pool)
+}
+
+#[test]
+fn mixed_source_dependency_gets_a_fresh_layout() {
+    let mut context = CompilationContext::new();
+    let carrier_source = context.register_source(PathBuf::from("carrier.ryo"), "carrier".into());
+    let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
+    let mut pool = InternPool::new();
+    let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
+    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    let family_name = pool.intern_str("Failures");
+    let mut first_sink = DiagSink::new();
+    let mut first_sema = Sema::new(
+        &first_uir,
+        &mut pool,
+        &mut first_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    let first_family = {
+        let mut resolver = NominalResolver::new(&mut first_sema);
+        resolver.declare_all();
+        resolver.define_all();
+        first_sema.error_families[&family_name].clone()
+    };
+    assert!(!first_sema.sink.has_errors(), "{:?}", first_sema.sink);
+    drop(first_sema);
+    let old_payload = pool.nominal_type(first_ids.structs[0]).unwrap();
+    let old_carrier = pool.nominal_type(first_ids.structs[1]).unwrap();
+    let old_error = pool.nominal_type(first_ids.errors[0]).unwrap();
+    assert_eq!(first_family, vec![old_error]);
+
+    let new_payload_source = context
+        .replace_source(payload_source, "new payload".into())
+        .unwrap();
+    let second_uir = mixed_source_uir(&mut pool, carrier_source, new_payload_source, "str");
+    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let mut second_sink = DiagSink::new();
+    let mut second_sema = Sema::new(
+        &second_uir,
+        &mut pool,
+        &mut second_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    let second_family = {
+        let mut resolver = NominalResolver::new(&mut second_sema);
+        resolver.declare_all();
+        resolver.define_all();
+        second_sema.error_families[&family_name].clone()
+    };
+    assert!(!second_sema.sink.has_errors(), "{:?}", second_sema.sink);
+    drop(second_sema);
+    let new_payload = pool.nominal_type(second_ids.structs[0]).unwrap();
+    let new_carrier = pool.nominal_type(second_ids.structs[1]).unwrap();
+    let new_error = pool.nominal_type(second_ids.errors[0]).unwrap();
+
+    assert_eq!(first_ids.structs[1], second_ids.structs[1]);
+    assert_eq!(first_ids.errors[0], second_ids.errors[0]);
+    assert_ne!(old_payload, new_payload);
+    assert_ne!(old_carrier, new_carrier);
+    assert_ne!(old_error, new_error);
+    assert_eq!(pool.struct_view(new_carrier).fields[0].ty, new_payload);
+    assert_eq!(pool.struct_view(old_carrier).fields[0].ty, old_payload);
+    assert_eq!(
+        pool.enum_view(new_error).variants().next().unwrap().fields[0].ty,
+        new_payload
+    );
+    assert_eq!(
+        pool.enum_view(old_error).variants().next().unwrap().fields[0].ty,
+        old_payload
+    );
+    assert_eq!(second_family, vec![new_error]);
+}
+
+#[test]
+fn failed_dependency_replay_does_not_publish_stale_family_layout() {
+    let mut context = CompilationContext::new();
+    let carrier_source = context.register_source(PathBuf::from("carrier.ryo"), "carrier".into());
+    let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
+    let mut pool = InternPool::new();
+    let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
+    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    let mut first_sink = DiagSink::new();
+    crate::sema::analyze(
+        &first_uir,
+        &mut pool,
+        &mut first_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+    let old_error = pool.nominal_type(first_ids.errors[0]).unwrap();
+    let family_name = pool.intern_str("Failures");
+    let member_name = pool.intern_str("Failures.Failed");
+
+    let new_payload_source = context
+        .replace_source(payload_source, "missing payload".into())
+        .unwrap();
+    let second_uir = mixed_source_uir(&mut pool, carrier_source, new_payload_source, "Missing");
+    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let mut second_sink = DiagSink::new();
+    let mut second_sema = Sema::new(
+        &second_uir,
+        &mut pool,
+        &mut second_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    let mut resolver = NominalResolver::new(&mut second_sema);
+    resolver.declare_all();
+    resolver.define_all();
+    drop(resolver);
+
+    let resolved_family = second_sema.resolve_type_name(family_name, false, Span::EMPTY);
+    assert_eq!(first_ids.errors[0], second_ids.errors[0]);
+    assert!(second_sema.sink.has_errors());
+    assert!(!second_sema.defined_layouts.contains(&old_error));
+    assert!(second_sema.error_families[&family_name].is_empty());
+    let error = second_sema.pool.error_type();
+    assert_eq!(resolved_family, error);
+    assert_eq!(second_sema.error_types[&member_name], error);
+    assert_eq!(
+        second_sema.pool.nominal_type(second_ids.errors[0]),
+        Some(old_error)
+    );
+}
+
+#[test]
+fn in_progress_family_cycle_marks_family_failed() {
+    let input = "struct Holder:\n\tbad: Net.Bad\nerrors Net:\n\tBad(Net)\nfn read() -> Net!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let family_name = pool.intern_str("Net");
     let mut sema = Sema::new(
         &uir,
         &mut pool,
@@ -217,10 +497,155 @@ fn resolver_storage_is_bounded_by_current_revision() {
         Path::new("test.ryo"),
         &mut context,
     );
+    let mut resolver = NominalResolver::new(&mut sema);
+    resolver.declare_all();
+    resolver.define_all();
+    drop(resolver);
 
-    assert_eq!(sema.context.declarations().len(), 10);
-    let resolver = NominalResolver::new(&mut sema);
+    let resolved = sema.resolve_type_name(family_name, false, Span::EMPTY);
 
-    assert_eq!(resolver.by_id.len(), 2);
-    assert_eq!(resolver.states.len(), 2);
+    assert!(sema.sink.has_errors());
+    assert!(sema.failed_error_families.contains(&family_name));
+    assert_eq!(resolved, sema.pool.error_type());
+}
+
+#[test]
+fn historical_nominal_replay_does_not_replace_current_layout() {
+    let mut context = CompilationContext::new();
+    let carrier_source = context.register_source(PathBuf::from("carrier.ryo"), "carrier".into());
+    let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
+    let mut pool = InternPool::new();
+    let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
+    let mut first_sink = DiagSink::new();
+    crate::sema::analyze(
+        &first_uir,
+        &mut pool,
+        &mut first_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+
+    let new_payload_source = context
+        .replace_source(payload_source, "new payload".into())
+        .unwrap();
+    let mut second_uir = mixed_source_uir(&mut pool, carrier_source, new_payload_source, "str");
+    let carrier_name = pool.intern_str("Carrier");
+    let carrier_span = Span::in_source(carrier_source, 0, 10);
+    let param_type = ryo_core::uir::TypeExprId::from_raw(second_uir.type_exprs.len() as u32);
+    second_uir.type_exprs.push(ryo_core::uir::UirTypeExpr {
+        kind: ryo_core::uir::UirTypeExprKind::Name {
+            name: carrier_name,
+            is_view: false,
+        },
+        span: carrier_span,
+    });
+    second_uir.func_bodies[0]
+        .params
+        .push(ryo_core::uir::UirParam {
+            name: pool.intern_str("value"),
+            type_expr: param_type,
+            mode: ryo_core::tir::ParamMode::Borrow,
+            span: carrier_span,
+        });
+    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let mut second_sink = DiagSink::new();
+    let second_tirs = crate::sema::analyze(
+        &second_uir,
+        &mut pool,
+        &mut second_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    assert!(!second_sink.has_errors(), "{second_sink:?}");
+    let current_carrier = pool.nominal_type(second_ids.structs[1]).unwrap();
+    let analyzed = crate::pipeline::BuiltProgram::build(second_tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current artifacts should publish");
+
+    let mut replay_sink = DiagSink::new();
+    crate::sema::analyze(
+        &first_uir,
+        &mut pool,
+        &mut replay_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+
+    assert!(replay_sink.has_errors(), "{replay_sink:?}");
+    assert_eq!(
+        pool.nominal_type(second_ids.structs[1]),
+        Some(current_carrier)
+    );
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("historical replay must not invalidate current artifacts");
+}
+
+#[test]
+fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
+    let mut context = CompilationContext::new();
+    let carrier_source = context.register_source(PathBuf::from("carrier.ryo"), "carrier".into());
+    let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
+    let mut pool = InternPool::new();
+    let mut first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
+    let carrier_span = Span::in_source(carrier_source, 0, 10);
+    let param_type = ryo_core::uir::TypeExprId::from_raw(first_uir.type_exprs.len() as u32);
+    first_uir.type_exprs.push(ryo_core::uir::UirTypeExpr {
+        kind: ryo_core::uir::UirTypeExprKind::Name {
+            name: pool.intern_str("Carrier"),
+            is_view: false,
+        },
+        span: carrier_span,
+    });
+    first_uir.func_bodies[0]
+        .params
+        .push(ryo_core::uir::UirParam {
+            name: pool.intern_str("value"),
+            type_expr: param_type,
+            mode: ryo_core::tir::ParamMode::Borrow,
+            span: carrier_span,
+        });
+    let mut first_sink = DiagSink::new();
+    let first_tirs = crate::sema::analyze(
+        &first_uir,
+        &mut pool,
+        &mut first_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(first_tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current artifacts should publish before the edit");
+
+    let missing_payload_source = context
+        .replace_source(payload_source, "missing payload".into())
+        .unwrap();
+    let second_uir = mixed_source_uir(&mut pool, carrier_source, missing_payload_source, "Missing");
+    let mut second_sink = DiagSink::new();
+    crate::sema::analyze(
+        &second_uir,
+        &mut pool,
+        &mut second_sink,
+        "mixed",
+        Path::new("carrier.ryo"),
+        &mut context,
+    );
+    assert!(second_sink.has_errors(), "{second_sink:?}");
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("failed rebuild must not leave the old artifact publishable");
+    assert!(error.contains("stale nominal declaration"), "{error}");
 }

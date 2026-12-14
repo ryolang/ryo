@@ -440,3 +440,121 @@ fn flow_preserves_reserved_binding_recovery() {
         );
     }
 }
+
+#[test]
+fn backend_rejects_stale_nominal_source() {
+    let input = "struct Inner:\n\tvalue: int\nstruct Outer:\n\tinner: Inner\nfn take(value: Outer):\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
+    uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current nominal artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current nominal source must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("stale nominal dependencies must not reach the backend");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_old_nominal_type_after_layout_revision() {
+    let input = "struct Point:\n\tvalue: int\nfn take(value: Point):\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
+    uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current nominal artifacts should analyze");
+    let point = analyzed
+        .tirs()
+        .iter()
+        .find(|tir| !tir.params.is_empty())
+        .unwrap()
+        .params[0]
+        .ty;
+    let view = pool.struct_view(point);
+    let revised = pool.define_struct(
+        point,
+        view.name,
+        &[(view.fields[0].name, pool.str_())],
+        ryo_core::types::StructFlags::default(),
+    );
+    let decl = pool.nominal_declaration(revised).unwrap();
+    assert_ne!(point, revised);
+    assert_eq!(pool.nominal_declaration(point), Some(decl));
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("non-current nominal revisions must not be published");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("old nominal revisions must retain source provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_stale_error_member_in_return_type() {
+    let input = "error IoError\nfn fail() -> IoError!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("error.ryo"), "error".into());
+    uir.error_decls[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current error-union artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current error member must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("return-type error members must retain source provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}

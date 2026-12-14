@@ -203,6 +203,90 @@ fn require_current_declaration(
     Ok(())
 }
 
+fn require_current_nominal_types(
+    context: &ryo_core::compilation::CompilationContext,
+    pool: &InternPool,
+    tir: &Tir,
+    visited: &mut std::collections::HashSet<ryo_core::types::TypeId>,
+) -> Result<(), String> {
+    let mut pending = Vec::with_capacity(1 + tir.params.len() + tir.instructions.len());
+    pending.push(tir.return_type);
+    pending.extend(tir.params.iter().map(|param| param.ty));
+    pending.extend(tir.bindings().iter().map(|binding| binding.ty));
+    pending.extend(tir.instructions.iter().skip(1).map(|inst| inst.ty));
+    while let Some(ty) = pending.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        if let Some(decl) = pool.nominal_declaration(ty) {
+            if pool.nominal_type(decl) != Some(ty) {
+                return Err(format!(
+                    "stale nominal declaration {decl:?}: type revision is no longer current"
+                ));
+            }
+            let declaration = context
+                .declarations()
+                .get(decl)
+                .map_err(|error| format!("invalid nominal declaration {decl:?}: {error}"))?;
+            let expected_kind = match pool.kind(ty) {
+                ryo_core::types::TypeKind::Struct => ryo_core::declaration::DeclarationKind::Struct,
+                ryo_core::types::TypeKind::Enum => ryo_core::declaration::DeclarationKind::Enum,
+                ryo_core::types::TypeKind::DeclaredError => {
+                    ryo_core::declaration::DeclarationKind::Error
+                }
+                _ => {
+                    return Err(format!(
+                        "nominal declaration {decl:?} has a non-nominal type"
+                    ));
+                }
+            };
+            if declaration.kind != expected_kind {
+                return Err(format!(
+                    "nominal declaration kind mismatch for {decl:?}: expected {expected_kind:?}, found {:?}",
+                    declaration.kind
+                ));
+            }
+            if declaration.span.source != ryo_core::source::SourceId::NONE {
+                context
+                    .sources()
+                    .require_current(declaration.span.source)
+                    .map_err(|error| format!("stale nominal declaration {decl:?}: {error}"))?;
+            }
+        }
+        match pool.kind(ty) {
+            ryo_core::types::TypeKind::Struct | ryo_core::types::TypeKind::AnonStruct => {
+                pending.extend(
+                    pool.struct_view(ty)
+                        .fields
+                        .into_iter()
+                        .map(|field| field.ty),
+                );
+            }
+            ryo_core::types::TypeKind::Enum | ryo_core::types::TypeKind::DeclaredError => {
+                pending.extend(
+                    pool.enum_view(ty)
+                        .variants()
+                        .flat_map(|variant| variant.fields.iter().map(|field| field.ty)),
+                );
+            }
+            ryo_core::types::TypeKind::ErrorSet => {
+                pending.extend(pool.error_set_view(ty).members);
+            }
+            ryo_core::types::TypeKind::ErrorUnion
+            | ryo_core::types::TypeKind::InferredErrorUnion => {
+                let view = pool.error_union_view(ty);
+                pending.push(view.error_set);
+                pending.push(view.success);
+            }
+            ryo_core::types::TypeKind::View(ryo_core::types::ViewKind::Slice(element)) => {
+                pending.push(element);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl CleanupProgram {
     pub fn tirs(&self) -> &[Tir] {
         &self.built.tirs
@@ -228,8 +312,10 @@ impl CleanupProgram {
             flow.require_bindings(tir, pool)?;
         }
         let mut body_ids = std::collections::HashSet::with_capacity(self.built.tirs.len());
+        let mut visited_types = std::collections::HashSet::new();
         for tir in &self.built.tirs {
             require_current_declaration(context, pool, tir.decl, tir.name)?;
+            require_current_nominal_types(context, pool, tir, &mut visited_types)?;
             let declaration = context
                 .declarations()
                 .function(tir.decl)
@@ -1118,6 +1204,36 @@ mod tests {
             !analyze_diags(tir, &pool)
                 .iter()
                 .any(|diag| diag.code == ryo_core::diag::DiagCode::MissingReturn)
+        );
+    }
+
+    #[test]
+    fn backend_rejects_nominal_declaration_kind_mismatch() {
+        let mut pool = InternPool::new();
+        let mut context = CompilationContext::new();
+        let local = register_main(&mut context, &mut pool);
+        let mut tir = body_with_decl(&context, &mut pool, local);
+        let name = tir.name;
+        let struct_ty = pool.declare_struct(local, name);
+        pool.define_struct(
+            struct_ty,
+            name,
+            &[],
+            ryo_core::types::StructFlags::default(),
+        );
+        tir.return_type = struct_ty;
+
+        let error = require_current_nominal_types(
+            &context,
+            &pool,
+            &tir,
+            &mut std::collections::HashSet::new(),
+        )
+        .expect_err("a function declaration must not back a nominal type");
+
+        assert!(
+            error.contains("nominal declaration kind mismatch"),
+            "{error}"
         );
     }
 }

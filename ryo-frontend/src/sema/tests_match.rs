@@ -610,8 +610,21 @@ pub(super) fn run_with_error_set_param(input: &str) -> (Vec<Tir>, Vec<Diag>, Int
         name,
         is_view: false,
     };
-    let member_names = uir.error_decls.iter().map(|decl| decl.name).collect();
-    let members = uir.error_decls.iter().map(|decl| decl.name).collect();
+    let member_names = uir
+        .error_decls
+        .iter()
+        .map(|decl| decl.name)
+        .collect::<Vec<_>>();
+    let mut members = Vec::with_capacity(member_names.len());
+    for (index, decl) in uir.error_decls.iter_mut().enumerate() {
+        let qualified = format!("IoError.{}", pool.str(decl.name));
+        decl.name = pool.intern_str(&qualified);
+        decl.family = Some(ryo_core::uir::UirErrorMemberLink {
+            family: 0,
+            member: index as u32,
+        });
+        members.push(decl.name);
+    }
     uir.error_families.push(ryo_core::uir::UirErrorFamilyDecl {
         name,
         name_span: Span::EMPTY,
@@ -655,7 +668,7 @@ fn declared_error_match_resolves_nominal_member_and_payload() {
 #[test]
 fn multi_member_error_set_match_resolves_every_nominal_member() {
     let src = "error A\nerror B(str)\n\
-               fn inspect(move err: int):\n\tmatch err:\n\t\tA: 0\n\t\tB(message): message.len()\n";
+               fn inspect(move err: int):\n\tmatch err:\n\t\tIoError.A: 0\n\t\tIoError.B(message): message.len()\n";
     let (tirs, diags, pool) = run_with_error_set_param(src);
     assert!(diags.is_empty(), "error-set match failed: {diags:?}");
     let main = tir_named(&tirs, &pool, "inspect");

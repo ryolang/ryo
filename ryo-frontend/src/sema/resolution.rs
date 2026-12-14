@@ -103,12 +103,12 @@ struct NominalResolver<'a, 'b> {
     by_id: Vec<Option<NominalEntry>>,
     states: Vec<Option<DefState>>,
     declaration_base: usize,
+    sparse_slots: Option<HashMap<DeclId, usize>>,
     occupied_names: HashSet<StringId>,
     family_names: HashSet<StringId>,
     family_accepted: Vec<bool>,
     family_seen: Vec<HashSet<StringId>>,
     accepted_family_members: Vec<Vec<DeclId>>,
-    family_has_linked_decls: Vec<bool>,
     validated_enum_variants: HashSet<(DeclId, usize)>,
     field_progress: HashMap<(DeclId, usize), FieldProgress>,
     cycle_diagnostics: HashSet<(DeclId, usize, StringId, DeclId)>,
@@ -120,6 +120,30 @@ pub(super) fn declare_and_define(sema: &mut Sema<'_>) {
         && sema.uir.error_decls.is_empty()
         && sema.uir.error_families.is_empty()
     {
+        return;
+    }
+    let spans = sema
+        .uir
+        .struct_decls
+        .iter()
+        .map(|decl| decl.span)
+        .chain(sema.uir.enum_decls.iter().map(|decl| decl.span))
+        .chain(sema.uir.error_decls.iter().map(|decl| decl.span))
+        .chain(sema.uir.error_families.iter().map(|decl| decl.span));
+    let mut stale = false;
+    for span in spans {
+        if span.source != ryo_core::source::SourceId::NONE
+            && let Err(error) = sema.context.sources().require_current(span.source)
+        {
+            stale = true;
+            sema.sink.emit(Diag::error(
+                span,
+                DiagCode::InternalError,
+                format!("stale nominal declaration source: {error}"),
+            ));
+        }
+    }
+    if stale {
         return;
     }
     let mut resolver = NominalResolver::new(sema);
@@ -145,19 +169,17 @@ pub(super) fn utf8_error(sema: &mut Sema<'_>) -> TypeId {
             return ty;
         }
     };
-    let ty = sema.pool.declare_error(decl, name);
-    if !sema.pool.is_defined_nominal(ty) {
-        let field = sema.pool.intern_str("0");
-        let str_ty = sema.pool.str_();
-        sema.pool.define_error(
-            ty,
-            EnumVariantDef {
-                name,
-                kind: ryo_core::types::VariantKind::Tuple,
-                fields: vec![(field, str_ty)],
-            },
-        );
-    }
+    let declared = sema.pool.declare_error(decl, name);
+    let field = sema.pool.intern_str("0");
+    let str_ty = sema.pool.str_();
+    let ty = sema.pool.define_error(
+        declared,
+        EnumVariantDef {
+            name,
+            kind: ryo_core::types::VariantKind::Tuple,
+            fields: vec![(field, str_ty)],
+        },
+    );
     sema.error_types.insert(name, ty);
     sema.defined_layouts.insert(ty);
     ty
@@ -175,31 +197,44 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn new(sema: &'a mut Sema<'b>) -> Self {
         let utf8_name = sema.type_names.utf8_error;
         let family_count = sema.uir.error_families.len();
-        let declaration_indices = sema
+        let declaration_count = sema.declaration_ids.structs.len()
+            + sema.declaration_ids.enums.len()
+            + sema.declaration_ids.errors.len()
+            + sema.declaration_ids.error_families.len();
+        let declaration_ids = sema
             .declaration_ids
-            .functions
+            .structs
             .iter()
-            .chain(&sema.declaration_ids.structs)
             .chain(&sema.declaration_ids.enums)
             .chain(&sema.declaration_ids.errors)
-            .chain(&sema.declaration_ids.error_families)
-            .map(|decl| decl.index());
+            .chain(&sema.declaration_ids.error_families);
+        let declaration_indices = declaration_ids.clone().map(|decl| decl.index());
         let declaration_base = declaration_indices.clone().min().unwrap_or(0);
-        let declaration_count = declaration_indices
+        let contiguous = declaration_indices
             .max()
-            .map_or(0, |max| max - declaration_base + 1);
+            .is_none_or(|max| max - declaration_base + 1 == declaration_count);
+        let sparse_slots = if contiguous {
+            None
+        } else {
+            let mut slots = HashMap::with_capacity(declaration_count);
+            for (slot, &decl) in declaration_ids.enumerate() {
+                let previous = slots.insert(decl, slot);
+                debug_assert!(previous.is_none(), "duplicate nominal declaration ID");
+            }
+            Some(slots)
+        };
         Self {
             sema,
             entries: HashMap::new(),
             by_id: vec![None; declaration_count],
             states: vec![None; declaration_count],
             declaration_base,
+            sparse_slots,
             occupied_names: HashSet::from([utf8_name]),
             family_names: HashSet::new(),
             family_accepted: vec![false; family_count],
             family_seen: vec![HashSet::new(); family_count],
             accepted_family_members: vec![Vec::new(); family_count],
-            family_has_linked_decls: vec![false; family_count],
             validated_enum_variants: HashSet::new(),
             field_progress: HashMap::new(),
             cycle_diagnostics: HashSet::new(),
@@ -207,6 +242,9 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn slot(&self, decl_id: DeclId) -> usize {
+        if let Some(slots) = &self.sparse_slots {
+            return slots[&decl_id];
+        }
         decl_id
             .index()
             .checked_sub(self.declaration_base)
@@ -229,6 +267,12 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
 
     fn set_state(&mut self, decl_id: DeclId, state: DefState) {
         let slot = self.slot(decl_id);
+        if state == DefState::Failed
+            && let Some(NominalEntry::Family(_, index)) = self.by_id[slot]
+        {
+            let name = self.sema.uir.error_families[index].name;
+            self.sema.failed_error_families.insert(name);
+        }
         self.states[slot] = Some(state);
     }
 
@@ -289,38 +333,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             if !self.family_accepted[index] {
                 continue;
             }
-            if self.accepted_family_members[index].is_empty()
-                && !self.family_has_linked_decls[index]
-            {
-                let family = &self.sema.uir.error_families[index];
-                let mut seen = HashSet::new();
-                let members = family
-                    .members
-                    .iter()
-                    .copied()
-                    .filter(|member| seen.insert(*member))
-                    .filter(|member| {
-                        let Some(NominalEntry::Error(_, error_index)) = self.entries.get(member)
-                        else {
-                            return false;
-                        };
-                        self.sema.uir.error_decls[*error_index].family.is_none()
-                    })
-                    .map(|member| self.entries[&member].id())
-                    .collect();
-                self.accepted_family_members[index] = members;
-            }
             let name = self.sema.uir.error_families[index].name;
-            let member_types = self.accepted_family_members[index]
-                .iter()
-                .map(|member| {
-                    self.sema
-                        .pool
-                        .nominal_type(*member)
-                        .expect("accepted error member must have a nominal type")
-                })
-                .collect();
-            self.sema.error_families.insert(name, member_types);
             let members = self.accepted_family_members[index].clone();
             self.sema.error_family_member_decls.insert(name, members);
         }
@@ -350,9 +363,6 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_struct(decl_id, name);
         self.sema.struct_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Struct(decl_id, index));
-        if self.sema.pool.is_defined_nominal(ty) {
-            self.sema.defined_layouts.insert(ty);
-        }
         self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
     }
@@ -378,9 +388,6 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_enum(decl_id, name);
         self.sema.enum_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Enum(decl_id, index));
-        if self.sema.pool.is_defined_nominal(ty) {
-            self.sema.defined_layouts.insert(ty);
-        }
         self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
     }
@@ -478,7 +485,6 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             return;
         }
         let root = family.name;
-        self.family_has_linked_decls[family_index] = true;
         if !self.family_accepted[family_index] {
             return;
         }
@@ -508,9 +514,6 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let ty = self.sema.pool.declare_error(decl_id, name);
         self.sema.error_types.insert(name, ty);
         self.insert_entry(name, NominalEntry::Error(decl_id, index));
-        if self.sema.pool.is_defined_nominal(ty) {
-            self.sema.defined_layouts.insert(ty);
-        }
         self.set_state(decl_id, DefState::Pending);
         self.occupied_names.insert(name);
         ty
@@ -921,18 +924,18 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             .iter()
             .map(|&(field, ty, _)| (field, ty))
             .collect::<Vec<_>>();
-        let ty = self.sema.struct_types[&name];
-        if !self.sema.pool.is_defined_nominal(ty) {
-            self.sema.pool.define_struct(
-                ty,
-                name,
-                &field_types,
-                StructFlags {
-                    derive_eq: decl.attrs.derive_eq,
-                    repr_c: decl.attrs.repr_c,
-                },
-            );
-        }
+        let declared = self.sema.struct_types[&name];
+        let ty = self.sema.pool.define_struct(
+            declared,
+            name,
+            &field_types,
+            StructFlags {
+                derive_eq: decl.attrs.derive_eq,
+                repr_c: decl.attrs.repr_c,
+            },
+        );
+        self.sema.struct_types.insert(name, ty);
+        self.sema.defined_layouts.insert(ty);
         self.set_state(decl_id, DefState::Defined);
         for (_, ty, span) in fields {
             if self.sema.pool.is_view(ty) {
@@ -1020,20 +1023,19 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         if decl.attrs.derive_eq {
             self.check_derive_eq(name, fields.iter().copied());
         }
-        let ty = self.sema.enum_types[&name];
-        if !self.sema.pool.is_defined_nominal(ty) {
-            self.sema.pool.define_enum(
-                ty,
-                name,
-                &variants,
-                StructFlags {
-                    derive_eq: decl.attrs.derive_eq,
-                    repr_c: false,
-                },
-            );
-        }
-        self.set_state(decl_id, DefState::Defined);
+        let declared = self.sema.enum_types[&name];
+        let ty = self.sema.pool.define_enum(
+            declared,
+            name,
+            &variants,
+            StructFlags {
+                derive_eq: decl.attrs.derive_eq,
+                repr_c: false,
+            },
+        );
+        self.sema.enum_types.insert(name, ty);
         self.sema.defined_layouts.insert(ty);
+        self.set_state(decl_id, DefState::Defined);
         for (_, field_ty, span) in fields {
             if self.sema.pool.is_view(field_ty) {
                 self.sema.sink.emit(Diag::error(
@@ -1086,19 +1088,18 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             self.set_state(decl_id, DefState::Failed);
             return Some(());
         }
-        let ty = self.sema.error_types[&name];
-        if !self.sema.pool.is_defined_nominal(ty) {
-            self.sema.pool.define_error(
-                ty,
-                EnumVariantDef {
-                    name,
-                    kind: decl.payload.kind,
-                    fields: fields.iter().map(|&(field, ty, _)| (field, ty)).collect(),
-                },
-            );
-        }
-        self.set_state(decl_id, DefState::Defined);
+        let declared = self.sema.error_types[&name];
+        let ty = self.sema.pool.define_error(
+            declared,
+            EnumVariantDef {
+                name,
+                kind: decl.payload.kind,
+                fields: fields.iter().map(|&(field, ty, _)| (field, ty)).collect(),
+            },
+        );
+        self.sema.error_types.insert(name, ty);
         self.sema.defined_layouts.insert(ty);
+        self.set_state(decl_id, DefState::Defined);
         for (_, field_ty, span) in fields {
             if self.sema.pool.is_view(field_ty) {
                 self.sema.sink.emit(Diag::error(
@@ -1146,6 +1147,18 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 DefState::Defined => {}
                 DefState::Failed => defined = false,
             }
+        }
+        if defined {
+            let member_types = self.accepted_family_members[index]
+                .iter()
+                .map(|member| {
+                    self.sema
+                        .pool
+                        .nominal_type(*member)
+                        .expect("defined error member must have a nominal type")
+                })
+                .collect();
+            self.sema.error_families.insert(name, member_types);
         }
         self.set_state(
             decl_id,
@@ -1470,6 +1483,8 @@ impl Sema<'_> {
             ty
         } else if let Some(ty) = error_type(self, name) {
             ty
+        } else if self.failed_error_families.contains(&name) {
+            self.pool.error_type()
         } else if let Some(members) = self.error_families.get(&name).cloned() {
             if members.iter().all(|&member| self.type_has_layout(member)) {
                 self.pool.error_set(&members)
