@@ -114,8 +114,9 @@ IDs in source order. Sema uses an explicit `DeclId -> current body slot` map rat
 the context-global index as a body index.
 
 Registration validates pool identity, source handles, and error-family links before staging or
-capacity reservation. Validation completes before commit; a rejected batch rolls back its staged
-entries and consumes no IDs. Canonical
+capacity reservation. Declaration names, nominal fingerprints, and replay conflicts are checked
+during staging. Validation completes before commit; a rejected batch rolls back its staged entries
+and consumes no IDs, although buffer capacities may remain larger. Canonical
 name bytes live in one table-owned arena with a range per declaration. Function replay compares
 kind, UIR index, name, and span; signature or body changes alone do not change its fingerprint.
 Nominal entries additionally carry a canonical metadata fingerprint over attributes, fields,
@@ -123,7 +124,8 @@ variants, payload forms, family links, and type-expression structure. Names hash
 pool-local `StringId` values. Changed nominal metadata for one registration key is a conflict even
 when its name and span match. Entries,
 fingerprints, name ranges, bytes, and mappings are staged until the whole batch validates. A conflict
-or invalid handle leaves the table unchanged and consumes no IDs. Replaying equal metadata through
+or invalid handle leaves entries and mappings unchanged and consumes no IDs; buffer capacities may
+remain larger after rollback. Replaying equal metadata through
 another pool returns the original IDs. Independent source-less UIRs receive distinct IDs, and replay
 of one UIR preserves them. A new source revision allocates fresh IDs while old revisions remain
 available for diagnostics. Duplicate spellings receive distinct IDs with the existing first-wins
@@ -135,18 +137,33 @@ resolver or layout state, so historical replay cannot displace current types. It
 nominal shells and resolves their fields and layouts with explicit pending/in-progress/defined/failed
 states keyed by `DeclId`. Resolver side tables map current nominal
 declaration IDs to dense local slots rather than allocating across the compilation's historical ID
-range. `InternPool` uses one `DeclId -> TypeId` map for structs, enums, and declared errors, so equal
-names with different declaration IDs have
-different types and independent layout entries. Physical layouts may be identical when fields and
-flags match. Every error-family slot has exactly one explicit declaration claim; membership is never
-inferred from spelling alone. Error-set match dispatch selects the resolved member `TypeId` rather
-than the first display-name match. Canonical names
-remain lookup inputs and diagnostic labels. Replaying equal layout metadata returns the current
-`TypeId`; changed resolved metadata allocates a fresh `TypeId` without mutating the old layout, even
-when the `DeclId` is unchanged. Old artifacts retain their original field types. Failed replays do
-not publish previous layouts as current, and error-family member types are published only after
-member definition succeeds. Failed family lookups return the error sentinel rather than an empty
-error set. `Utf8Error` is laid out on first name resolution. Empty nominal programs
+range. `InternPool` uses one `DeclId -> TypeId` map for structs, enums, declared errors, and error
+families, so equal names with different declaration IDs have different types and independent layout
+entries. Retained artifacts remain publishable only while their required sources and reachable
+nominal types are current; a later analysis alone does not force a rebuild. Physical layouts may be identical
+when fields and flags match. Every error-family slot has exactly one explicit declaration claim;
+membership is never inferred from spelling alone. Error-set match dispatch selects the resolved
+member `TypeId` rather than the first display-name match. Canonical names remain lookup inputs and
+diagnostic labels. Replaying equal layout metadata returns the current `TypeId`; changed resolved
+metadata allocates a fresh `TypeId` without mutating the old layout, even when the `DeclId` is
+unchanged. Old artifacts retain their original field types. A failed pass returns the error sentinel
+instead of publishing an old layout as its result. The pool may retain the last successful mapping
+for retained artifacts, but a failed run does not roll back definitions already advanced, so an older
+artifact can still become non-current. Family aliases receive declaration-specific `ErrorSet`
+identities at every arity, while structural sets retain independent canonical identities. Alias and
+explicit-set compatibility compares canonical members rather than `TypeId` equality, including
+recursively through anonymous-struct fields. Composite and inferred sets intern immutable family
+dependency snapshots containing the declaration, exact family `TypeId` revision, and canonical
+members. Restoring earlier members therefore does not restore an older dependency snapshot.
+Backend publication validates those exact revisions and direct nominal types, rejecting retired or
+redefined families without invalidating member-specific or purely structural artifacts.
+`join_compatible` merges dependencies from compatible match arms using an explicit work stack, so
+arm order cannot drop family identity. Compatibility and backend ABI comparisons use explicit
+stacks as well. `inout` error-union arguments retain their original storage rather than
+value-coercing into temporaries.
+Error-family member types are published only after member definition succeeds, and failed
+family lookups return the error sentinel rather than an empty error set. `Utf8Error` is laid out on
+first name resolution. Empty nominal programs
 skip resolver allocation. Acyclic declarations use dependency post-order so valid layouts are
 constructed once per resolution pass; cycles and
 duplicate-field units return to the declaration-kind-ordered work-stack resolver, preserving

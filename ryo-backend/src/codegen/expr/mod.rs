@@ -1543,7 +1543,7 @@ impl<M: Module> Codegen<M> {
                 .params
                 .get(i)
                 .ok_or_else(|| format!("call '{name_str}' has too many arguments"))?;
-            if lowered.ty != arg_ty || lowered.mode != mode {
+            if !super::abi::same_abi(ctx.pool, arg_ty, lowered.ty) || lowered.mode != mode {
                 return Err(format!(
                     "call '{name_str}' disagrees with the lowered callee ABI"
                 ));

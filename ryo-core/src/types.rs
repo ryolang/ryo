@@ -493,13 +493,15 @@ pub struct InternPool {
     /// Intern-time content hash and UTF-8 validity for each `StringId`.
     string_metadata: Vec<(u64, bool)>,
 
-    /// Nominal structs, enums, and declared errors keyed by compilation identity.
+    /// Nominal structs, enums, declared errors, and family aliases keyed by declaration identity.
     nominal_types: std::collections::HashMap<DeclId, TypeId>,
     /// Declaration provenance retained for every nominal type revision, indexed by `TypeId`.
     nominal_declarations: Vec<Option<DeclId>>,
 
-    /// Structural error sets and unions have independent canonical dedup domains.
-    error_sets: std::collections::HashMap<Vec<TypeId>, TypeId>,
+    /// Error-set interning keys include immutable family dependency snapshots.
+    error_sets: std::collections::HashMap<errors::ErrorSetKey, TypeId>,
+    /// Named family snapshots retained for anonymous and composite sets.
+    error_set_families: std::collections::HashMap<TypeId, Vec<errors::ErrorFamilyDependency>>,
     error_unions: std::collections::HashMap<(TypeId, TypeId), TypeId>,
     inferred_error_unions: std::collections::HashMap<TypeId, TypeId>,
 
@@ -631,6 +633,7 @@ impl InternPool {
             nominal_types: std::collections::HashMap::new(),
             nominal_declarations: Vec::new(),
             error_sets: std::collections::HashMap::new(),
+            error_set_families: std::collections::HashMap::new(),
             error_unions: std::collections::HashMap::new(),
             inferred_error_unions: std::collections::HashMap::new(),
             enum_fields: Vec::new(),
@@ -869,10 +872,55 @@ impl InternPool {
         }
     }
 
-    /// Compatibility predicate that absorbs the `Error` sentinel.
+    /// Compatibility predicate that absorbs the `Error` sentinel and compares
+    /// error sets and unions by their resolved members.
     /// Used anywhere sema would otherwise emit a type-mismatch.
     pub fn compatible(&self, a: TypeId, b: TypeId) -> bool {
-        a == b || self.is_error(a) || self.is_error(b) || self.is_never(a) || self.is_never(b)
+        if a == b || self.is_error(a) || self.is_error(b) || self.is_never(a) || self.is_never(b) {
+            return true;
+        }
+        let mut pending = vec![(a, b)];
+        while let Some((a, b)) = pending.pop() {
+            if a == b
+                || self.is_error(a)
+                || self.is_error(b)
+                || self.is_never(a)
+                || self.is_never(b)
+            {
+                continue;
+            }
+            match (self.kind(a), self.kind(b)) {
+                (
+                    TypeKind::DeclaredError | TypeKind::ErrorSet,
+                    TypeKind::DeclaredError | TypeKind::ErrorSet,
+                ) => {
+                    if self.error_set_view(a).members != self.error_set_view(b).members {
+                        return false;
+                    }
+                }
+                (TypeKind::ErrorUnion, TypeKind::ErrorUnion) => {
+                    let a = self.error_union_view(a);
+                    let b = self.error_union_view(b);
+                    pending.push((a.error_set, b.error_set));
+                    pending.push((a.success, b.success));
+                }
+                (TypeKind::AnonStruct, TypeKind::AnonStruct) => {
+                    let a = self.struct_view(a);
+                    let b = self.struct_view(b);
+                    if a.fields.len() != b.fields.len()
+                        || a.fields
+                            .iter()
+                            .zip(&b.fields)
+                            .any(|(a, b)| a.name != b.name)
+                    {
+                        return false;
+                    }
+                    pending.extend(a.fields.iter().zip(&b.fields).map(|(a, b)| (a.ty, b.ty)));
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Intern an anonymous struct type (M10): a structural grouping
@@ -998,22 +1046,29 @@ impl InternPool {
     }
 
     pub fn is_defined_nominal(&self, id: TypeId) -> bool {
-        matches!(
-            self.items.get(id.0 as usize),
+        match self.items.get(id.0 as usize) {
             Some(Item {
                 tag: Tag::Struct | Tag::Enum | Tag::DeclaredError,
-                data
-            }) if *data != u32::MAX
-        )
+                data,
+            }) => *data != u32::MAX,
+            Some(Item {
+                tag: Tag::ErrorSet,
+                data,
+            }) => *data != u32::MAX && self.nominal_declaration(id).is_some(),
+            _ => false,
+        }
     }
 
     fn fresh_nominal_type(&mut self, id: TypeId) -> TypeId {
         let item = self.items[id.0 as usize];
         let decl = self
-            .nominal_types
-            .iter()
-            .find_map(|(&decl, &current)| (current == id).then_some(decl))
+            .nominal_declaration(id)
             .expect("nominal layout revision requires the declaration's current type");
+        assert_eq!(
+            self.nominal_type(decl),
+            Some(id),
+            "nominal layout revision requires the declaration's current type"
+        );
         let fresh = TypeId(
             u32::try_from(self.items.len())
                 .expect("type pool overflow: more than u32::MAX types interned"),
@@ -1606,7 +1661,7 @@ impl fmt::Display for DisplayType<'_> {
 }
 
 mod errors;
-pub use errors::{ErrorSetView, ErrorUnionView};
+pub use errors::{ErrorFamilyDependency, ErrorSetView, ErrorUnionView};
 
 #[cfg(test)]
 mod tests;

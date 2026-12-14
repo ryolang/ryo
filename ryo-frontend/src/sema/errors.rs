@@ -614,25 +614,30 @@ pub(super) fn coerce_to_error_union(
         target_inferred || members.iter().all(|member| target_members.contains(member))
     };
 
-    let (source_members, allowed) = match sema.pool.kind(actual) {
+    let allowed = match sema.pool.kind(actual) {
         TypeKind::DeclaredError | TypeKind::ErrorSet => {
             let members = sema.pool.error_set_view(actual).members;
-            let allowed = subset(&members);
-            (Some(members), allowed)
+            subset(&members)
         }
         TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
             let source = sema.pool.error_union_view(actual);
             let success_matches = sema.pool.compatible(source.success, target_view.success);
             let members = sema.pool.error_set_view(source.error_set).members;
-            let allowed = success_matches && subset(&members);
-            (Some(members), allowed)
+            success_matches && subset(&members)
         }
-        _ => (None, sema.pool.compatible(actual, target_view.success)),
+        _ => sema.pool.compatible(actual, target_view.success),
     };
     if allowed {
         if target_inferred {
-            if let Some(members) = &source_members {
-                super::error_inference::record_members(sema, fcx.decl, members);
+            match sema.pool.kind(actual) {
+                TypeKind::DeclaredError | TypeKind::ErrorSet => {
+                    super::error_inference::record_error_set(sema, fcx.decl, actual);
+                }
+                TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
+                    let error_set = sema.pool.error_union_view(actual).error_set;
+                    super::error_inference::record_error_set(sema, fcx.decl, error_set);
+                }
+                _ => {}
             }
             super::error_inference::note_dependency(sema, fcx, operand);
         }

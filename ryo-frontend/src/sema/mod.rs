@@ -441,6 +441,7 @@ pub struct Sema<'a> {
     /// and match resolution.
     pub(crate) error_types: HashMap<StringId, TypeId>,
     error_families: HashMap<StringId, Vec<TypeId>>,
+    error_family_types: HashMap<StringId, TypeId>,
     failed_error_families: HashSet<StringId>,
     error_family_members: HashMap<StringId, Vec<StringId>>,
     error_family_owners: HashMap<StringId, Vec<StringId>>,
@@ -514,7 +515,13 @@ impl<'a> Sema<'a> {
                 inferred: Vec::new(),
             };
         }
-        resolution::declare_and_define(&mut sema);
+        if !resolution::declare_and_define(&mut sema) {
+            return SemaReport {
+                tirs: Vec::new(),
+                warnings: Vec::new(),
+                inferred: Vec::new(),
+            };
+        }
         sema.resolve_signatures();
         sema.drive();
         let inferred = sema.inferred_signatures();
@@ -611,6 +618,7 @@ impl<'a> Sema<'a> {
             enum_types: HashMap::new(),
             error_types: HashMap::new(),
             error_families: HashMap::new(),
+            error_family_types: HashMap::new(),
             failed_error_families: HashSet::new(),
             error_family_members: HashMap::new(),
             error_family_owners: HashMap::new(),

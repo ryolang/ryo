@@ -17,6 +17,8 @@ use ryo_core::uir::{
 };
 use std::collections::HashMap;
 
+mod join;
+
 #[derive(Clone, Copy)]
 pub(crate) enum MatchMode {
     Source,
@@ -437,22 +439,12 @@ pub(crate) fn finish_typed_match(
     let catch = !matches!(mode, MatchMode::Source);
     let void = sema.pool.void();
     // ---- Join ----
-    let candidate = arms_out.iter().find_map(|arm| match arm.class {
+    let mut candidate = arms_out.iter().find_map(|arm| match arm.class {
         ArmClass::Value(ty) => Some(ty),
         _ => None,
     });
     if let Some(expected) = candidate {
-        let mut offenders: Vec<(Span, TypeId)> = Vec::new();
-        for arm in &arms_out {
-            let bad = match arm.class {
-                ArmClass::Value(ty) if ty != expected => Some(ty),
-                ArmClass::VoidExpr => Some(void),
-                _ => None,
-            };
-            if let Some(ty) = bad {
-                offenders.push((arm.span, ty));
-            }
-        }
+        let offenders = join::join_arm_types(sema, &mut candidate, &arms_out, void);
         if !offenders.is_empty() {
             let (primary, first_ty) = offenders[0];
             let mut diag = with_struct_shape_notes(

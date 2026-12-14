@@ -709,7 +709,7 @@ impl<M: Module> Codegen<M> {
                     let (_, abi) = func_ids
                         .get(&callee)
                         .ok_or_else(|| format!("Undefined function: '{}'", pool.str(call.name)))?;
-                    abi.require_call(tir, inst)?;
+                    abi.require_call(pool, tir, inst)?;
                 }
             }
         }

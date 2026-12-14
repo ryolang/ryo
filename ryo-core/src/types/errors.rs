@@ -5,10 +5,23 @@ pub struct ErrorSetView {
     pub members: Vec<TypeId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ErrorFamilyDependency {
+    pub declaration: DeclId,
+    pub revision: TypeId,
+    pub members: Vec<TypeId>,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ErrorUnionView {
     pub error_set: TypeId,
     pub success: TypeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ErrorSetKey {
+    members: Vec<TypeId>,
+    families: Vec<ErrorFamilyDependency>,
 }
 
 impl InternPool {
@@ -50,7 +63,7 @@ impl InternPool {
         )
     }
 
-    pub fn error_set(&mut self, members: &[TypeId]) -> TypeId {
+    fn canonical_error_members(&self, members: &[TypeId]) -> Vec<TypeId> {
         let mut canonical = members.to_vec();
         canonical.sort_unstable_by_key(|member| member.raw());
         canonical.dedup();
@@ -60,31 +73,11 @@ impl InternPool {
                 "error set members must be declared errors"
             );
         }
-        if canonical.len() == 1 {
-            return canonical[0];
-        }
-        if let Some(&id) = self.error_sets.get(&canonical) {
-            return id;
-        }
+        canonical
+    }
 
+    fn write_error_set_layout(&mut self, id: TypeId, canonical: &[TypeId]) {
         let name = self.intern_str("");
-        if canonical.is_empty() {
-            let data = u32::try_from(self.extra.len())
-                .expect("extra arena overflow: more than u32::MAX u32 entries");
-            let fields_base = u32::try_from(self.enum_fields.len()).expect("enum fields overflow");
-            self.extra.extend_from_slice(&[
-                name.raw(),
-                0,
-                0,
-                0,
-                StructFlags::default().pack(true),
-                fields_base,
-            ]);
-            let id = self.push_error_item(Tag::ErrorSet, data);
-            self.error_sets.insert(canonical, id);
-            return id;
-        }
-
         let variants: Vec<_> = canonical
             .iter()
             .map(|&member| {
@@ -104,12 +97,105 @@ impl InternPool {
                 }
             })
             .collect();
-        let id = self.push_error_item(Tag::ErrorSet, u32::MAX);
         self.define_enum_layout(id, name, &variants, StructFlags::default(), true);
         let member_words: Vec<_> = canonical.iter().map(|member| member.raw()).collect();
         self.extra.extend_from_slice(&member_words);
-        self.error_sets.insert(canonical, id);
+    }
+
+    fn new_error_set_layout(&mut self, canonical: &[TypeId]) -> TypeId {
+        let id = self.push_error_item(Tag::ErrorSet, u32::MAX);
+        self.write_error_set_layout(id, canonical);
         id
+    }
+
+    pub fn error_set(&mut self, members: &[TypeId]) -> TypeId {
+        self.error_set_with_dependencies(members, Vec::new())
+    }
+
+    pub fn error_set_with_dependencies(
+        &mut self,
+        members: &[TypeId],
+        mut families: Vec<ErrorFamilyDependency>,
+    ) -> TypeId {
+        let canonical = self.canonical_error_members(members);
+        for dependency in &mut families {
+            dependency.members = self.canonical_error_members(&dependency.members);
+        }
+        families.sort_unstable_by_key(|dependency| dependency.declaration.raw_parts());
+        families.dedup();
+        assert!(
+            families.windows(2).all(|pair| {
+                pair[0].declaration != pair[1].declaration
+                    && pair[0].declaration.raw_parts() < pair[1].declaration.raw_parts()
+            }),
+            "conflicting error family dependency snapshots"
+        );
+        debug_assert!(families.iter().all(|dependency| {
+            dependency
+                .members
+                .iter()
+                .all(|member| canonical.contains(member))
+        }));
+        if canonical.len() == 1 && families.is_empty() {
+            return canonical[0];
+        }
+        let key = ErrorSetKey {
+            members: canonical,
+            families,
+        };
+        if let Some(&id) = self.error_sets.get(&key) {
+            return id;
+        }
+
+        let id = if key.members.is_empty() {
+            let name = self.intern_str("");
+            let data = u32::try_from(self.extra.len())
+                .expect("extra arena overflow: more than u32::MAX u32 entries");
+            let fields_base = u32::try_from(self.enum_fields.len()).expect("enum fields overflow");
+            self.extra.extend_from_slice(&[
+                name.raw(),
+                0,
+                0,
+                0,
+                StructFlags::default().pack(true),
+                fields_base,
+            ]);
+            self.push_error_item(Tag::ErrorSet, data)
+        } else {
+            self.new_error_set_layout(&key.members)
+        };
+        if !key.families.is_empty() {
+            self.error_set_families.insert(id, key.families.clone());
+        }
+        self.error_sets.insert(key, id);
+        id
+    }
+
+    /// Resolve a named family with declaration-specific revision identity.
+    /// Structural error-set interning remains independent of family revisions.
+    pub fn error_family(&mut self, decl: DeclId, members: &[TypeId]) -> TypeId {
+        let canonical = self.canonical_error_members(members);
+        assert!(!canonical.is_empty(), "error family needs a member");
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::ErrorSet),
+                "nominal declaration kind changed"
+            );
+            if self.error_set_view(id).members == canonical {
+                return id;
+            }
+            let id = self.fresh_nominal_type(id);
+            self.write_error_set_layout(id, &canonical);
+            return id;
+        }
+        let id = self.new_error_set_layout(&canonical);
+        self.record_nominal_declaration(id, decl);
+        self.nominal_types.insert(decl, id);
+        id
+    }
+
+    pub fn error_family_dependencies(&self, id: TypeId) -> &[ErrorFamilyDependency] {
+        self.error_set_families.get(&id).map_or(&[], Vec::as_slice)
     }
 
     pub fn error_union(&mut self, error_set: TypeId, success: TypeId) -> TypeId {
@@ -144,6 +230,115 @@ impl InternPool {
         self.define_enum_layout(id, name, &variants, StructFlags::default(), false);
         self.error_unions.insert((error_set, success), id);
         id
+    }
+
+    fn direct_error_family_dependency(&self, ty: TypeId) -> Option<ErrorFamilyDependency> {
+        (self.kind(ty) == TypeKind::ErrorSet)
+            .then(|| {
+                self.nominal_declaration(ty)
+                    .map(|declaration| ErrorFamilyDependency {
+                        declaration,
+                        revision: ty,
+                        members: self.error_set_view(ty).members,
+                    })
+            })
+            .flatten()
+    }
+
+    fn join_error_set(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        let members = self.error_set_view(a).members;
+        if members != self.error_set_view(b).members {
+            return None;
+        }
+        let mut dependencies = self.error_family_dependencies(a).to_vec();
+        dependencies.extend(self.direct_error_family_dependency(a));
+        let other = self.error_family_dependencies(b).to_vec();
+        for dependency in other
+            .into_iter()
+            .chain(self.direct_error_family_dependency(b))
+        {
+            if let Some(existing) = dependencies
+                .iter()
+                .find(|existing| existing.declaration == dependency.declaration)
+            {
+                if *existing != dependency {
+                    return None;
+                }
+            } else {
+                dependencies.push(dependency);
+            }
+        }
+        Some(self.error_set_with_dependencies(&members, dependencies))
+    }
+
+    /// Join representation-compatible types without dropping family
+    /// dependencies from either input. Conflicting revisions return `None`.
+    pub fn join_compatible(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        enum Task {
+            Enter(TypeId, TypeId),
+            FinishUnion,
+            FinishAnon(Vec<StringId>),
+        }
+
+        let mut tasks = vec![Task::Enter(a, b)];
+        let mut results = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Enter(a, b) => {
+                    if a == b || self.is_error(b) || self.is_never(b) {
+                        results.push(a);
+                        continue;
+                    }
+                    if self.is_error(a) || self.is_never(a) {
+                        results.push(b);
+                        continue;
+                    }
+                    match (self.kind(a), self.kind(b)) {
+                        (
+                            TypeKind::DeclaredError | TypeKind::ErrorSet,
+                            TypeKind::DeclaredError | TypeKind::ErrorSet,
+                        ) => results.push(self.join_error_set(a, b)?),
+                        (TypeKind::ErrorUnion, TypeKind::ErrorUnion) => {
+                            let a = self.error_union_view(a);
+                            let b = self.error_union_view(b);
+                            tasks.push(Task::FinishUnion);
+                            tasks.push(Task::Enter(a.error_set, b.error_set));
+                            tasks.push(Task::Enter(a.success, b.success));
+                        }
+                        (TypeKind::AnonStruct, TypeKind::AnonStruct) => {
+                            let a = self.struct_view(a);
+                            let b = self.struct_view(b);
+                            if a.fields.len() != b.fields.len()
+                                || a.fields
+                                    .iter()
+                                    .zip(&b.fields)
+                                    .any(|(a, b)| a.name != b.name)
+                            {
+                                return None;
+                            }
+                            tasks.push(Task::FinishAnon(
+                                a.fields.iter().map(|field| field.name).collect(),
+                            ));
+                            for (a, b) in a.fields.iter().zip(&b.fields).rev() {
+                                tasks.push(Task::Enter(a.ty, b.ty));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Task::FinishUnion => {
+                    let error_set = results.pop().expect("union error set resolved");
+                    let success = results.pop().expect("union success resolved");
+                    results.push(self.error_union(error_set, success));
+                }
+                Task::FinishAnon(names) => {
+                    let types = results.split_off(results.len() - names.len());
+                    let fields = names.into_iter().zip(types).collect::<Vec<_>>();
+                    results.push(self.anon_struct(&fields));
+                }
+            }
+        }
+        results.pop()
     }
 
     pub fn inferred_error_union(&mut self, success: TypeId) -> TypeId {
@@ -342,6 +537,19 @@ mod identity_tests {
     use super::super::*;
     use crate::declaration::DeclId;
 
+    fn unit_error(pool: &mut InternPool, decl: DeclId, name: &str) -> TypeId {
+        let name = pool.intern_str(name);
+        let id = pool.declare_error(decl, name);
+        pool.define_error(
+            id,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        )
+    }
+
     #[test]
     fn error_set_keeps_same_named_distinct_declarations() {
         let mut pool = InternPool::new();
@@ -373,5 +581,182 @@ mod identity_tests {
         assert_eq!(variants.len(), 2);
         assert_eq!(variants[0].name, name);
         assert_eq!(variants[1].name, name);
+    }
+
+    #[test]
+    fn family_registration_preserves_structural_set_identity() {
+        let mut pool = InternPool::new();
+        let first = unit_error(&mut pool, DeclId::synthetic(0), "First");
+        let second = unit_error(&mut pool, DeclId::synthetic(1), "Second");
+        let third = unit_error(&mut pool, DeclId::synthetic(2), "Third");
+        let structural = pool.error_set(&[first, second]);
+
+        let family = pool.error_family(DeclId::synthetic(10), &[first, second]);
+        pool.error_family(DeclId::synthetic(10), &[first, second, third]);
+
+        assert_ne!(family, structural);
+        assert!(pool.compatible(structural, family));
+        assert_eq!(pool.nominal_declaration(structural), None);
+        assert_eq!(pool.error_set(&[first, second]), structural);
+    }
+
+    #[test]
+    fn dependency_snapshots_are_canonical_and_preserve_singletons() {
+        let mut pool = InternPool::new();
+        let first = unit_error(&mut pool, DeclId::synthetic(0), "First");
+        let second = unit_error(&mut pool, DeclId::synthetic(1), "Second");
+        let family = DeclId::synthetic(10);
+
+        let singleton_revision = pool.error_family(family, &[first]);
+        let singleton = pool.error_set_with_dependencies(
+            &[first],
+            vec![ErrorFamilyDependency {
+                declaration: family,
+                revision: singleton_revision,
+                members: vec![first],
+            }],
+        );
+        assert_ne!(singleton, first);
+        assert_eq!(
+            pool.error_family_dependencies(singleton),
+            &[ErrorFamilyDependency {
+                declaration: family,
+                revision: singleton_revision,
+                members: vec![first],
+            }]
+        );
+        assert_eq!(pool.error_set(&[first]), first);
+        assert!(pool.error_family_dependencies(first).is_empty());
+
+        let family_revision = pool.error_family(family, &[first, second]);
+        let unordered = pool.error_set_with_dependencies(
+            &[second, first],
+            vec![ErrorFamilyDependency {
+                declaration: family,
+                revision: family_revision,
+                members: vec![second, first],
+            }],
+        );
+        let ordered = pool.error_set_with_dependencies(
+            &[first, second],
+            vec![ErrorFamilyDependency {
+                declaration: family,
+                revision: family_revision,
+                members: vec![first, second],
+            }],
+        );
+        assert_eq!(unordered, ordered);
+        assert_eq!(
+            pool.error_family_dependencies(unordered)[0].members,
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn conflicting_family_snapshots_are_rejected() {
+        let mut pool = InternPool::new();
+        let first = unit_error(&mut pool, DeclId::synthetic(0), "First");
+        let second = unit_error(&mut pool, DeclId::synthetic(1), "Second");
+        let family = DeclId::synthetic(10);
+        let first_revision = pool.error_family(family, &[first]);
+        let second_revision = pool.error_family(family, &[first, second]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.error_set_with_dependencies(
+                &[first, second],
+                vec![
+                    ErrorFamilyDependency {
+                        declaration: family,
+                        revision: first_revision,
+                        members: vec![first],
+                    },
+                    ErrorFamilyDependency {
+                        declaration: family,
+                        revision: second_revision,
+                        members: vec![first, second],
+                    },
+                ],
+            );
+        }));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn error_family_preserves_identity_and_revisions() {
+        let mut pool = InternPool::new();
+        let family = DeclId::synthetic(10);
+        let other_family = DeclId::synthetic(11);
+        let first_member = unit_error(&mut pool, DeclId::synthetic(0), "First");
+        let second_member = unit_error(&mut pool, DeclId::synthetic(1), "Second");
+        let third_member = unit_error(&mut pool, DeclId::synthetic(2), "Third");
+        let members = [first_member, second_member];
+
+        let singleton = pool.error_family(other_family, &[first_member]);
+        assert_ne!(singleton, first_member);
+        assert!(pool.compatible(singleton, first_member));
+        assert_eq!(pool.nominal_type(other_family), Some(singleton));
+        assert_eq!(pool.error_set(&[first_member]), first_member);
+
+        let structural = pool.error_set(&members);
+        let first = pool.error_family(family, &members);
+        let replay = pool.error_family(family, &members);
+
+        assert_eq!(replay, first);
+        assert_ne!(first, structural);
+        assert!(pool.compatible(first, structural));
+        assert!(pool.is_defined_nominal(first));
+        assert_eq!(pool.nominal_declaration(first), Some(family));
+        assert_eq!(pool.error_set_view(first).members, members);
+        assert_eq!(pool.error_set(&members), structural);
+
+        let revised = pool.error_family(family, &[first_member, second_member, third_member]);
+
+        assert_ne!(revised, first);
+        assert_eq!(pool.nominal_declaration(first), Some(family));
+        assert_eq!(pool.nominal_declaration(revised), Some(family));
+        assert_eq!(pool.error_set_view(first).members, members);
+        assert_eq!(
+            pool.error_set_view(revised).members,
+            vec![first_member, second_member, third_member]
+        );
+        assert_eq!(pool.error_set(&members), structural);
+        assert_eq!(pool.nominal_type(family), Some(revised));
+        assert_ne!(
+            pool.error_set(&[first_member, second_member, third_member]),
+            revised
+        );
+        assert_eq!(pool.error_set(&[first_member]), first_member);
+
+        let singleton_revision = pool.error_family(family, &[first_member]);
+        assert_ne!(singleton_revision, first_member);
+        assert!(pool.compatible(singleton_revision, first_member));
+        assert_eq!(pool.nominal_type(family), Some(singleton_revision));
+
+        let reexpanded = pool.error_family(family, &members);
+        assert_ne!(reexpanded, first);
+        assert_eq!(pool.nominal_type(family), Some(reexpanded));
+        assert_eq!(pool.error_set(&members), structural);
+        assert_eq!(pool.nominal_declaration(first), Some(family));
+
+        let independent = pool.error_family(other_family, &members);
+        assert_ne!(independent, first);
+        assert_ne!(independent, structural);
+    }
+
+    #[test]
+    fn deep_alias_struct_compatibility_uses_explicit_stack() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let family = pool.error_family(DeclId::synthetic(10), &[member]);
+        let name = pool.intern_str("value");
+        let mut a = family;
+        let mut b = member;
+        for _ in 0..10_000 {
+            a = pool.anon_struct(&[(name, a)]);
+            b = pool.anon_struct(&[(name, b)]);
+        }
+
+        assert!(pool.compatible(a, b));
+        assert!(pool.join_compatible(a, b).is_some());
     }
 }

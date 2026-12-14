@@ -125,9 +125,51 @@ impl<M: Module> Codegen<M> {
     }
 }
 
+pub(super) fn same_abi(pool: &InternPool, a: TypeId, b: TypeId) -> bool {
+    use ryo_core::types::TypeKind;
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        if a == b {
+            continue;
+        }
+        match (pool.kind(a), pool.kind(b)) {
+            (
+                TypeKind::DeclaredError | TypeKind::ErrorSet,
+                TypeKind::DeclaredError | TypeKind::ErrorSet,
+            ) => {
+                if pool.error_set_view(a).members != pool.error_set_view(b).members {
+                    return false;
+                }
+            }
+            (TypeKind::ErrorUnion, TypeKind::ErrorUnion) => {
+                let a = pool.error_union_view(a);
+                let b = pool.error_union_view(b);
+                pending.push((a.success, b.success));
+                pending.push((a.error_set, b.error_set));
+            }
+            (TypeKind::AnonStruct, TypeKind::AnonStruct) => {
+                let a = pool.struct_view(a);
+                let b = pool.struct_view(b);
+                if a.fields.len() != b.fields.len()
+                    || a.fields
+                        .iter()
+                        .zip(&b.fields)
+                        .any(|(a, b)| a.name != b.name)
+                {
+                    return false;
+                }
+                pending.extend(a.fields.iter().zip(&b.fields).map(|(a, b)| (a.ty, b.ty)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl LoweredAbi {
     pub(super) fn require_call(
         &self,
+        pool: &InternPool,
         tir: &Tir,
         call: ryo_core::tir::TirRef,
     ) -> Result<(), String> {
@@ -139,10 +181,42 @@ impl LoweredAbi {
             return Err("call shape disagrees with the lowered callee ABI".into());
         }
         for ((arg, mode), param) in view.args.iter().zip(&view.modes).zip(&self.params) {
-            if tir.inst(arg).ty != param.ty || mode != param.mode {
+            if !same_abi(pool, tir.inst(arg).ty, param.ty) || mode != param.mode {
                 return Err("call parameter disagrees with the lowered callee ABI".into());
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryo_core::declaration::DeclId;
+    use ryo_core::types::{EnumVariantDef, VariantKind};
+
+    #[test]
+    fn deep_alias_struct_abi_uses_explicit_stack() {
+        let mut pool = InternPool::new();
+        let error_name = pool.intern_str("A");
+        let member = pool.declare_error(DeclId::synthetic(0), error_name);
+        pool.define_error(
+            member,
+            EnumVariantDef {
+                name: error_name,
+                kind: VariantKind::Unit,
+                fields: Vec::new(),
+            },
+        );
+        let family = pool.error_family(DeclId::synthetic(10), &[member]);
+        let name = pool.intern_str("value");
+        let mut a = family;
+        let mut b = member;
+        for _ in 0..10_000 {
+            a = pool.anon_struct(&[(name, a)]);
+            b = pool.anon_struct(&[(name, b)]);
+        }
+
+        assert!(same_abi(&pool, a, b));
     }
 }

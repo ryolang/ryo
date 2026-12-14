@@ -569,7 +569,7 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
         .expect("current artifacts should publish");
 
     let mut replay_sink = DiagSink::new();
-    crate::sema::analyze(
+    let replay_tirs = crate::sema::analyze(
         &first_uir,
         &mut pool,
         &mut replay_sink,
@@ -577,8 +577,24 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
         Path::new("carrier.ryo"),
         &mut context,
     );
+    assert!(
+        replay_tirs.is_empty(),
+        "historical replay must not emit TIR"
+    );
 
-    assert!(replay_sink.has_errors(), "{replay_sink:?}");
+    let diags = replay_sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.code == DiagCode::InternalError),
+        "{diags:?}"
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|diag| matches!(diag.code, DiagCode::UnknownType | DiagCode::UnknownVariant)),
+        "{diags:?}"
+    );
     assert_eq!(
         pool.nominal_type(second_ids.structs[1]),
         Some(current_carrier)
@@ -648,4 +664,154 @@ fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
         .require_backend_transition(&context, &pool)
         .expect_err("failed rebuild must not leave the old artifact publishable");
     assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn composite_family_snapshots_survive_equal_flattened_members() {
+    let input = "errors F:\n\tA\nerror B\nfn choose() -> (F | F.A | B)!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let source = context.register_source(PathBuf::from("test.ryo"), input.into());
+    let mut pool = InternPool::new();
+    let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(declare_and_define(&mut sema));
+    let family = sema.declaration_ids.error_families[0];
+    let family_name = sema.uir.error_families[0].name;
+    let first_member_name = sema.pool.find_str("F.A").unwrap();
+    let second_member_name = sema.pool.find_str("B").unwrap();
+    let first_member = sema.error_types[&first_member_name];
+    let second_member = sema.error_types[&second_member_name];
+    let return_expr = sema.uir.func_bodies[0].return_type.unwrap();
+
+    let first_union = sema.resolve_type_expr(return_expr, false);
+    let first_set = sema.pool.error_union_view(first_union).error_set;
+    let first_revision = sema.pool.nominal_type(family).unwrap();
+    assert_eq!(
+        sema.pool.error_family_dependencies(first_set),
+        &[ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: first_revision,
+            members: vec![first_member],
+        }]
+    );
+
+    let revised = sema.pool.error_family(family, &[second_member]);
+    sema.error_family_types.insert(family_name, revised);
+    sema.type_expr_cache = None;
+    let second_union = sema.resolve_type_expr(return_expr, false);
+    let second_set = sema.pool.error_union_view(second_union).error_set;
+
+    assert_ne!(first_set, second_set);
+    assert_eq!(
+        sema.pool.error_family_dependencies(first_set),
+        &[ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: first_revision,
+            members: vec![first_member],
+        }]
+    );
+    assert_eq!(
+        sema.pool.error_family_dependencies(second_set),
+        &[ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: revised,
+            members: vec![second_member],
+        }]
+    );
+}
+
+#[test]
+fn composite_dependency_uses_selected_family_declaration() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let family_name = pool.intern_str("F");
+    let member_name = pool.intern_str("A");
+    let qualified_name = pool.intern_str("F.A");
+    let other_name = pool.intern_str("B");
+    let int_name = pool.intern_str("int");
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let family_expr = builder.type_name(family_name, false, Span::EMPTY);
+    let other_expr = builder.type_name(other_name, false, Span::EMPTY);
+    let int_expr = builder.type_name(int_name, false, Span::EMPTY);
+    let return_expr =
+        builder.type_error_union(&[family_expr, other_expr], int_expr, false, Span::EMPTY);
+    for index in 0..2 {
+        builder.add_error_family_decl(ryo_core::uir::UirErrorFamilyDecl {
+            name: family_name,
+            name_span: Span::EMPTY,
+            member_names: if index == 0 {
+                Vec::new()
+            } else {
+                vec![member_name]
+            },
+            members: if index == 0 {
+                Vec::new()
+            } else {
+                vec![qualified_name]
+            },
+            visibility: ryo_core::ast::DeclVisibility::Module,
+            span: Span::EMPTY,
+            source_index: index,
+        });
+    }
+    for (index, name, family) in [
+        (
+            2,
+            qualified_name,
+            Some(ryo_core::uir::UirErrorMemberLink {
+                family: 1,
+                member: 0,
+            }),
+        ),
+        (3, other_name, None),
+    ] {
+        builder.add_error_decl(ryo_core::uir::UirErrorDecl {
+            name,
+            family,
+            payload: ryo_core::uir::UirEnumVariant {
+                name,
+                name_span: Span::EMPTY,
+                kind: ryo_core::types::VariantKind::Unit,
+                fields: Vec::new(),
+                span: Span::EMPTY,
+            },
+            span: Span::EMPTY,
+            source_index: index,
+        });
+    }
+    builder.add_function(
+        pool.intern_str("choose"),
+        Vec::new(),
+        Some(return_expr),
+        &[],
+        Span::EMPTY,
+    );
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut sink = DiagSink::new();
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(declare_and_define(&mut sema));
+
+    let union = sema.resolve_type_expr(return_expr, false);
+    let error_set = sema.pool.error_union_view(union).error_set;
+    let dependencies = sema.pool.error_family_dependencies(error_set);
+
+    assert_eq!(dependencies.len(), 1, "{dependencies:?}");
+    assert_eq!(
+        dependencies[0].declaration,
+        sema.declaration_ids.error_families[1]
+    );
 }

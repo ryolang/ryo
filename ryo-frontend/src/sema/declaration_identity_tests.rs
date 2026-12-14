@@ -515,15 +515,6 @@ fn backend_rejects_old_nominal_type_after_layout_revision() {
         .require_backend_transition(&context, &pool)
         .expect_err("non-current nominal revisions must not be published");
     assert!(error.contains("stale nominal declaration"), "{error}");
-
-    context
-        .replace_source(nominal_source, "replacement".into())
-        .unwrap();
-
-    let error = analyzed
-        .require_backend_transition(&context, &pool)
-        .expect_err("old nominal revisions must retain source provenance");
-    assert!(error.contains("stale nominal declaration"), "{error}");
 }
 
 #[test]
@@ -557,4 +548,318 @@ fn backend_rejects_stale_error_member_in_return_type() {
         .require_backend_transition(&context, &pool)
         .expect_err("return-type error members must retain source provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_stale_error_family_in_return_type() {
+    let input = "errors IoError:\n\tFailed\n\tOther\nfn fail() -> IoError!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
+    uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current error-family artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current error family must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("return-type error families must retain source provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_stale_family_in_composite_union() {
+    let input = "errors F:\n\tA\n\tB\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
+    uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current composite-family artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current composite family must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("composite unions must retain family provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_revised_family_in_composite_union() {
+    let input = "errors F:\n\tA\n\tB\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("current composite-family artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("current composite family must be accepted");
+
+    let members = declarations
+        .errors
+        .iter()
+        .map(|&decl| pool.nominal_type(decl).unwrap())
+        .collect::<Vec<_>>();
+    pool.error_family(declarations.error_families[0], &members);
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("a changed family revision must invalidate its composite unions");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_retains_singleton_family_provenance_in_composite_union() {
+    let input = "errors F:\n\tA\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
+    uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("singleton-family artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("a current singleton family must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("a singleton family must retain source provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_revised_singleton_family_in_composite_union() {
+    let input = "errors F:\n\tA\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("singleton-family artifacts should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("a current singleton family must be accepted");
+
+    let original = pool.nominal_type(declarations.errors[0]).unwrap();
+    let initial_revision = pool.nominal_type(declarations.error_families[0]).unwrap();
+    let replacement = pool.nominal_type(declarations.errors[1]).unwrap();
+    pool.error_family(declarations.error_families[0], &[replacement]);
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("a changed singleton family must invalidate its composite unions");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+
+    let restored = pool.error_family(declarations.error_families[0], &[original]);
+    assert_ne!(initial_revision, restored);
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("restoring members must not publish an older family revision");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_stale_family_in_inferred_composite_union() {
+    let input = "errors F:\n\tA\n\tB\nerror E\nfn inner() -> F!int:\n\treturn F.A\nfn outer(flag: bool) -> !int:\n\tif flag:\n\t\treturn try inner()\n\treturn E\n";
+    let mut context = CompilationContext::new();
+    let (mut uir, mut pool, mut sink) = lower(&mut context, input);
+    let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
+    uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("inferred composite-family artifacts should analyze");
+    let outer = analyzed
+        .tirs()
+        .iter()
+        .find(|tir| pool.str(tir.name) == "outer")
+        .unwrap();
+    let error_set = pool.error_union_view(outer.return_type).error_set;
+    let expected_members = declarations.errors[..2]
+        .iter()
+        .map(|&decl| pool.nominal_type(decl).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pool.error_family_dependencies(error_set),
+        &[ryo_core::types::ErrorFamilyDependency {
+            declaration: declarations.error_families[0],
+            revision: pool.nominal_type(declarations.error_families[0]).unwrap(),
+            members: expected_members,
+        }]
+    );
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("a current inferred composite family must be accepted");
+
+    context
+        .replace_source(nominal_source, "replacement".into())
+        .unwrap();
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("inferred composite unions must retain family provenance");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_distinguishes_singleton_family_from_its_member() {
+    let input = "errors F:\n\tA\nerror B\nfn member() -> F.A!int:\n\treturn F.A\nfn alias() -> F!int:\n\treturn F.A\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let member = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "member")
+        .unwrap()
+        .clone();
+    let alias = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "alias")
+        .unwrap()
+        .clone();
+    let member_program = crate::pipeline::BuiltProgram::build(vec![member], &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("member-specific body should analyze");
+    let alias_program = crate::pipeline::BuiltProgram::build(vec![alias], &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("family-alias body should analyze");
+    let _ready = member_program
+        .require_backend_transition(&context, &pool)
+        .expect("current member-specific body must publish");
+    let _ready = alias_program
+        .require_backend_transition(&context, &pool)
+        .expect("current family-alias body must publish");
+
+    let members = declarations
+        .errors
+        .iter()
+        .map(|&decl| pool.nominal_type(decl).unwrap())
+        .collect::<Vec<_>>();
+    pool.error_family(declarations.error_families[0], &members);
+
+    let _ready = member_program
+        .require_backend_transition(&context, &pool)
+        .expect("family revision must not invalidate a member-specific body");
+    let error = alias_program
+        .require_backend_transition(&context, &pool)
+        .expect_err("family revision must invalidate a retained family-alias body");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn inferred_match_join_preserves_family_in_both_arm_orders() {
+    let input = "errors F:\n\tA\nfn member() -> F.A!int:\n\treturn 2\nfn alias() -> F!int:\n\treturn 1\nfn member_first() -> !int:\n\treturn match true:\n\t\ttrue: member()\n\t\tfalse: alias()\nfn alias_first() -> !int:\n\treturn match true:\n\t\ttrue: alias()\n\t\tfalse: member()\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let tirs = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let family = declarations.error_families[0];
+    let revision = pool.nominal_type(family).unwrap();
+    let expected_members = pool.error_set_view(revision).members;
+
+    for name in ["member_first", "alias_first"] {
+        let tir = tirs.iter().find(|tir| pool.str(tir.name) == name).unwrap();
+        let error_set = pool.error_union_view(tir.return_type).error_set;
+        assert_eq!(
+            pool.error_set_view(error_set).members,
+            expected_members,
+            "{name}"
+        );
+        let dependencies = pool.error_family_dependencies(error_set);
+        assert_eq!(dependencies.len(), 1, "{name}: {dependencies:?}");
+        assert_eq!(dependencies[0].declaration, family, "{name}");
+        assert_eq!(dependencies[0].revision, revision, "{name}");
+    }
 }

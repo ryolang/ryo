@@ -1270,7 +1270,8 @@ fn error_family_alias_expands_in_error_union() {
         let first = tir_named(&tirs, &pool, first).return_type;
         let second = tir_named(&tirs, &pool, second).return_type;
         assert_eq!(pool.kind(first), TypeKind::ErrorUnion);
-        assert_eq!(first, second);
+        assert_ne!(first, second);
+        assert!(pool.compatible(first, second));
 
         let union = pool.error_union_view(first);
         assert_eq!(union.success, pool.str_());
@@ -1284,6 +1285,34 @@ fn error_family_alias_expands_in_error_union() {
             ["IoError.Eof", "IoError.ReadFailed", "IoError.InvalidUtf8"]
         );
     }
+}
+
+#[test]
+fn singleton_error_family_value_matches_family_annotation() {
+    let src = "errors F:\n\tA\nfn take(value: F):\n\treturn\nfn main():\n\ttake(F.A)\n";
+    run(src).expect("a singleton member must be compatible with its family");
+}
+
+#[test]
+fn inout_error_union_rejects_narrower_mutable_slot() {
+    let src = "errors F:\n\tA\n\tB\nfn widen(inout value: F!int):\n\treturn\nfn member() -> F.A!int:\n\treturn F.A\nfn main():\n\tmut value = member()\n\twiden(&value)\n";
+    let (_tirs, diags, _pool) = run_with_errors(src);
+    assert!(
+        diags.iter().any(|diag| diag.code == DiagCode::TypeMismatch),
+        "inout must reject a narrower mutable error-set slot: {diags:?}"
+    );
+}
+
+#[test]
+fn error_union_alias_and_explicit_set_are_call_compatible() {
+    let src = "errors IoError:\n\tEof\n\tReadFailed(str)\nfn take(value: (IoError.Eof | IoError.ReadFailed)!str):\n\treturn\nfn alias() -> IoError!str:\n\treturn \"ok\"\nfn main():\n\ttake(alias())\n";
+    run(src).expect("alias and explicit member-set results must be call-compatible");
+}
+
+#[test]
+fn error_union_alias_and_explicit_set_join_in_match() {
+    let src = "errors IoError:\n\tEof\n\tReadFailed(str)\nfn alias() -> IoError!str:\n\treturn \"ok\"\nfn explicit() -> (IoError.Eof | IoError.ReadFailed)!str:\n\treturn \"ok\"\nfn main():\n\tvalue = match true:\n\t\ttrue: alias()\n\t\tfalse: explicit()\n";
+    run(src).expect("alias and explicit-set results must join in a match");
 }
 
 #[test]

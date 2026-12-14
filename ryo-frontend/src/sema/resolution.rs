@@ -114,13 +114,13 @@ struct NominalResolver<'a, 'b> {
     cycle_diagnostics: HashSet<(DeclId, usize, StringId, DeclId)>,
 }
 
-pub(super) fn declare_and_define(sema: &mut Sema<'_>) {
+pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
     if sema.uir.struct_decls.is_empty()
         && sema.uir.enum_decls.is_empty()
         && sema.uir.error_decls.is_empty()
         && sema.uir.error_families.is_empty()
     {
-        return;
+        return true;
     }
     let spans = sema
         .uir
@@ -144,11 +144,12 @@ pub(super) fn declare_and_define(sema: &mut Sema<'_>) {
         }
     }
     if stale {
-        return;
+        return false;
     }
     let mut resolver = NominalResolver::new(sema);
     resolver.declare_all();
     resolver.define_all();
+    true
 }
 
 pub(super) fn utf8_error(sema: &mut Sema<'_>) -> TypeId {
@@ -1157,7 +1158,9 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                         .nominal_type(*member)
                         .expect("defined error member must have a nominal type")
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            let family_type = self.sema.pool.error_family(decl_id, &member_types);
+            self.sema.error_family_types.insert(name, family_type);
             self.sema.error_families.insert(name, member_types);
         }
         self.set_state(
@@ -1485,6 +1488,8 @@ impl Sema<'_> {
             ty
         } else if self.failed_error_families.contains(&name) {
             self.pool.error_type()
+        } else if let Some(&ty) = self.error_family_types.get(&name) {
+            ty
         } else if let Some(members) = self.error_families.get(&name).cloned() {
             if members.iter().all(|&member| self.type_has_layout(member)) {
                 self.pool.error_set(&members)
@@ -1605,9 +1610,12 @@ impl Sema<'_> {
             return self.pool.inferred_error_union(success);
         }
 
+        let single_error_set_input = resolved_members.len() == 1;
         let mut members = Vec::with_capacity(error_set.len());
+        let mut family_error_set = None;
+        let mut family_dependencies = Vec::new();
         let mut failed = false;
-        for ty in resolved_members {
+        for (input, ty) in error_set.iter().zip(resolved_members) {
             if self.pool.is_error(ty) {
                 failed = true;
                 continue;
@@ -1618,6 +1626,28 @@ impl Sema<'_> {
                     if expanded.iter().any(|&member| !self.type_has_layout(member)) {
                         failed = true;
                     }
+                    if let UirTypeExprKind::Name {
+                        name,
+                        is_view: false,
+                    } = self.uir.type_expr(*input).kind
+                        && self.error_family_types.get(&name) == Some(&ty)
+                    {
+                        let declaration = self
+                            .pool
+                            .nominal_declaration(ty)
+                            .expect("resolved error family must have a declaration");
+                        family_dependencies.push(ryo_core::types::ErrorFamilyDependency {
+                            declaration,
+                            revision: ty,
+                            members: expanded.clone(),
+                        });
+                    }
+                    if single_error_set_input
+                        && matches!(self.pool.kind(ty), TypeKind::ErrorSet)
+                        && self.pool.nominal_declaration(ty).is_some()
+                    {
+                        family_error_set = Some(ty);
+                    }
                     members.extend(expanded);
                 }
                 _ => failed = true,
@@ -1626,7 +1656,10 @@ impl Sema<'_> {
         if failed || self.pool.is_error(success) {
             return self.pool.error_type();
         }
-        let error_set = self.pool.error_set(&members);
+        let error_set = family_error_set.unwrap_or_else(|| {
+            self.pool
+                .error_set_with_dependencies(&members, family_dependencies)
+        });
         self.pool.error_union(error_set, success)
     }
 

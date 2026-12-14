@@ -52,6 +52,141 @@ fn main():
 	print(text + "\n")
 "#;
 
+const ERROR_FAMILY_WIDENING_SMOKE: &str = r#"errors Io:
+	Failed(str)
+errors Net:
+	Other
+fn inner() -> Io!str:
+	return Io.Failed("bad")
+fn explicit() -> (Io.Failed)!str:
+	return "explicit"
+fn outer(flag: bool) -> (Io | Net)!str:
+	if flag:
+		return "ok"
+	return try inner()
+fn take(move value: (Io.Failed)!str) -> str:
+	return value catch:
+		Io.Failed(message): message
+fn error_alias() -> Io!str:
+	return Io.Failed("disk")
+errors Single:
+	A(int)
+fn payload(value: Single) -> int:
+	return match value:
+		Single.A(item): item
+fn singleton_family() -> Single:
+	return Single.A(9)
+fn family_union() -> Single!int:
+	return 1
+fn member_union() -> Single.A!int:
+	return 2
+fn forward_pair(value: (Single!int, int)) -> (Single.A!int, int):
+	return value
+fn take_value(value: {value: Single.A!int}) -> int:
+	return value.value catch:
+		Single.A(_): 0
+fn take_pair(value: (Single.A!int, int)) -> int:
+	return value.1
+fn member_first() -> !int:
+	return match true:
+		true: member_union()
+		false: family_union()
+fn alias_first() -> !int:
+	return match true:
+		true: family_union()
+		false: member_union()
+fn unwrap(value: Single.A!int) -> int:
+	return value catch:
+		Single.A(_): 0
+fn overwrite(inout value: Single.A!int):
+	value = 2
+fn overwrite_alias(inout value: Single!int):
+	value = 4
+fn member_error() -> Single.A!int:
+	return Single.A(7)
+fn family_error() -> Single!int:
+	return Single.A(8)
+fn member_error_first(flag: bool) -> !int:
+	return match flag:
+		true: member_error()
+		false: family_error()
+fn family_error_first(flag: bool) -> !int:
+	return match flag:
+		true: family_error()
+		false: member_error()
+fn unwrap_payload(value: Single.A!int) -> int:
+	return value catch:
+		Single.A(item): item
+errors Ordered:
+	Z(str)
+	A(int)
+fn ordered_z() -> (Ordered.Z | Ordered.A)!str:
+	return Ordered.Z("z")
+fn ordered_a() -> (Ordered.A | Ordered.Z)!str:
+	return Ordered.A(7)
+fn take_ordered(move value: Ordered) -> str:
+	return match value:
+		Ordered.Z(text): text
+		Ordered.A(number): int_to_str(number)
+fn call_ordered_z() -> str:
+	return ordered_z() catch as err:
+		take_ordered(err)
+fn call_ordered_a() -> str:
+	return ordered_a() catch as err:
+		take_ordered(err)
+fn main():
+	good = outer(true) catch:
+		Io.Failed(message): "error"
+		Net.Other: "other"
+	print(good + "\n")
+	message = outer(false) catch:
+		Io.Failed(message): message
+		Net.Other: "other"
+	print(message + "\n")
+	print("done\n")
+	print(int_to_str(payload(Single.A(42))) + "\n")
+	joined = match true:
+		true: inner()
+		false: explicit()
+	print(joined catch:
+		Io.Failed(message): message
+	)
+	print("\n")
+	print(take(error_alias()) + "\n")
+	print(call_ordered_z() + "\n")
+	print(call_ordered_a() + "\n")
+	singleton = singleton_family()
+	first = match true:
+		true: singleton
+		false: Single.A(9)
+	second = match true:
+		true: Single.A(9)
+		false: singleton
+	print(int_to_str(payload(first)) + "\n")
+	print(int_to_str(payload(second)) + "\n")
+	first_pair = match true:
+		true: {value = family_union()}
+		false: {value = member_union()}
+	second_pair = match true:
+		true: {value = member_union()}
+		false: {value = family_union()}
+	print(int_to_str(take_value(first_pair)) + "\n")
+	print(int_to_str(take_value(second_pair)) + "\n")
+	print(int_to_str(take_pair(forward_pair((family_union(), 3)))) + "\n")
+	print(int_to_str(unwrap(member_first())) + "\n")
+	print(int_to_str(unwrap(alias_first())) + "\n")
+	mut input = family_union()
+	overwrite(&input)
+	print(int_to_str(unwrap(input)) + "\n")
+	mut explicit_input = member_union()
+	overwrite_alias(&explicit_input)
+	print(int_to_str(unwrap(explicit_input)) + "\n")
+	print(int_to_str(unwrap_payload(member_error_first(true))) + "\n")
+	print(int_to_str(unwrap_payload(member_error_first(false))) + "\n")
+	print(int_to_str(unwrap_payload(family_error_first(true))) + "\n")
+	print(int_to_str(unwrap_payload(family_error_first(false))) + "\n")
+"#;
+
 type BindingArtifacts = (
     Vec<Tir>,
     Vec<Flow>,
@@ -366,6 +501,7 @@ fn run_binding_execution_child(case: usize) -> bool {
         4 => DUPLICATE_MOVE_INOUT_PARAMS,
         5 => CONDITIONAL_INOUT_CLEANUP,
         6 => NOMINAL_IDENTITY_SMOKE,
+        7 => ERROR_FAMILY_WIDENING_SMOKE,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -560,5 +696,17 @@ fn nominal_identity_execution_matches_optimized_and_unoptimized() {
         "nominal_identity_execution_matches_optimized_and_unoptimized",
         6,
         "7\n7\n2\nutf8-error\n",
+    );
+}
+
+#[test]
+fn error_family_widening_execution_matches_optimized_and_unoptimized() {
+    if run_binding_execution_child(7) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "error_family_widening_execution_matches_optimized_and_unoptimized",
+        7,
+        "ok\nbad\ndone\n42\nbad\ndisk\nz\n7\n9\n9\n1\n2\n3\n2\n1\n2\n4\n7\n8\n8\n7\n",
     );
 }

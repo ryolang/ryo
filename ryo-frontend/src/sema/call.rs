@@ -275,43 +275,44 @@ pub(crate) fn finish_call(
                 }
             }
             let actual = fcx.builder.ty_of(*arg_tir);
-            let arg_tir = if super::errors::is_error_union(sema, exp_ty) {
-                let v = super::errors::coerce_to_error_union(
-                    sema,
-                    fcx,
-                    *arg_tir,
-                    exp_ty,
-                    sema.uir.span(arg_uir),
-                );
-                converted[idx] = v;
-                v
-            } else if sema.pool.is_view(actual)
-                && sema.pool.view_owner(actual) == Some(exp_ty)
-                && modes[idx] == ParamMode::Borrow
-            {
-                // P6': view → owner param re-borrows (cap=0, no copy),
-                // call-scoped — same shape as the owner → view
-                // conversion below. Borrow-mode only: a `move` param
-                // would let the view escape the call (E2), and an
-                // `inout` param is rejected by the `&` check below.
-                let v = fcx
-                    .builder
-                    .view_as_owner(*arg_tir, exp_ty, sema.uir.span(arg_uir));
-                converted[idx] = v;
-                v
-            } else if sema.pool.owner_view(actual) == Some(exp_ty) {
-                // Implicit `str → strview` view conversion (§3.4): passing an
-                // owned `str` to a `strview` parameter drops the `cap` word —
-                // a representation coercion, not a copy. Routed through the
-                // pool's owner → view table, not a bare kind comparison.
-                let v = fcx
-                    .builder
-                    .to_view(*arg_tir, exp_ty, sema.uir.span(arg_uir));
-                converted[idx] = v;
-                v
-            } else {
-                *arg_tir
-            };
+            let arg_tir =
+                if super::errors::is_error_union(sema, exp_ty) && modes[idx] != ParamMode::Inout {
+                    let v = super::errors::coerce_to_error_union(
+                        sema,
+                        fcx,
+                        *arg_tir,
+                        exp_ty,
+                        sema.uir.span(arg_uir),
+                    );
+                    converted[idx] = v;
+                    v
+                } else if sema.pool.is_view(actual)
+                    && sema.pool.view_owner(actual) == Some(exp_ty)
+                    && modes[idx] == ParamMode::Borrow
+                {
+                    // P6': view → owner param re-borrows (cap=0, no copy),
+                    // call-scoped — same shape as the owner → view
+                    // conversion below. Borrow-mode only: a `move` param
+                    // would let the view escape the call (E2), and an
+                    // `inout` param is rejected by the `&` check below.
+                    let v = fcx
+                        .builder
+                        .view_as_owner(*arg_tir, exp_ty, sema.uir.span(arg_uir));
+                    converted[idx] = v;
+                    v
+                } else if sema.pool.owner_view(actual) == Some(exp_ty) {
+                    // Implicit `str → strview` view conversion (§3.4): passing an
+                    // owned `str` to a `strview` parameter drops the `cap` word —
+                    // a representation coercion, not a copy. Routed through the
+                    // pool's owner → view table, not a bare kind comparison.
+                    let v = fcx
+                        .builder
+                        .to_view(*arg_tir, exp_ty, sema.uir.span(arg_uir));
+                    converted[idx] = v;
+                    v
+                } else {
+                    *arg_tir
+                };
             let actual = fcx.builder.ty_of(arg_tir);
             has_error_arg |= sema.pool.is_error(actual);
             if !sema.pool.compatible(actual, exp_ty) {

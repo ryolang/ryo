@@ -203,6 +203,43 @@ fn require_current_declaration(
     Ok(())
 }
 
+fn require_current_error_family_dependencies(
+    context: &ryo_core::compilation::CompilationContext,
+    pool: &InternPool,
+    ty: ryo_core::types::TypeId,
+) -> Result<(), String> {
+    for dependency in pool.error_family_dependencies(ty) {
+        let decl = dependency.declaration;
+        let declaration = context
+            .declarations()
+            .get(decl)
+            .map_err(|error| format!("invalid nominal declaration {decl:?}: {error}"))?;
+        if declaration.kind != ryo_core::declaration::DeclarationKind::ErrorFamily {
+            return Err(format!(
+                "nominal declaration kind mismatch for {decl:?}: expected ErrorFamily, found {:?}",
+                declaration.kind
+            ));
+        }
+        if declaration.span.source != ryo_core::source::SourceId::NONE {
+            context
+                .sources()
+                .require_current(declaration.span.source)
+                .map_err(|error| format!("stale nominal declaration {decl:?}: {error}"))?;
+        }
+        let current = pool.nominal_type(decl).filter(|&current| {
+            current == dependency.revision
+                && pool.kind(current) == ryo_core::types::TypeKind::ErrorSet
+                && pool.error_set_view(current).members == dependency.members
+        });
+        if current.is_none() {
+            return Err(format!(
+                "stale nominal declaration {decl:?}: family revision is no longer current"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_current_nominal_types(
     context: &ryo_core::compilation::CompilationContext,
     pool: &InternPool,
@@ -233,6 +270,9 @@ fn require_current_nominal_types(
                 ryo_core::types::TypeKind::Enum => ryo_core::declaration::DeclarationKind::Enum,
                 ryo_core::types::TypeKind::DeclaredError => {
                     ryo_core::declaration::DeclarationKind::Error
+                }
+                ryo_core::types::TypeKind::ErrorSet => {
+                    ryo_core::declaration::DeclarationKind::ErrorFamily
                 }
                 _ => {
                     return Err(format!(
@@ -270,6 +310,7 @@ fn require_current_nominal_types(
                 );
             }
             ryo_core::types::TypeKind::ErrorSet => {
+                require_current_error_family_dependencies(context, pool, ty)?;
                 pending.extend(pool.error_set_view(ty).members);
             }
             ryo_core::types::TypeKind::ErrorUnion
@@ -1235,5 +1276,44 @@ mod tests {
             error.contains("nominal declaration kind mismatch"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn backend_rejects_non_error_set_family_mapping_without_panicking() {
+        let mut pool = InternPool::new();
+        let mut context = CompilationContext::new();
+        let source = context.register_source(std::path::PathBuf::from("family.ryo"), "F".into());
+        let span = ryo_core::span::Span::in_source(source, 0, 1);
+        let name = pool.intern_str("F");
+        let mut builder = ryo_core::uir::UirBuilder::new();
+        builder.add_error_family_decl(ryo_core::uir::UirErrorFamilyDecl {
+            name,
+            name_span: span,
+            member_names: Vec::new(),
+            members: Vec::new(),
+            visibility: ryo_core::ast::DeclVisibility::Module,
+            span,
+            source_index: 0,
+        });
+        let uir = builder.finish().with_layout_context(&pool);
+        let family = context
+            .register_declarations(&uir, &pool)
+            .unwrap()
+            .ids
+            .error_families[0];
+        let revision = pool.declare_struct(family, name);
+        let error_set = pool.error_set_with_dependencies(
+            &[],
+            vec![ryo_core::types::ErrorFamilyDependency {
+                declaration: family,
+                revision,
+                members: Vec::new(),
+            }],
+        );
+
+        let error = require_current_error_family_dependencies(&context, &pool, error_set)
+            .expect_err("a struct mapping must not be decoded as an error set");
+
+        assert!(error.contains("family revision"), "{error}");
     }
 }
