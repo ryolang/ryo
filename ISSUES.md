@@ -1035,11 +1035,11 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 **Severity:** Correctness / Hygiene
 **Area:** core-ir
 
-**Files:** ryo-core/src/types.rs, ryo-core/src/tir.rs, ryo-frontend/src/sema/mod.rs
+**Files:** ryo-core/src/types.rs, ryo-core/src/types/errors.rs, ryo-core/src/tir.rs, ryo-frontend/src/sema/mod.rs, ryo-frontend/src/sema/error_inference.rs
 
-**Summary:** InternPool Tag and TirTag represent only concrete, resolved monomorphic constructs, with no first-class type inference variables, constraint predicates, function/closure value types, or indirect-call operations. Supporting polymorphic generics, closures, or trait/interface bounds later would require rewriting both semantic type representation and every TIR consumer.
+**Summary:** Aside from `Tag::InferredErrorUnion` (`TypeKind::InferredErrorUnion`), a single-purpose placeholder created by `inferred_error_union` (`ryo-core/src/types/errors.rs`) for unresolved inferred error-union return types (`!T`) during `sema/error_inference.rs`, `InternPool` (`Tag`) and `TirTag` model only concrete, monomorphic constructs with no general type inference variables, type parameters, constraint predicates, function/closure value types, or indirect-call operations. Supporting polymorphic generics, closures, or trait/interface bounds later would require rewriting both semantic type representation and every TIR consumer alongside reconciling that bespoke placeholder.
 
-**Resolution:** Keep ground concrete types intact while extending InternPool design to distinguish polymorphic type parameters/inference variables and first-class callable signatures cleanly from monomorphized concrete types consumed by Flow and physical lowering. Gate any surface generic or closure syntax behind explicit language-design approval.
+**Resolution:** Keep ground concrete types intact while extending `InternPool` and TIR to distinguish polymorphic type parameters, general inference variables, and first-class callable signatures cleanly from monomorphized concrete types consumed by Flow and physical lowering, explicitly reconciling or unifying the existing `InferredErrorUnion` mechanism (`inferred_error_union` / `InferenceState`) with that inference model. Gate any surface generic or closure syntax behind explicit language-design approval.
 
 ---
 
