@@ -952,3 +952,224 @@ fn coalescing_preserves_owned_match_cleanup_positions() {
         "enum Opt:\n\tSome(str)\n\tNone\nfn main():\n\tpad = \"0123456789012345678901234567890123456789\"\n\to = Opt.Some(pad + \"!\")\n\tx = match true:\n\t\ttrue: match o:\n\t\t\tSome(v): v\n\t\t\tNone: \"none\"\n\t\tfalse: \"other\"\n\tassert(x == pad + \"!\", \"moved match result\")\n\to2 = Opt.Some(pad + \"?\")\n\ty = match true:\n\t\ttrue: match o2:\n\t\t\tSome(_): \"selected\"\n\t\t\tNone: \"none\"\n\t\tfalse: \"other\"\n\tassert(y == \"selected\", \"arm payload drop\")\n",
     );
 }
+
+#[test]
+fn deep_abi_compatible_struct_arguments_use_bounded_emission() {
+    const CHILD: &str = "RYO_DEEP_STRUCT_COPY_CHILD";
+    const COMPLETED: &str = "deep ABI-compatible argument emission completed";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("codegen::tests::deep_abi_compatible_struct_arguments_use_bounded_emission")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .expect("run deep-copy child");
+        assert!(
+            output.status.success(),
+            "deep-copy child failed: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(COMPLETED),
+            "deep-copy child did not run the regression: {output:?}"
+        );
+        return;
+    }
+
+    let mut pool = InternPool::new();
+    let error_name = pool.intern_str("A");
+    let member = pool.declare_error(ryo_core::declaration::DeclId::synthetic(0), error_name);
+    pool.define_error(
+        member,
+        ryo_core::types::EnumVariantDef {
+            name: error_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let family = pool.error_family(ryo_core::declaration::DeclId::synthetic(10), &[member]);
+    let field = pool.intern_str("value");
+    let mut source = family;
+    let mut target = member;
+    for _ in 0..10_000 {
+        source = pool.anon_struct(&[(field, source)]);
+        target = pool.anon_struct(&[(field, target)]);
+    }
+    let span = ryo_core::span::Span::EMPTY;
+    let callee_name = pool.intern_str("identity");
+    let param_name = pool.intern_str("value");
+    let callee_decl = ryo_core::declaration::DeclId::synthetic(20);
+    let mut callee_builder = TirBuilder::new(
+        callee_name,
+        vec![ryo_core::tir::TirParam::new(
+            BindingId::from_index(0),
+            param_name,
+            target,
+            ParamMode::Move,
+            span,
+        )],
+        target,
+        span,
+    )
+    .with_layout_context(&pool)
+    .with_decl(callee_decl);
+    let callee_read = callee_builder.var(BindingId::from_index(0), target, span);
+    let callee_return = callee_builder.unary(TirTag::Return, pool.void(), callee_read, span);
+    let callee = callee_builder.finish(&[callee_return]);
+
+    let caller_name = pool.intern_str("caller");
+    let caller_decl = ryo_core::declaration::DeclId::synthetic(21);
+    let mut caller_builder = TirBuilder::new(
+        caller_name,
+        vec![ryo_core::tir::TirParam::new(
+            BindingId::from_index(0),
+            param_name,
+            source,
+            ParamMode::Move,
+            span,
+        )],
+        target,
+        span,
+    )
+    .with_layout_context(&pool)
+    .with_decl(caller_decl);
+    let caller_read = caller_builder.var(BindingId::from_index(0), source, span);
+    let call = caller_builder.call(
+        callee_decl,
+        callee_name,
+        &[caller_read],
+        &[ParamMode::Move],
+        target,
+        span,
+    );
+    let caller_return = caller_builder.unary(TirTag::Return, pool.void(), call, span);
+    let caller = caller_builder.finish(&[caller_return]);
+    let tirs = vec![callee, caller];
+    let flows = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect::<Vec<_>>();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{sink:?}");
+
+    Codegen::new_jit()
+        .expect("JIT")
+        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .expect("deep ABI-compatible argument emission must not overflow the compiler stack");
+    println!("{COMPLETED}");
+}
+
+#[test]
+fn deep_alternating_aggregate_arguments_use_bounded_emission() {
+    const CHILD: &str = "RYO_DEEP_ALTERNATING_COPY_CHILD";
+    const COMPLETED: &str = "deep alternating aggregate emission completed";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("codegen::tests::deep_alternating_aggregate_arguments_use_bounded_emission")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .expect("run alternating-copy child");
+        assert!(
+            output.status.success(),
+            "alternating-copy child failed: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(COMPLETED),
+            "alternating-copy child did not run the regression: {output:?}"
+        );
+        return;
+    }
+
+    let mut pool = InternPool::new();
+    let error_name = pool.intern_str("A");
+    let member = pool.declare_error(ryo_core::declaration::DeclId::synthetic(0), error_name);
+    pool.define_error(
+        member,
+        ryo_core::types::EnumVariantDef {
+            name: error_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let family = pool.error_family(ryo_core::declaration::DeclId::synthetic(10), &[member]);
+    let field = pool.intern_str("value");
+    let mut source = family;
+    let mut target = member;
+    for index in 0..2_000 {
+        if index % 2 == 0 {
+            source = pool.anon_struct(&[(field, source)]);
+            target = pool.anon_struct(&[(field, target)]);
+        } else {
+            source = pool.error_union(family, source);
+            target = pool.error_union(member, target);
+        }
+    }
+    source = pool.anon_struct(&[(field, source)]);
+    target = pool.anon_struct(&[(field, target)]);
+    let span = ryo_core::span::Span::EMPTY;
+    let callee_name = pool.intern_str("identity");
+    let param_name = pool.intern_str("value");
+    let callee_decl = ryo_core::declaration::DeclId::synthetic(20);
+    let mut callee_builder = TirBuilder::new(
+        callee_name,
+        vec![ryo_core::tir::TirParam::new(
+            BindingId::from_index(0),
+            param_name,
+            target,
+            ParamMode::Move,
+            span,
+        )],
+        target,
+        span,
+    )
+    .with_layout_context(&pool)
+    .with_decl(callee_decl);
+    let callee_read = callee_builder.var(BindingId::from_index(0), target, span);
+    let callee_return = callee_builder.unary(TirTag::Return, pool.void(), callee_read, span);
+    let callee = callee_builder.finish(&[callee_return]);
+
+    let caller_name = pool.intern_str("caller");
+    let caller_decl = ryo_core::declaration::DeclId::synthetic(21);
+    let mut caller_builder = TirBuilder::new(
+        caller_name,
+        vec![ryo_core::tir::TirParam::new(
+            BindingId::from_index(0),
+            param_name,
+            source,
+            ParamMode::Move,
+            span,
+        )],
+        target,
+        span,
+    )
+    .with_layout_context(&pool)
+    .with_decl(caller_decl);
+    let caller_read = caller_builder.var(BindingId::from_index(0), source, span);
+    let call = caller_builder.call(
+        callee_decl,
+        callee_name,
+        &[caller_read],
+        &[ParamMode::Move],
+        target,
+        span,
+    );
+    let caller_return = caller_builder.unary(TirTag::Return, pool.void(), call, span);
+    let caller = caller_builder.finish(&[caller_return]);
+    let tirs = vec![callee, caller];
+    let flows = tirs
+        .iter()
+        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .collect::<Vec<_>>();
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{sink:?}");
+
+    Codegen::new_jit()
+        .expect("JIT")
+        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .expect("alternating aggregate emission must not overflow the compiler stack");
+    println!("{COMPLETED}");
+}

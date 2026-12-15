@@ -5,7 +5,7 @@ use crate::types::{InternPool, StringId, VariantKind};
 use crate::uir::{
     BodyMapError, TypeExprId, Uir, UirEnumVariant, UirErrorMemberLink, UirTypeExprKind,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,9 +19,16 @@ impl DeclId {
         context: CompilationContextId::NONE,
         index: u32::MAX,
     };
+    pub const BUILTIN: Self = Self {
+        context: CompilationContextId::NONE,
+        index: u32::MAX - 1,
+    };
 
     pub const fn synthetic(index: u32) -> Self {
-        assert!(index != u32::MAX, "synthetic declaration index is reserved");
+        assert!(
+            index != Self::NONE.index && index != Self::BUILTIN.index,
+            "synthetic declaration index is reserved"
+        );
         Self {
             context: CompilationContextId::NONE,
             index,
@@ -68,6 +75,8 @@ pub struct Declaration {
     pub id: DeclId,
     pub kind: DeclarationKind,
     pub(crate) name: Option<StringId>,
+    /// Per-kind slot from the registration that first allocated this ID.
+    /// Current UIR slots live in each registration's per-kind ID arrays.
     pub uir_index: Option<usize>,
     pub span: Span,
     metadata_fingerprint: u64,
@@ -300,6 +309,9 @@ fn linked_error_declarations(
                 uir_index: family_index,
             });
         }
+    }
+    for links in &mut linked {
+        links.sort_unstable_by_key(|&(_, link)| link.member);
     }
     Ok(linked)
 }
@@ -534,7 +546,6 @@ fn nominal_fingerprint_inner(
             let decl = &uir.error_decls[index];
             if let Some(link) = decl.family {
                 hasher.write_u8(1);
-                hasher.write_u32(link.family);
                 hasher.write_u32(link.member);
             } else {
                 hasher.write_u8(0);
@@ -558,7 +569,15 @@ fn nominal_fingerprint_inner(
             }
             let linked = &linked_errors[index];
             for &(error_index, link) in linked {
-                hasher.write_usize(error_index);
+                std::hash::Hash::hash(
+                    &DeclarationTable::key(
+                        uir,
+                        DeclarationKind::Error,
+                        error_index,
+                        uir.error_decls[error_index].span,
+                    ),
+                    &mut hasher,
+                );
                 hasher.write_u32(link.member);
                 hasher.write_u8(1);
             }
@@ -584,8 +603,7 @@ enum IntrinsicDecl {
 enum RegistrationKey {
     Sourced {
         kind: DeclarationKind,
-        source: SourceId,
-        uir_index: usize,
+        span: Span,
     },
     SourceLess {
         kind: DeclarationKind,
@@ -608,7 +626,8 @@ struct RegistrationBatch {
     declaration_count: usize,
     name_count: usize,
     name_byte_count: usize,
-    mappings: Vec<(RegistrationKey, DeclId)>,
+    seen: HashSet<RegistrationKey>,
+    mappings: HashMap<RegistrationKey, DeclId>,
 }
 
 impl RegistrationBatch {
@@ -617,7 +636,8 @@ impl RegistrationBatch {
             declaration_count: table.declarations.len(),
             name_count: table.names.len(),
             name_byte_count: table.name_bytes.len(),
-            mappings: Vec::with_capacity(capacity),
+            seen: HashSet::with_capacity(capacity),
+            mappings: HashMap::with_capacity(capacity),
         }
     }
 
@@ -653,11 +673,7 @@ impl DeclarationTable {
                 uir_index,
             }
         } else {
-            RegistrationKey::Sourced {
-                kind,
-                source: span.source,
-                uir_index,
-            }
+            RegistrationKey::Sourced { kind, span }
         }
     }
 
@@ -673,11 +689,17 @@ impl DeclarationTable {
         span: Span,
         metadata_fingerprint: u64,
     ) -> Result<DeclId, DeclarationError> {
-        if let Some(existing) = self.by_registration_key.get(&key).copied() {
+        if !batch.seen.insert(key) {
+            return Err(DeclarationError::ConflictingRegistration {
+                kind,
+                uir_index: uir_index.unwrap_or(0),
+            });
+        }
+        let existing = self.by_registration_key.get(&key).copied();
+        if let Some(existing) = existing {
             let declaration = &self.declarations[existing.index()];
             let registered_name = &self.name_bytes[self.names[existing.index()].as_range()];
             if declaration.kind == kind
-                && declaration.uir_index == uir_index
                 && declaration.span == span
                 && declaration.metadata_fingerprint == metadata_fingerprint
                 && registered_name == name.as_bytes()
@@ -703,7 +725,8 @@ impl DeclarationTable {
             span,
             metadata_fingerprint,
         });
-        batch.mappings.push((key, id));
+        let previous = batch.mappings.insert(key, id);
+        debug_assert!(previous.is_none());
         Ok(id)
     }
 
@@ -928,6 +951,9 @@ fn name_id_for_kind(uir: &Uir, kind: DeclarationKind, index: usize) -> StringId 
         DeclarationKind::Function => uir.func_bodies[index].name,
     }
 }
+
+#[cfg(test)]
+mod registration_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1311,6 +1337,13 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_rejects_reserved_call_markers() {
+        assert!(std::panic::catch_unwind(|| DeclId::synthetic(u32::MAX)).is_err());
+        assert!(std::panic::catch_unwind(|| DeclId::synthetic(u32::MAX - 1)).is_err());
+        assert_eq!(DeclId::synthetic(20).index(), 20);
+    }
+
+    #[test]
     fn registration_revisits_source_revisions_without_churn() {
         let mut context = CompilationContext::new();
         let old_source = context.register_source(PathBuf::from("main.ryo"), "old".into());
@@ -1663,14 +1696,36 @@ mod tests {
         ));
     }
 
-    fn shared_nested_type(pool: &mut InternPool) -> (Uir, TypeExprId) {
+    fn shared_nested_type_at_depth(pool: &mut InternPool, depth: usize) -> (Uir, TypeExprId) {
         let mut builder = UirBuilder::new();
         let int = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
         let mut current = int;
-        for _ in 0..30 {
+        for _ in 0..depth {
             current = builder.type_positional(&[current, current], Span::EMPTY);
         }
         (builder.finish().with_layout_context(pool), current)
+    }
+
+    fn shared_nested_type(pool: &mut InternPool) -> (Uir, TypeExprId) {
+        shared_nested_type_at_depth(pool, 30)
+    }
+
+    fn expanded_nested_type(pool: &mut InternPool, depth: usize) -> (Uir, TypeExprId) {
+        let mut builder = UirBuilder::new();
+        let int = pool.intern_str("int");
+        let mut level = (0..1usize << depth)
+            .map(|index| {
+                let span = Span::in_source(crate::source::SourceId::NONE, index, index + 1);
+                builder.type_name(int, false, span)
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..depth {
+            level = level
+                .chunks(2)
+                .map(|pair| builder.type_positional(&[pair[0], pair[1]], Span::EMPTY))
+                .collect();
+        }
+        (builder.finish().with_layout_context(pool), level[0])
     }
 
     #[test]
@@ -1718,6 +1773,33 @@ mod tests {
                 .unwrap(),
             first
         );
+    }
+
+    #[test]
+    fn shared_and_expanded_type_graphs_have_the_same_fingerprint() {
+        let mut pool = InternPool::new();
+        let (shared_uir, shared_root) = shared_nested_type_at_depth(&mut pool, 4);
+        let (expanded_uir, expanded_root) = expanded_nested_type(&mut pool, 4);
+        let mut shared_cache = TypeExprFingerprintCache::new(&shared_uir);
+        let mut expanded_cache = TypeExprFingerprintCache::new(&expanded_uir);
+
+        let shared = shared_cache
+            .fingerprint(&shared_uir, &pool, shared_root, DeclarationKind::Struct, 0)
+            .unwrap();
+        let expanded = expanded_cache
+            .fingerprint(
+                &expanded_uir,
+                &pool,
+                expanded_root,
+                DeclarationKind::Struct,
+                0,
+            )
+            .unwrap();
+
+        assert_ne!(shared_root, expanded_root);
+        assert_eq!(shared, expanded);
+        assert_eq!(shared_cache.values.iter().flatten().count(), 5);
+        assert_eq!(expanded_cache.values.iter().flatten().count(), 31);
     }
 
     #[test]
@@ -1780,6 +1862,7 @@ mod tests {
         uir.struct_decls[0].source_index = 1;
         let mut second = uir.struct_decls[0].clone();
         second.name = pool.intern_str("Second");
+        second.span = Span::in_source(source, 20, 24);
         second.source_index = 0;
         uir.struct_decls.push(second);
 

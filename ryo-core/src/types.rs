@@ -490,8 +490,8 @@ pub struct InternPool {
     /// hash are computed by reading the matching byte range out of
     /// `string_bytes`.
     string_dedup: HashTable<StringId>,
-    /// Intern-time content hash and UTF-8 validity for each `StringId`.
-    string_metadata: Vec<(u64, bool)>,
+    /// Lazily computed content hash and UTF-8 validity for each `StringId`.
+    string_metadata: Vec<std::sync::OnceLock<(u64, bool)>>,
 
     /// Nominal structs, enums, declared errors, and family aliases keyed by declaration identity.
     nominal_types: std::collections::HashMap<DeclId, TypeId>,
@@ -592,6 +592,21 @@ fn str_hash(
     candidate: StringId,
 ) -> u64 {
     hash_bytes(hasher, str_bytes(strings, string_bytes, candidate))
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPATIBLE_PAIR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_compatible_pair_visits() {
+    COMPATIBLE_PAIR_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn compatible_pair_visits() -> usize {
+    COMPATIBLE_PAIR_VISITS.with(|visits| visits.get())
 }
 
 impl InternPool {
@@ -700,9 +715,9 @@ impl InternPool {
 
     // ----- Type accessors -----
 
-    pub fn kind(&self, id: TypeId) -> TypeKind {
-        let item = self.items[id.0 as usize];
-        match item.tag {
+    pub fn checked_kind(&self, id: TypeId) -> Option<TypeKind> {
+        let item = self.items.get(id.0 as usize)?;
+        Some(match item.tag {
             Tag::Void => TypeKind::Void,
             Tag::Bool => TypeKind::Bool,
             Tag::Int => TypeKind::Int,
@@ -726,7 +741,11 @@ impl InternPool {
             Tag::ErrorSet => TypeKind::ErrorSet,
             Tag::ErrorUnion => TypeKind::ErrorUnion,
             Tag::InferredErrorUnion => TypeKind::InferredErrorUnion,
-        }
+        })
+    }
+
+    pub fn kind(&self, id: TypeId) -> TypeKind {
+        self.checked_kind(id).expect("type ID out of range")
     }
 
     pub const fn void(&self) -> TypeId {
@@ -880,7 +899,13 @@ impl InternPool {
             return true;
         }
         let mut pending = vec![(a, b)];
+        let mut visited = std::collections::HashSet::new();
         while let Some((a, b)) = pending.pop() {
+            if !visited.insert((a, b)) {
+                continue;
+            }
+            #[cfg(test)]
+            COMPATIBLE_PAIR_VISITS.with(|visits| visits.set(visits.get() + 1));
             if a == b
                 || self.is_error(a)
                 || self.is_error(b)
@@ -1007,7 +1032,7 @@ impl InternPool {
 
     // ----- Structs (M9) -----
 
-    /// Reserve a struct identity. Repeating its declaration returns the same `TypeId`.
+    /// Reserve a struct identity. Redeclaration reuses the current `TypeId`, including the latest layout revision, without allocating a new one.
     ///
     /// The item is pushed with `data == u32::MAX` (declared, not yet
     /// defined) so that self-references and cycles can be *detected*
@@ -1211,7 +1236,7 @@ impl InternPool {
 
     // ----- Enums (M11) -----
 
-    /// Reserve an enum identity. Repeating its declaration returns the same `TypeId`.
+    /// Reserve an enum identity. Redeclaration reuses the current `TypeId`, including the latest layout revision, without allocating a new one.
     /// The two-phase representation matches [`InternPool::declare_struct`]:
     /// `data == u32::MAX` until `define_enum` fills the payload.
     pub fn declare_enum(&mut self, decl: DeclId, _name: StringId) -> TypeId {
@@ -1441,11 +1466,29 @@ impl InternPool {
     }
 
     pub(crate) fn string_hash(&self, id: StringId) -> u64 {
-        self.string_metadata[id.0 as usize].0
+        self.string_metadata[id.0 as usize]
+            .get_or_init(|| {
+                let mut hasher = crate::artifact::StampHasher::default();
+                hasher.write(self.bytes_payload(id));
+                (
+                    hasher.finish(),
+                    std::str::from_utf8(self.bytes_payload(id)).is_ok(),
+                )
+            })
+            .0
     }
 
     pub(crate) fn string_is_utf8(&self, id: StringId) -> bool {
-        self.string_metadata[id.0 as usize].1
+        self.string_metadata[id.0 as usize]
+            .get_or_init(|| {
+                let mut hasher = crate::artifact::StampHasher::default();
+                hasher.write(self.bytes_payload(id));
+                (
+                    hasher.finish(),
+                    std::str::from_utf8(self.bytes_payload(id)).is_ok(),
+                )
+            })
+            .1
     }
 
     /// Look up an already-interned string without inserting.
@@ -1496,10 +1539,7 @@ impl InternPool {
                 .expect("string table overflow: more than u32::MAX strings interned"),
         );
         self.strings.push((offset, len));
-        let mut metadata_hasher = crate::artifact::StampHasher::default();
-        metadata_hasher.write(s);
-        self.string_metadata
-            .push((metadata_hasher.finish(), std::str::from_utf8(s).is_ok()));
+        self.string_metadata.push(std::sync::OnceLock::new());
 
         let strings = &self.strings;
         let string_bytes = &self.string_bytes;

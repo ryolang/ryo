@@ -12,6 +12,8 @@ pub trait ExtraValue: Copy {
     /// Convert one arena word to its typed value.
     fn from_extra(raw: u32) -> Self;
 
+    fn try_from_extra(raw: u32) -> Option<Self>;
+
     /// Encode this value as one arena word. The inverse of
     /// [`Self::from_extra`] for every value each implementor writes.
     fn to_extra(self) -> u32;
@@ -121,6 +123,11 @@ impl ExtraRange {
         let start = self.offset as usize;
         start..start + self.len as usize
     }
+
+    pub fn try_as_range(self) -> Option<std::ops::Range<usize>> {
+        let start = self.offset as usize;
+        start.checked_add(self.len as usize).map(|end| start..end)
+    }
 }
 
 /// Resolved layout in `extra` for [`crate::tir::TirTag::EnumLit`].
@@ -215,19 +222,30 @@ pub mod enum_lit_extra {
         }
     }
 
+    pub fn try_decode<R: ExtraValue>(words: &[u32]) -> Option<EnumLitView<'_, R>> {
+        let header = words.get(..4)?;
+        let end = 4usize.checked_add((header[2] as usize).checked_mul(2)?)?;
+        if words.len() != end
+            || !words[4..end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| R::try_from_extra(pair[1]).is_some())
+        {
+            return None;
+        }
+        Some(EnumLitView {
+            ty: TypeId::from_raw(header[0]),
+            variant_index: header[1],
+            positional: header[3] & FLAG_POSITIONAL != 0,
+            args: &words[4..end],
+            marker: PhantomData,
+        })
+    }
+
     /// Decode an enum literal payload from its words.
     pub fn decode<R: ExtraValue>(words: &[u32]) -> EnumLitView<'_, R> {
-        let ty = TypeId::from_raw(words[0]);
-        let variant_index = words[1];
-        let positional = words[3] & FLAG_POSITIONAL != 0;
-        let n = words[2] as usize;
-        EnumLitView {
-            ty,
-            variant_index,
-            positional,
-            args: &words[4..4 + 2 * n],
-            marker: PhantomData,
-        }
+        try_decode(words).expect("malformed EnumLit payload")
     }
 }
 
@@ -246,5 +264,13 @@ mod tests {
         assert_eq!(ParamMode::from_extra(0).to_extra(), 0);
         assert_eq!(ParamMode::from_extra(1).to_extra(), 1);
         assert_eq!(ParamMode::from_extra(2).to_extra(), 2);
+    }
+
+    #[test]
+    fn fallible_enum_decoder_respects_reference_types() {
+        assert!(enum_lit_extra::try_decode::<InstRef>(&[0, 0, 1, 0, 0, 0]).is_none());
+        assert!(enum_lit_extra::try_decode::<TirRef>(&[2, 0, 1, 0, 0, 0]).is_none());
+        assert!(enum_lit_extra::try_decode::<InstRef>(&[0, 0, 1, 0, 0, 1]).is_some());
+        assert!(enum_lit_extra::try_decode::<TirRef>(&[2, 0, 1, 0, 0, 1]).is_some());
     }
 }

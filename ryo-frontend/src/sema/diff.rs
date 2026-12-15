@@ -76,7 +76,7 @@ fn struct_shape_notes(pool: &InternPool, expected: TypeId, found: TypeId) -> Vec
     let fv = pool.struct_view(found);
     if ev.fields.len() == fv.fields.len() {
         for (i, (ef, ff)) in ev.fields.iter().zip(&fv.fields).enumerate() {
-            if ef.name == ff.name && ef.ty == ff.ty {
+            if ef.name == ff.name && pool.compatible(ef.ty, ff.ty) {
                 continue;
             }
             let message = if ef.name != ff.name {
@@ -152,4 +152,50 @@ fn struct_shape_notes(pool: &InternPool, expected: TypeId, found: TypeId) -> Vec
         });
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryo_core::declaration::DeclId;
+    use ryo_core::diag::DiagCode;
+    use ryo_core::span::Span;
+    use ryo_core::types::{EnumVariantDef, VariantKind};
+
+    #[test]
+    fn compatible_alias_fields_do_not_hide_the_actual_type_mismatch() {
+        let mut pool = InternPool::new();
+        let member_name = pool.intern_str("F.A");
+        let member = pool.declare_error(DeclId::synthetic(0), member_name);
+        pool.define_error(
+            member,
+            EnumVariantDef {
+                name: member_name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+        let family = pool.error_family(DeclId::synthetic(1), &[member]);
+        let expected_alias = pool.error_union(family, pool.int());
+        let found_alias = pool.error_union(member, pool.int());
+        assert!(pool.compatible(expected_alias, found_alias));
+        let first = pool.intern_str("first");
+        let second = pool.intern_str("second");
+        let expected = pool.anon_struct(&[(first, expected_alias), (second, pool.int())]);
+        let found = pool.anon_struct(&[(first, found_alias), (second, pool.bool_())]);
+
+        let diag = with_struct_shape_notes(
+            Diag::error(Span::EMPTY, DiagCode::TypeMismatch, "mismatch"),
+            &pool,
+            expected,
+            found,
+        );
+
+        let notes = diag
+            .notes
+            .iter()
+            .map(|note| note.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(notes, ["field 'second': expected 'int', found 'bool'"]);
+    }
 }

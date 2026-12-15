@@ -516,7 +516,118 @@ impl TirBuilder {
 
 // ---------- Decoder ----------
 
+fn valid_instruction_ref(raw: u32, instruction_count: usize) -> bool {
+    raw != 0 && (raw as usize) < instruction_count
+}
+
+fn validate_match_arm(slice: &[u32], instruction_count: usize) -> Option<()> {
+    let arm_words = 1usize.checked_add(*slice.get(match_extra::ARM_LEN)? as usize)?;
+    if arm_words < match_extra::DISC_PAYLOAD || arm_words > slice.len() {
+        return None;
+    }
+    let slice = &slice[..arm_words];
+    let mut pos = match_extra::DISC_PAYLOAD;
+    pos = match *slice.get(match_extra::DISC_KIND)? {
+        match_extra::DISC_VARIANT | match_extra::DISC_STR => pos.checked_add(1)?,
+        match_extra::DISC_BOOL => {
+            if *slice.get(pos)? > 1 {
+                return None;
+            }
+            pos.checked_add(1)?
+        }
+        match_extra::DISC_INT => pos.checked_add(2)?,
+        match_extra::DISC_WILDCARD => pos,
+        _ => return None,
+    };
+    if pos > slice.len() {
+        return None;
+    }
+    let binding_count = *slice.get(pos + match_extra::BIND_COUNT)? as usize;
+    let bindings_end = (pos + match_extra::BINDINGS)
+        .checked_add(binding_count.checked_mul(match_extra::BINDING_LEN)?)?;
+    if bindings_end > slice.len() {
+        return None;
+    }
+    pos = bindings_end;
+    let guard_count = *slice.get(pos + match_extra::GUARD_COUNT)? as usize;
+    let mut guards_end = pos.checked_add(1)?;
+    for _ in 0..guard_count {
+        let width = match *slice.get(guards_end + match_extra::GUARD_KIND)? {
+            match_extra::GUARD_INT => match_extra::GUARD_INT_WORDS,
+            match_extra::GUARD_STR => match_extra::GUARD_STR_WORDS,
+            match_extra::GUARD_BOOL => {
+                if *slice.get(guards_end + match_extra::GUARD_KIND + 1)? > 1 {
+                    return None;
+                }
+                match_extra::GUARD_BOOL_WORDS
+            }
+            _ => return None,
+        };
+        guards_end = guards_end.checked_add(width)?;
+        if guards_end > slice.len() {
+            return None;
+        }
+    }
+    pos = guards_end;
+    match *slice.get(pos)? {
+        match_extra::BODY_EXPR => {
+            if pos.checked_add(2)? != arm_words
+                || !valid_instruction_ref(slice[pos + 1], instruction_count)
+            {
+                return None;
+            }
+        }
+        match_extra::BODY_STMTS => {
+            let count = *slice.get(pos + 1)? as usize;
+            if pos.checked_add(2)?.checked_add(count)? != arm_words
+                || slice[pos + 2..arm_words]
+                    .iter()
+                    .any(|&raw| !valid_instruction_ref(raw, instruction_count))
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 impl Tir {
+    pub fn try_match_view(&self, r: TirRef) -> Option<MatchView<'_>> {
+        let inst = self.instructions.get(r.index())?;
+        if inst.tag != TirTag::Match {
+            return None;
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return None,
+        };
+        let slice = self.extra.get(range.try_as_range()?)?;
+        let (&scrutinee, &arm_count) = slice
+            .get(match_extra::SCRUTINEE)
+            .zip(slice.get(match_extra::ARM_COUNT))?;
+        if !valid_instruction_ref(scrutinee, r.index()) || arm_count == 0 {
+            return None;
+        }
+        let arm_count = arm_count as usize;
+        let wire = &slice[match_extra::ARMS_START..];
+        let mut pos = 0;
+        for _ in 0..arm_count {
+            let arm = wire.get(pos..)?;
+            validate_match_arm(arm, r.index())?;
+            pos = pos.checked_add(1 + arm[match_extra::ARM_LEN] as usize)?;
+        }
+        if pos != wire.len() {
+            return None;
+        }
+        Some(MatchView {
+            scrutinee: TirRef::from_raw(scrutinee),
+            ty: inst.ty,
+            wire,
+            arm_count,
+        })
+    }
+
     pub fn is_direct_catch_match(&self, r: TirRef) -> bool {
         self.direct_catch_matches.contains(&r)
     }
@@ -1248,5 +1359,133 @@ mod source_identity_tests {
         tir.extra[3] = 43;
         let other = crate::source::SourceId::from_raw_parts(43, 7);
         assert_eq!(tir.match_view(m).arm(0).span.source, other);
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn sp() -> Span {
+        Span::EMPTY
+    }
+
+    fn wildcard_match(pool: &mut InternPool, statements: bool) -> (Tir, TirRef) {
+        let int = pool.int();
+        let main = pool.intern_str("main");
+        let mut builder = TirBuilder::new(main, vec![], int, sp());
+        let scrutinee = builder.int_const(1, int, sp());
+        let body = builder.int_const(2, int, sp());
+        let body = if statements {
+            TypedMatchBody::Stmts(&[body])
+        } else {
+            TypedMatchBody::Expr(body)
+        };
+        let matched = builder.match_expr(
+            scrutinee,
+            int,
+            &[TypedMatchArm {
+                span: sp(),
+                discriminant: Discriminant::Wildcard,
+                bindings: &[],
+                guards: &[],
+                body,
+            }],
+            sp(),
+        );
+        (builder.finish(&[matched]), matched)
+    }
+
+    #[test]
+    fn try_match_view_rejects_zero_arms_and_zero_body_refs() {
+        let mut pool = InternPool::new();
+        let int = pool.int();
+        let main = pool.intern_str("main");
+        let mut builder = TirBuilder::new(main, vec![], int, sp());
+        let scrutinee = builder.int_const(1, int, sp());
+        let matched = builder.match_expr(scrutinee, int, &[], sp());
+        let tir = builder.finish(&[matched]);
+        assert!(tir.try_match_view(matched).is_none());
+
+        let (mut tir, matched) = wildcard_match(&mut pool, false);
+        tir.extra[11] = 0;
+        assert!(tir.try_match_view(matched).is_none());
+
+        let (mut tir, matched) = wildcard_match(&mut pool, true);
+        tir.extra[12] = 0;
+        assert!(tir.try_match_view(matched).is_none());
+
+        let (mut tir, matched) = wildcard_match(&mut pool, false);
+        let dangling = tir.instructions.len() as u32;
+        tir.extra[11] = dangling;
+        assert!(tir.try_match_view(matched).is_none());
+
+        let (tir, matched) = wildcard_match(&mut pool, false);
+        assert!(tir.try_match_view(matched).is_some());
+        let (tir, matched) = wildcard_match(&mut pool, true);
+        assert!(tir.try_match_view(matched).is_some());
+        let (mut tir, matched) = wildcard_match(&mut pool, false);
+        tir.extra[0] = matched.raw();
+        assert!(tir.try_match_view(matched).is_none());
+        let (mut tir, matched) = wildcard_match(&mut pool, false);
+        tir.extra[11] = matched.raw();
+        assert!(tir.try_match_view(matched).is_none());
+
+        let (mut tir, matched) = wildcard_match(&mut pool, true);
+        let later = TirRef::from_raw(tir.instructions.len() as u32);
+        tir.instructions.push(crate::tir::TypedInst {
+            tag: TirTag::IntConst,
+            ty: pool.int(),
+            data: TirData::Int(3),
+        });
+        tir.spans.push(sp());
+        tir.extra[12] = later.raw();
+        assert!(tir.try_match_view(matched).is_none());
+    }
+
+    #[test]
+    fn try_match_view_rejects_noncanonical_bool_words() {
+        let mut pool = InternPool::new();
+        let int = pool.int();
+        let main = pool.intern_str("main");
+        let mut builder = TirBuilder::new(main, vec![], int, sp());
+        let scrutinee = builder.bool_const(true, pool.bool_(), sp());
+        let body = builder.int_const(2, int, sp());
+        let matched = builder.match_expr(
+            scrutinee,
+            int,
+            &[TypedMatchArm {
+                span: sp(),
+                discriminant: Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: TypedMatchBody::Expr(body),
+            }],
+            sp(),
+        );
+        let mut tir = builder.finish(&[matched]);
+        assert!(tir.try_match_view(matched).is_some());
+        tir.extra[match_extra::ARMS_START + match_extra::DISC_PAYLOAD] = 2;
+        assert!(tir.try_match_view(matched).is_none());
+
+        let mut builder = TirBuilder::new(main, vec![], int, sp());
+        let scrutinee = builder.int_const(1, int, sp());
+        let body = builder.int_const(2, int, sp());
+        let matched = builder.match_expr(
+            scrutinee,
+            int,
+            &[TypedMatchArm {
+                span: sp(),
+                discriminant: Discriminant::Wildcard,
+                bindings: &[],
+                guards: &[(0, crate::ast::LitPattern::Bool(true))],
+                body: TypedMatchBody::Expr(body),
+            }],
+            sp(),
+        );
+        let mut tir = builder.finish(&[matched]);
+        assert!(tir.try_match_view(matched).is_some());
+        tir.extra[match_extra::ARMS_START + 10] = 2;
+        assert!(tir.try_match_view(matched).is_none());
     }
 }

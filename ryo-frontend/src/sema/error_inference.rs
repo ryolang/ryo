@@ -39,13 +39,26 @@ fn record_family_dependencies(
     dependencies: &[ErrorFamilyDependency],
 ) {
     let index = sema.body_index(decl);
-    let state = &mut sema.inference[index];
     for dependency in dependencies {
+        let family_name = sema.pool.display(dependency.revision).to_string();
+        let state = &mut sema.inference[index];
         if let Some(current) = state
             .family_dependencies
             .iter_mut()
             .find(|current| current.declaration == dependency.declaration)
         {
+            if current.revision != dependency.revision {
+                sema.sink.emit(Diag::error(
+                    sema.uir.func_bodies[index].span,
+                    DiagCode::InternalError,
+                    format!(
+                        "inference received conflicting revisions of error family '{}'",
+                        family_name
+                    ),
+                ));
+                sema.decl_state[index] = DeclState::Failed;
+                continue;
+            }
             *current = dependency.clone();
         } else {
             state.family_dependencies.push(dependency.clone());
@@ -118,6 +131,9 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
 
 pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> TypeId {
     let index = sema.body_index(decl);
+    if sema.decl_state[index] == DeclState::Failed {
+        return sema.pool.error_type();
+    }
     let dependencies = sema.inference[index].dependencies.clone();
     for dependency in dependencies {
         let dependency_index = sema.body_index(dependency);
@@ -129,6 +145,9 @@ pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> T
         record_members(sema, decl, &members);
         let families = sema.inference[dependency_index].family_dependencies.clone();
         record_family_dependencies(sema, decl, &families);
+    }
+    if sema.decl_state[index] == DeclState::Failed {
+        return sema.pool.error_type();
     }
 
     let success = sema

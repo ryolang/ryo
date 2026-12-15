@@ -74,30 +74,17 @@ impl BackendReady<'_> {
     }
 }
 
-fn require_valid_call_names(tir: &Tir, pool: &InternPool) -> Result<(), String> {
-    for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
-        if inst.tag != ryo_core::tir::TirTag::Call {
-            continue;
-        }
-        let r = ryo_core::tir::TirRef::from_raw(
-            u32::try_from(index).expect("TIR instruction index exceeds u32"),
-        );
-        let name = tir.call_view(r).name;
-        if (name.raw() as usize) >= pool.string_count()
-            || std::str::from_utf8(pool.bytes_payload(name)).is_err()
-        {
-            return Err(format!("invalid call name in declaration {:?}", tir.decl));
-        }
-    }
-    Ok(())
-}
+mod validation;
+use validation::{require_def_before_use, require_valid_call_names, require_valid_types};
 
 impl BuiltProgram {
     pub fn build(tirs: Vec<Tir>, pool: &InternPool) -> Self {
         let mut validation_error = tirs.iter().find_map(|tir| {
             tir.require_layout(pool)
                 .err()
+                .or_else(|| require_valid_types(tir, pool).err())
                 .or_else(|| require_valid_call_names(tir, pool).err())
+                .or_else(|| require_def_before_use(tir, pool).err())
                 .or_else(|| tir.require_bindings().err())
         });
         let mut flows = Vec::with_capacity(tirs.len());
@@ -255,17 +242,25 @@ fn require_current_nominal_types(
         if !visited.insert(ty) {
             continue;
         }
+        let kind = pool
+            .checked_kind(ty)
+            .ok_or_else(|| format!("invalid type handle {}", ty.raw()))?;
         if let Some(decl) = pool.nominal_declaration(ty) {
             if pool.nominal_type(decl) != Some(ty) {
                 return Err(format!(
                     "stale nominal declaration {decl:?}: type revision is no longer current"
                 ));
             }
+            if !pool.is_defined_nominal(ty) {
+                return Err(format!(
+                    "incomplete nominal declaration {decl:?}: type layout is not defined"
+                ));
+            }
             let declaration = context
                 .declarations()
                 .get(decl)
                 .map_err(|error| format!("invalid nominal declaration {decl:?}: {error}"))?;
-            let expected_kind = match pool.kind(ty) {
+            let expected_kind = match kind {
                 ryo_core::types::TypeKind::Struct => ryo_core::declaration::DeclarationKind::Struct,
                 ryo_core::types::TypeKind::Enum => ryo_core::declaration::DeclarationKind::Enum,
                 ryo_core::types::TypeKind::DeclaredError => {
@@ -293,7 +288,7 @@ fn require_current_nominal_types(
                     .map_err(|error| format!("stale nominal declaration {decl:?}: {error}"))?;
             }
         }
-        match pool.kind(ty) {
+        match kind {
             ryo_core::types::TypeKind::Struct | ryo_core::types::TypeKind::AnonStruct => {
                 pending.extend(
                     pool.struct_view(ty)
@@ -313,11 +308,16 @@ fn require_current_nominal_types(
                 require_current_error_family_dependencies(context, pool, ty)?;
                 pending.extend(pool.error_set_view(ty).members);
             }
-            ryo_core::types::TypeKind::ErrorUnion
-            | ryo_core::types::TypeKind::InferredErrorUnion => {
+            ryo_core::types::TypeKind::ErrorUnion => {
                 let view = pool.error_union_view(ty);
                 pending.push(view.error_set);
                 pending.push(view.success);
+            }
+            ryo_core::types::TypeKind::InferredErrorUnion => {
+                return Err(format!(
+                    "inference-only error union {} cannot reach backend preparation",
+                    ty.raw()
+                ));
             }
             ryo_core::types::TypeKind::View(ryo_core::types::ViewKind::Slice(element)) => {
                 pending.push(element);
@@ -555,6 +555,608 @@ mod tests {
             .analyze(pool, &mut sink)
             .expect("compatible artifacts");
         sink.into_diags()
+    }
+
+    #[test]
+    fn backend_rejects_out_of_range_type_handles_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let mut tir = body_with_decl(&context, &mut pool, decl);
+        tir.instructions.push(ryo_core::tir::TypedInst {
+            tag: TirTag::IntConst,
+            ty: ryo_core::types::TypeId::from_raw(u32::MAX),
+            data: ryo_core::tir::TirData::Int(1),
+        });
+        tir.spans.push(ryo_core::span::Span::EMPTY);
+        let built = BuiltProgram::build(vec![tir], &pool);
+
+        let error = built
+            .analysis_ready(&pool)
+            .err()
+            .expect("an invalid type handle must block backend preparation");
+        assert!(error.contains(&u32::MAX.to_string()), "{error}");
+    }
+
+    #[test]
+    fn build_rejects_invalid_reachable_call_result_types_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let declarations = register_declarations(&mut context, &mut pool, &["main", "callee"]);
+        let mut tir = body_with_call(&context, &mut pool, declarations[0], declarations[1]);
+        tir.instructions
+            .iter_mut()
+            .find(|inst| inst.tag == TirTag::Call)
+            .expect("call")
+            .ty = ryo_core::types::TypeId::from_raw(u32::MAX);
+        let built = BuiltProgram::build(vec![tir], &pool);
+
+        let error = built
+            .analysis_ready(&pool)
+            .err()
+            .expect("an invalid reachable result type must stop analysis");
+        assert!(error.contains(&u32::MAX.to_string()), "{error}");
+    }
+
+    #[test]
+    fn build_rejects_literal_payload_type_mismatches() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let field = pool.intern_str("value");
+        let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+        let name = pool.intern_str("main");
+        let mut struct_builder = TirBuilder::new(name, vec![], struct_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = struct_builder.int_const(1, pool.int(), span);
+        let literal = struct_builder.struct_lit(struct_ty, &[(0, value)], span);
+        let end = struct_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let mut struct_tir = struct_builder.finish(&[end]);
+        struct_tir.instructions[literal.index()].ty = pool.int();
+
+        let enum_name = pool.intern_str("Choice");
+        let enum_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(40), enum_name);
+        let variant_name = pool.intern_str("A");
+        pool.define_enum(
+            enum_ty,
+            enum_name,
+            &[ryo_core::types::EnumVariantDef {
+                name: variant_name,
+                kind: ryo_core::types::VariantKind::Unit,
+                fields: vec![],
+            }],
+            ryo_core::types::StructFlags::default(),
+        );
+        let mut enum_builder = TirBuilder::new(name, vec![], enum_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let literal = enum_builder.enum_lit(enum_ty, 0, false, &[], span);
+        let end = enum_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let mut enum_tir = enum_builder.finish(&[end]);
+        enum_tir.instructions[literal.index()].ty = pool.int();
+
+        for tir in [struct_tir, enum_tir] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("literal payload types must agree with instruction types");
+            assert!(error.contains("literal type mismatch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_literal_type_kind_mismatches() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let name = pool.intern_str("main");
+        let mut struct_builder = TirBuilder::new(name, vec![], pool.int(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let literal = struct_builder.struct_lit(pool.int(), &[], span);
+        let end = struct_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let struct_tir = struct_builder.finish(&[end]);
+        let mut enum_builder = TirBuilder::new(name, vec![], pool.int(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let literal = enum_builder.enum_lit(pool.int(), 0, false, &[], span);
+        let end = enum_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let enum_tir = enum_builder.finish(&[end]);
+
+        for tir in [struct_tir, enum_tir] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("literal tags must agree with the resolved type kind");
+            assert!(error.contains("literal type kind mismatch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_out_of_range_literal_indices() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let field = pool.intern_str("value");
+        let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+        let name = pool.intern_str("main");
+        let mut struct_builder = TirBuilder::new(name, vec![], struct_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = struct_builder.int_const(1, pool.int(), span);
+        let literal = struct_builder.struct_lit(struct_ty, &[(1, value)], span);
+        let end = struct_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let struct_tir = struct_builder.finish(&[end]);
+
+        let enum_name = pool.intern_str("Choice");
+        let enum_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(40), enum_name);
+        let variant_name = pool.intern_str("A");
+        pool.define_enum(
+            enum_ty,
+            enum_name,
+            &[ryo_core::types::EnumVariantDef {
+                name: variant_name,
+                kind: ryo_core::types::VariantKind::Unit,
+                fields: vec![],
+            }],
+            ryo_core::types::StructFlags::default(),
+        );
+        let mut enum_builder = TirBuilder::new(name, vec![], enum_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let literal = enum_builder.enum_lit(enum_ty, 1, false, &[], span);
+        let end = enum_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let enum_tir = enum_builder.finish(&[end]);
+
+        for (tir, expected) in [
+            (struct_tir, "literal field index"),
+            (enum_tir, "literal variant index"),
+        ] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("literal indices must be within the resolved layout");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_malformed_instruction_payloads_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        for tag in [
+            TirTag::StructLit,
+            TirTag::EnumLit,
+            TirTag::Match,
+            TirTag::Destructure,
+            TirTag::Call,
+        ] {
+            let mut tir = body_with_decl(&context, &mut pool, decl);
+            tir.instructions.push(ryo_core::tir::TypedInst {
+                tag,
+                ty: pool.int(),
+                data: ryo_core::tir::TirData::Extra(ExtraRange { offset: 0, len: 0 }),
+            });
+            tir.spans.push(ryo_core::span::Span::EMPTY);
+
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("malformed instruction payloads must stop analysis");
+            assert!(error.contains("malformed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_dangling_operands_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let name = pool.intern_str("main");
+        let mut loop_builder = TirBuilder::new(name, vec![], pool.void(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let condition = loop_builder.int_const(1, pool.int(), span);
+        let loop_ref = loop_builder.while_loop(condition, &[], pool.void(), span);
+        let mut loop_tir = loop_builder.finish(&[loop_ref]);
+        loop_tir.extra[0] = loop_tir.instructions.len() as u32;
+        let mut call_tir = body_with_builtin(&context, &mut pool, decl);
+        let call = call_tir
+            .instructions
+            .iter()
+            .position(|inst| inst.tag == TirTag::Call)
+            .expect("call");
+        let range = match call_tir.instructions[call].data {
+            ryo_core::tir::TirData::Extra(range) => range,
+            _ => unreachable!(),
+        };
+        call_tir.extra[range.offset as usize + 4] = call_tir.instructions.len() as u32;
+
+        let field = pool.intern_str("value");
+        let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+        let mut struct_builder = TirBuilder::new(name, vec![], struct_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = struct_builder.int_const(1, pool.int(), span);
+        let literal = struct_builder.struct_lit(struct_ty, &[(0, value)], span);
+        let end = struct_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let mut struct_tir = struct_builder.finish(&[end]);
+        struct_tir.extra[3] = struct_tir.instructions.len() as u32;
+
+        let enum_name = pool.intern_str("Choice");
+        let enum_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(40), enum_name);
+        let variant_name = pool.intern_str("A");
+        pool.define_enum(
+            enum_ty,
+            enum_name,
+            &[ryo_core::types::EnumVariantDef {
+                name: variant_name,
+                kind: ryo_core::types::VariantKind::Tuple,
+                fields: vec![(field, pool.int())],
+            }],
+            ryo_core::types::StructFlags::default(),
+        );
+        let mut enum_builder = TirBuilder::new(name, vec![], enum_ty, span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = enum_builder.int_const(1, pool.int(), span);
+        let literal = enum_builder.enum_lit(enum_ty, 0, false, &[(0, value)], span);
+        let end = enum_builder.unary(TirTag::Return, pool.void(), literal, span);
+        let mut enum_tir = enum_builder.finish(&[end]);
+        enum_tir.extra[5] = enum_tir.instructions.len() as u32;
+
+        for tir in [loop_tir, call_tir, struct_tir, enum_tir] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("dangling operands must stop analysis");
+            assert!(
+                error.contains("dangling") || error.contains("malformed"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_rejects_self_referential_operands_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let name = pool.intern_str("main");
+
+        let mut call_builder = TirBuilder::new(name, vec![], pool.void(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let arg = call_builder.str_const(pool.intern_str("fixture"), pool.str_(), span);
+        let call = call_builder.builtin_call(
+            pool.intern_str("print"),
+            &[arg],
+            &[ryo_core::tir::ParamMode::Borrow],
+            pool.void(),
+            span,
+        );
+        let mut call_tir = call_builder.finish(&[]);
+        let range = match call_tir.instructions[call.index()].data {
+            ryo_core::tir::TirData::Extra(range) => range,
+            _ => unreachable!(),
+        };
+        call_tir.extra[range.offset as usize + 4] = call.raw();
+
+        let field = pool.intern_str("value");
+        let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+        let mut struct_builder = TirBuilder::new(name, vec![], pool.void(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = struct_builder.int_const(1, pool.int(), span);
+        let literal = struct_builder.struct_lit(struct_ty, &[(0, value)], span);
+        let mut struct_tir = struct_builder.finish(&[]);
+        struct_tir.extra[3] = literal.raw();
+
+        let enum_name = pool.intern_str("Choice");
+        let enum_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(40), enum_name);
+        let variant_name = pool.intern_str("A");
+        pool.define_enum(
+            enum_ty,
+            enum_name,
+            &[ryo_core::types::EnumVariantDef {
+                name: variant_name,
+                kind: ryo_core::types::VariantKind::Tuple,
+                fields: vec![(field, pool.int())],
+            }],
+            ryo_core::types::StructFlags::default(),
+        );
+        let mut enum_builder = TirBuilder::new(name, vec![], pool.void(), span)
+            .with_decl(decl)
+            .with_layout_context(&pool);
+        let value = enum_builder.int_const(1, pool.int(), span);
+        let literal = enum_builder.enum_lit(enum_ty, 0, false, &[(0, value)], span);
+        let mut enum_tir = enum_builder.finish(&[]);
+        enum_tir.extra[5] = literal.raw();
+
+        for tir in [call_tir, struct_tir, enum_tir] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("self-referential operands must stop analysis");
+            assert!(error.contains("precede"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_invalid_top_level_body_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+
+        let mut invalid_ref = body_with_decl(&context, &mut pool, decl);
+        invalid_ref.extra[invalid_ref.body.offset as usize] = invalid_ref.instructions.len() as u32;
+        let mut invalid_range = body_with_decl(&context, &mut pool, decl);
+        invalid_range.body.offset = u32::MAX;
+
+        for tir in [invalid_ref, invalid_range] {
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("invalid top-level body roots must stop analysis");
+            assert!(error.contains("body"), "{error}");
+        }
+
+        let mut empty = body_with_decl(&context, &mut pool, decl);
+        empty.body.len = 0;
+        assert!(
+            BuiltProgram::build(vec![empty], &pool)
+                .analysis_ready(&pool)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn build_rejects_inline_payload_tag_mismatches_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        for tag in [
+            TirTag::IntConst,
+            TirTag::FloatConst,
+            TirTag::BoolConst,
+            TirTag::StrConst,
+            TirTag::BytesConst,
+            TirTag::Var,
+            TirTag::IAdd,
+            TirTag::ISub,
+            TirTag::IMul,
+            TirTag::ISDiv,
+            TirTag::IMod,
+            TirTag::ICmpEq,
+            TirTag::ICmpNe,
+            TirTag::ICmpLt,
+            TirTag::ICmpLe,
+            TirTag::ICmpGt,
+            TirTag::ICmpGe,
+            TirTag::StrConcat,
+            TirTag::StrCmpEq,
+            TirTag::StrCmpNe,
+            TirTag::BytesConcat,
+            TirTag::BytesCmpEq,
+            TirTag::BytesCmpNe,
+            TirTag::BytesIndex,
+            TirTag::StructEq,
+            TirTag::StructNe,
+            TirTag::EnumEq,
+            TirTag::EnumNe,
+            TirTag::StrLen,
+            TirTag::FAdd,
+            TirTag::FSub,
+            TirTag::FMul,
+            TirTag::FDiv,
+            TirTag::FCmpEq,
+            TirTag::FCmpNe,
+            TirTag::FCmpLt,
+            TirTag::FCmpLe,
+            TirTag::FCmpGt,
+            TirTag::FCmpGe,
+            TirTag::INeg,
+            TirTag::FNeg,
+            TirTag::Slice,
+            TirTag::ToView,
+            TirTag::ViewAsOwner,
+            TirTag::DebugRepr,
+            TirTag::ErrorMessage,
+            TirTag::Return,
+            TirTag::ReturnVoid,
+            TirTag::ExprStmt,
+            TirTag::BoolAnd,
+            TirTag::BoolOr,
+            TirTag::BoolNot,
+            TirTag::Break,
+            TirTag::Continue,
+            TirTag::Unreachable,
+            TirTag::ErrorUnionCoerce,
+            TirTag::FieldAccess,
+        ] {
+            let mut tir = body_with_decl(&context, &mut pool, decl);
+            tir.instructions.push(ryo_core::tir::TypedInst {
+                tag,
+                ty: pool.int(),
+                data: if tag == TirTag::IntConst {
+                    ryo_core::tir::TirData::None
+                } else {
+                    ryo_core::tir::TirData::Int(1)
+                },
+            });
+            tir.spans.push(ryo_core::span::Span::EMPTY);
+
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("tag-to-payload mismatches must stop analysis");
+            assert!(error.contains("malformed"), "{tag:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_non_extra_instruction_payloads_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        for tag in [
+            TirTag::Call,
+            TirTag::StructLit,
+            TirTag::EnumLit,
+            TirTag::Match,
+            TirTag::Destructure,
+            TirTag::VarDecl,
+            TirTag::Assign,
+            TirTag::CompoundAssign,
+            TirTag::FieldAssign,
+            TirTag::CompoundFieldAssign,
+            TirTag::WhileLoop,
+            TirTag::ForRange,
+            TirTag::IfStmt,
+        ] {
+            let mut tir = body_with_decl(&context, &mut pool, decl);
+            tir.instructions.push(ryo_core::tir::TypedInst {
+                tag,
+                ty: pool.int(),
+                data: ryo_core::tir::TirData::Int(1),
+            });
+            tir.spans.push(ryo_core::span::Span::EMPTY);
+
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("non-extra payloads must stop analysis");
+            assert!(error.contains("malformed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_truncated_statement_payloads_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        for tag in [
+            TirTag::VarDecl,
+            TirTag::Assign,
+            TirTag::CompoundAssign,
+            TirTag::FieldAssign,
+            TirTag::CompoundFieldAssign,
+            TirTag::WhileLoop,
+            TirTag::ForRange,
+            TirTag::IfStmt,
+        ] {
+            let mut tir = body_with_decl(&context, &mut pool, decl);
+            tir.instructions.push(ryo_core::tir::TypedInst {
+                tag,
+                ty: pool.int(),
+                data: ryo_core::tir::TirData::Extra(ExtraRange { offset: 0, len: 1 }),
+            });
+            tir.spans.push(ryo_core::span::Span::EMPTY);
+
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("truncated statement payloads must stop analysis");
+            assert!(error.contains("malformed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_invalid_match_binding_types_without_panicking() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let span = ryo_core::span::Span::EMPTY;
+        let enum_name = pool.intern_str("Choice");
+        let enum_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(40), enum_name);
+        let variant_name = pool.intern_str("A");
+        let field_name = pool.intern_str("0");
+        pool.define_enum(
+            enum_ty,
+            enum_name,
+            &[ryo_core::types::EnumVariantDef {
+                name: variant_name,
+                kind: ryo_core::types::VariantKind::Tuple,
+                fields: vec![(field_name, pool.str_())],
+            }],
+            ryo_core::types::StructFlags::default(),
+        );
+        let incomplete_name = pool.intern_str("Incomplete");
+        let incomplete = pool.declare_struct(
+            ryo_core::declaration::DeclId::synthetic(41),
+            incomplete_name,
+        );
+        for (binding_ty, expected) in [
+            (
+                ryo_core::types::TypeId::from_raw(u32::MAX),
+                "invalid type handle",
+            ),
+            (incomplete, "incomplete nominal type"),
+        ] {
+            let mut builder = TirBuilder::new(pool.intern_str("main"), vec![], pool.str_(), span)
+                .with_decl(decl)
+                .with_layout_context(&pool);
+            let text = builder.str_const(pool.intern_str("payload"), pool.str_(), span);
+            let scrutinee = builder.enum_lit(enum_ty, 0, false, &[(0, text)], span);
+            let binding = builder.register_binding(ryo_core::tir::BindingInfo::new(
+                pool.intern_str("value"),
+                pool.str_(),
+                ryo_core::tir::BindingKind::Local {
+                    mutable: false,
+                    borrowed: false,
+                },
+                ryo_core::tir::ScopeId::from_index(0),
+                span,
+            ));
+            let body = builder.var(binding, pool.str_(), span);
+            let bindings = [ryo_core::tir::MatchBinding {
+                field_index: 0,
+                id: binding,
+                ty: binding_ty,
+            }];
+            let matched = builder.match_expr(
+                scrutinee,
+                pool.str_(),
+                &[ryo_core::tir::TypedMatchArm {
+                    span,
+                    discriminant: ryo_core::tir::Discriminant::Variant(0),
+                    bindings: &bindings,
+                    guards: &[],
+                    body: ryo_core::tir::TypedMatchBody::Expr(body),
+                }],
+                span,
+            );
+            let end = builder.unary(TirTag::Return, pool.void(), matched, span);
+            let tir = builder.finish(&[end]);
+
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("invalid match binding types must stop analysis");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn backend_rejects_inference_only_error_unions() {
+        let mut context = CompilationContext::new();
+        let mut pool = InternPool::new();
+        let decl = register_main(&mut context, &mut pool);
+        let mut tir = body_with_decl(&context, &mut pool, decl);
+        tir.return_type = pool.inferred_error_union(pool.int());
+        let analyzed = cleanup_program(tir, &pool);
+
+        let error = analyzed
+            .require_backend_transition(&context, &pool)
+            .expect_err("provisional inferred unions must not reach ABI lowering");
+        assert!(error.contains("inference-only error union"), "{error}");
     }
 
     #[test]
@@ -1068,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_rejects_invalid_tir_name_handles() {
+    fn build_rejects_invalid_tir_name_handles() {
         let mut pool = InternPool::new();
         let mut context = CompilationContext::new();
         let local = register_main(&mut context, &mut pool);
@@ -1082,11 +1684,11 @@ mod tests {
         for name in [out_of_range, non_utf8] {
             let mut tir = body_with_decl(&context, &mut pool, local);
             tir.name = name;
-            let analyzed = cleanup_program(tir, &pool);
-            let error = analyzed
-                .require_backend_transition(&context, &pool)
-                .expect_err("invalid TIR names must return a declaration error");
-            assert!(error.contains("declaration"), "{error}");
+            let error = BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .err()
+                .expect("invalid TIR names must stop analysis");
+            assert!(error.contains("string handle"), "{error}");
         }
     }
 
@@ -1315,5 +1917,40 @@ mod tests {
             .expect_err("a struct mapping must not be decoded as an error set");
 
         assert!(error.contains("family revision"), "{error}");
+    }
+
+    #[test]
+    fn backend_rejects_incomplete_nominal_layouts() {
+        for kind in [
+            ryo_core::declaration::DeclarationKind::Struct,
+            ryo_core::declaration::DeclarationKind::Enum,
+            ryo_core::declaration::DeclarationKind::Error,
+        ] {
+            let mut pool = InternPool::new();
+            let mut context = CompilationContext::new();
+            let local = register_main(&mut context, &mut pool);
+            let mut tir = body_with_decl(&context, &mut pool, local);
+            let name = tir.name;
+            let ty = match kind {
+                ryo_core::declaration::DeclarationKind::Struct => pool.declare_struct(local, name),
+                ryo_core::declaration::DeclarationKind::Enum => pool.declare_enum(local, name),
+                ryo_core::declaration::DeclarationKind::Error => pool.declare_error(local, name),
+                _ => unreachable!(),
+            };
+            tir.return_type = ty;
+
+            let error = require_current_nominal_types(
+                &context,
+                &pool,
+                &tir,
+                &mut std::collections::HashSet::new(),
+            )
+            .expect_err("undefined nominal layouts must not reach backend decoding");
+
+            assert!(
+                error.contains("incomplete nominal declaration"),
+                "{kind:?}: {error}"
+            );
+        }
     }
 }

@@ -371,3 +371,151 @@ fn main():
     assert_final_type(&tirs, &pool, "other", "Utf8Error!int");
     assert_no_placeholders(&tirs, &pool);
 }
+
+#[test]
+fn inference_rejects_conflicting_family_revisions() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let mut sink = DiagSink::new();
+    let a_name = pool.intern_str("A");
+    let b_name = pool.intern_str("B");
+    let a = pool.declare_error(DeclId::synthetic(10), a_name);
+    let b = pool.declare_error(DeclId::synthetic(11), b_name);
+    pool.define_error(
+        a,
+        ryo_core::types::EnumVariantDef {
+            name: a_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    pool.define_error(
+        b,
+        ryo_core::types::EnumVariantDef {
+            name: b_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let family = DeclId::synthetic(20);
+    let first = pool.error_family(family, &[a]);
+    let second = pool.error_family(family, &[b]);
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let success = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+    let inferred = builder.type_error_union(&[], success, true, Span::EMPTY);
+    builder.add_function(
+        pool.intern_str("f"),
+        vec![],
+        Some(inferred),
+        &[],
+        Span::EMPTY,
+    );
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        std::path::Path::new("test.ryo"),
+        &mut context,
+    );
+    let decl = sema.declaration_ids.functions[0];
+    sema.inference = vec![super::error_inference::InferenceState::default()];
+
+    super::error_inference::record_error_set(&mut sema, decl, first);
+    super::error_inference::record_error_set(&mut sema, decl, second);
+
+    let index = sema.body_index(decl);
+    assert!(sema.sink.has_errors());
+    assert_eq!(sema.decl_state[index], DeclState::Failed);
+    assert!(sema.inference[index].final_union.is_none());
+
+    sema.resolve_decl(decl);
+    assert_eq!(sema.decl_state[index], DeclState::Failed);
+    assert!(sema.results[index].is_none());
+    assert!(sema.inference[index].final_union.is_none());
+}
+
+#[test]
+fn dependency_merge_failure_preserves_failed_inference() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let mut sink = DiagSink::new();
+    let a_name = pool.intern_str("A");
+    let b_name = pool.intern_str("B");
+    let a = pool.declare_error(DeclId::synthetic(10), a_name);
+    let b = pool.declare_error(DeclId::synthetic(11), b_name);
+    pool.define_error(
+        a,
+        ryo_core::types::EnumVariantDef {
+            name: a_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    pool.define_error(
+        b,
+        ryo_core::types::EnumVariantDef {
+            name: b_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let family = DeclId::synthetic(20);
+    let first = pool.error_family(family, &[a]);
+    let second = pool.error_family(family, &[b]);
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    for name in ["f", "g"] {
+        let success = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+        let inferred = builder.type_error_union(&[], success, true, Span::EMPTY);
+        builder.add_function(
+            pool.intern_str(name),
+            vec![],
+            Some(inferred),
+            &[],
+            Span::EMPTY,
+        );
+    }
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        std::path::Path::new("test.ryo"),
+        &mut context,
+    );
+    let f = sema.declaration_ids.functions[0];
+    let g = sema.declaration_ids.functions[1];
+    sema.resolve_signatures();
+    let f_index = sema.body_index(f);
+    let g_index = sema.body_index(g);
+    sema.inference = vec![
+        super::error_inference::InferenceState::default(),
+        super::error_inference::InferenceState::default(),
+    ];
+    sema.inference[f_index]
+        .family_dependencies
+        .push(ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: second,
+            members: vec![b],
+        });
+    sema.inference[f_index].members.extend([a, b]);
+    sema.inference[f_index].dependencies.push(g);
+    sema.inference[g_index]
+        .family_dependencies
+        .push(ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: first,
+            members: vec![a],
+        });
+    sema.decl_state[g_index] = DeclState::Resolved;
+
+    sema.resolve_decl(f);
+
+    assert!(sema.sink.has_errors());
+    assert_eq!(sema.decl_state[f_index], DeclState::Failed);
+    assert!(sema.results[f_index].is_none());
+    assert!(sema.inference[f_index].final_union.is_none());
+}

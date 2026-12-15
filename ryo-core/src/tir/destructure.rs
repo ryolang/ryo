@@ -72,12 +72,17 @@ pub mod destructure_extra {
         }
     }
 
-    /// Decode a `Destructure` payload from its words.
-    pub fn decode(words: &[u32]) -> DestructureView {
-        let rhs = TirRef::from_raw(words[0]);
-        let n = words[1] as usize;
-        debug_assert_eq!(words.len(), 2 + n * 3, "destructure plan length mismatch");
-        let fields = (0..n)
+    pub fn try_decode(words: &[u32]) -> Option<DestructureView> {
+        let (&rhs, &count) = words.first().zip(words.get(1))?;
+        if rhs == 0 || count == 0 {
+            return None;
+        }
+        let end = 2usize.checked_add((count as usize).checked_mul(3)?)?;
+        if words.len() != end {
+            return None;
+        }
+        let rhs = TirRef::from_raw(rhs);
+        let fields = (0..count as usize)
             .map(|i| {
                 let base = 2 + i * 3;
                 DestructureField {
@@ -86,8 +91,17 @@ pub mod destructure_extra {
                     ty: TypeId::from_raw(words[base + 2]),
                 }
             })
-            .collect();
-        DestructureView { rhs, fields }
+            .collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::with_capacity(fields.len());
+        if fields.iter().any(|field| !seen.insert(field.field_index)) {
+            return None;
+        }
+        Some(DestructureView { rhs, fields })
+    }
+
+    /// Decode a `Destructure` payload from its words.
+    pub fn decode(words: &[u32]) -> DestructureView {
+        try_decode(words).expect("malformed Destructure payload")
     }
 }
 
@@ -132,6 +146,22 @@ impl TirBuilder {
 }
 
 impl Tir {
+    pub fn try_destructure_view(&self, r: TirRef) -> Option<DestructureView> {
+        let inst = self.instructions.get(r.index())?;
+        if inst.tag != TirTag::Destructure {
+            return None;
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return None,
+        };
+        let view = destructure_extra::try_decode(self.extra.get(range.try_as_range()?)?)?;
+        if view.rhs.index() >= r.index() {
+            return None;
+        }
+        Some(view)
+    }
+
     pub fn destructure_view(&self, r: TirRef) -> DestructureView {
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Destructure));
@@ -152,5 +182,46 @@ impl Tir {
         self.destructure_owner_tokens(r)
             .map(|tokens| tokens.iter().map(|token| token.owner).collect())
             .expect("valid destructure owner tokens")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::InternPool;
+
+    #[test]
+    fn try_decode_rejects_empty_plans_and_accepts_wildcards() {
+        assert!(destructure_extra::try_decode(&[1, 0]).is_none());
+        assert!(destructure_extra::try_decode(&[1, 1, 0, 0, 2]).is_some());
+        assert!(destructure_extra::try_decode(&[1, 2, 0, 0, 2, 0, 0, 2]).is_none());
+        assert!(destructure_extra::try_decode(&[1, 2, 0, 0, 2, 1, 0, 2]).is_some());
+    }
+
+    #[test]
+    fn try_destructure_view_rejects_dangling_rhs() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let field = pool.intern_str("value");
+        let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+        let span = Span::EMPTY;
+        let mut builder = TirBuilder::new(main, vec![], pool.void(), span);
+        let value = builder.int_const(1, pool.int(), span);
+        let rhs = builder.struct_lit(struct_ty, &[(0, value)], span);
+        let r = builder.destructure(rhs, &[(0, None, pool.int())], span);
+        let mut tir = builder.finish(&[r]);
+        let dangling = tir.instructions.len() as u32;
+        let range = match tir.inst(r).data {
+            TirData::Extra(range) => range,
+            _ => unreachable!(),
+        };
+        tir.extra[range.offset as usize] = dangling;
+
+        assert_eq!(tir.destructure_view(r).rhs.raw(), dangling);
+        assert!(tir.try_destructure_view(r).is_none());
+
+        let mut self_referential = tir.clone();
+        self_referential.extra[range.offset as usize] = r.raw();
+        assert!(self_referential.try_destructure_view(r).is_none());
     }
 }

@@ -222,7 +222,7 @@ impl<M: Module> Codegen<M> {
         (cases, otherwise)
     }
 
-    fn emit_tag_dispatch_select(
+    pub(super) fn emit_tag_dispatch_select(
         builder: &mut FunctionBuilder,
         case_count: usize,
         tag: Value,
@@ -253,9 +253,8 @@ impl<M: Module> Codegen<M> {
     /// reading the inactive variants' uninitialized padding fails the
     /// ASan/Valgrind suites. The discriminant is copied
     /// unconditionally, then a tag switch copies only the ACTIVE
-    /// variant's payload fields, reusing the struct per-field copy
-    /// (`emit_field_copy`) so str/bytes triples and nested aggregates
-    /// copy exactly like struct fields.
+    /// variant's payload fields through the shared aggregate work list,
+    /// so str/bytes triples and nested aggregates copy exactly like struct fields.
     pub(crate) fn emit_enum_copy(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,
@@ -284,43 +283,7 @@ impl<M: Module> Codegen<M> {
         ty: TypeId,
         deep: bool,
     ) -> Result<(), String> {
-        if ctx.pool.enum_view(ty).is_empty() {
-            return Ok(());
-        }
-        let tag = builder
-            .ins()
-            .load(types::I32, MemFlagsData::trusted(), src, 0);
-        builder.ins().store(MemFlagsData::trusted(), tag, dst, 0);
-        let variants: Vec<_> = ctx.pool.enum_view(ty).variants().collect();
-        let merge = builder.create_block();
-        let active: Vec<bool> = variants
-            .iter()
-            .map(|variant| !variant.fields.is_empty())
-            .collect();
-        let (cases, otherwise) =
-            Self::emit_tag_dispatch_select(builder, variants.len(), tag, merge, &active);
-        for (block, variant) in cases.iter().zip(&variants) {
-            if *block != merge {
-                builder.seal_block(*block);
-                builder.switch_to_block(*block);
-            }
-            for field in variant.fields {
-                if deep {
-                    Self::emit_field_deep_copy(builder, ctx, dst, src, field)?;
-                } else {
-                    Self::emit_field_copy(builder, ctx, dst, src, field)?;
-                }
-            }
-            if *block != merge {
-                builder.ins().jump(merge, &[]);
-            }
-        }
-        builder.seal_block(otherwise);
-        builder.switch_to_block(otherwise);
-        invalid_tag_trap(builder);
-        builder.seal_block(merge);
-        builder.switch_to_block(merge);
-        Ok(())
+        Self::emit_aggregate_copy(builder, ctx, dst, src, ty, deep, true)
     }
 
     /// Whole-enum destruction (M11): load the discriminant, switch,

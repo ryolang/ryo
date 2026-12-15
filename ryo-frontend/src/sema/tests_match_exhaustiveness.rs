@@ -470,6 +470,21 @@ fn error_set_redundant_arms_use_m12_warnings() {
     assert!(!any_code(&diags, DiagCode::NonExhaustiveMatch));
 }
 
+#[test]
+fn composite_error_set_missing_members_use_global_declaration_order() {
+    let src = "errors F:\n\tA\n\tB\nerrors G:\n\tA\n\tB\n\
+               fn inspect(value: (F | G)!int):\n\tvalue = value catch:\n\t\tF.A: 0\n";
+    let (_tirs, diags, _pool) = run_with_errors(src);
+    let diag = diags
+        .iter()
+        .find(|diag| diag.code == DiagCode::NonExhaustiveMatch)
+        .expect("missing composite members must be diagnosed");
+    let first = diag.message.find("F.B").expect("F.B must be listed");
+    let second = diag.message.find("G.A").expect("G.A must be listed");
+    let third = diag.message.find("G.B").expect("G.B must be listed");
+    assert!(first < second && second < third, "{diag:?}");
+}
+
 const QUALIFIED_IO_DECLARATIONS: &str =
     "errors IoError:\n\tEof\n\tReadFailed(str)\n\tInvalidUtf8(code: int, message: str)\n";
 

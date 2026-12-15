@@ -546,7 +546,8 @@ pub(super) fn analyze_resolved_error_construct(
             continue;
         }
         let actual = fcx.builder.ty_of(value);
-        if !skip && !sema.pool.compatible(actual, field.ty) {
+        let mismatched = !sema.pool.compatible(actual, field.ty);
+        if !skip && mismatched {
             sema.sink.emit(Diag::error(
                 sema.uir.span(value_ref),
                 DiagCode::TypeMismatch,
@@ -559,7 +560,12 @@ pub(super) fn analyze_resolved_error_construct(
                 ),
             ));
         }
-        by_index[index] = Some(value);
+        by_index[index] = Some(if mismatched {
+            fcx.builder
+                .unreachable(sema.pool.error_type(), sema.uir.span(value_ref))
+        } else {
+            value
+        });
     }
 
     let missing: Vec<_> = fields

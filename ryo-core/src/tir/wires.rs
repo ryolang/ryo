@@ -36,9 +36,6 @@ pub mod call_extra {
     use crate::tir::{ParamMode, TirRef};
     use crate::types::StringId;
 
-    const BUILTIN_CONTEXT: u32 = 0;
-    const BUILTIN_INDEX: u32 = u32::MAX - 1;
-
     pub struct CallView<'a> {
         pub callee: Option<DeclId>,
         pub name: StringId,
@@ -66,7 +63,8 @@ pub mod call_extra {
         args: &[TirRef],
         modes: &[ParamMode],
     ) -> ExtraRange {
-        encode_raw(extra, BUILTIN_CONTEXT, BUILTIN_INDEX, name, args, modes)
+        let (context, index) = DeclId::BUILTIN.raw_parts();
+        encode_raw(extra, context, index, name, args, modes)
     }
 
     fn encode_raw(
@@ -92,23 +90,50 @@ pub mod call_extra {
         }
     }
 
-    /// Decode a `Call` payload from its words.
-    pub fn decode<'a>(words: &'a [u32]) -> CallView<'a> {
-        let callee = if words[0] == BUILTIN_CONTEXT && words[1] == BUILTIN_INDEX {
+    pub fn try_decode(words: &[u32]) -> Option<CallView<'_>> {
+        let header = words.get(..4)?;
+        let argc = header[3] as usize;
+        let args_end = 4usize.checked_add(argc)?;
+        let end = args_end.checked_add(argc)?;
+        if words.len() != end
+            || words[4..args_end].contains(&0)
+            || words[args_end..end]
+                .iter()
+                .any(|&mode| ParamMode::from_u32(mode).is_none())
+        {
+            return None;
+        }
+        let (builtin_context, builtin_index) = DeclId::BUILTIN.raw_parts();
+        let callee = if header[0] == builtin_context && header[1] == builtin_index {
             None
         } else {
-            Some(DeclId::from_raw_parts(words[0], words[1]))
+            Some(DeclId::from_raw_parts(header[0], header[1]))
         };
-        let name = StringId::from_raw(words[2]);
-        let argc = words[3] as usize;
-        let args = ExtraList::new(&words[4..4 + argc]);
-        let modes = ExtraList::new(&words[4 + argc..4 + 2 * argc]);
-        CallView {
+        let name = StringId::from_raw(header[2]);
+        let args = ExtraList::new(&words[4..args_end]);
+        let modes = ExtraList::new(&words[args_end..end]);
+        Some(CallView {
             callee,
             name,
             args,
             modes,
+        })
+    }
+
+    /// Decode a `Call` payload from its words.
+    pub fn decode<'a>(words: &'a [u32]) -> CallView<'a> {
+        if let Some(&argc) = words.get(3) {
+            let argc = argc as usize;
+            if let Some(args_end) = 4usize.checked_add(argc)
+                && let Some(modes) = words.get(args_end..)
+            {
+                for &mode in modes {
+                    ParamMode::from_u32(mode)
+                        .unwrap_or_else(|| unreachable!("call_extra mode word {mode}"));
+                }
+            }
         }
+        try_decode(words).expect("malformed Call payload")
     }
 }
 
@@ -374,14 +399,32 @@ pub mod struct_lit_extra {
         }
     }
 
+    pub fn try_decode(words: &[u32]) -> Option<StructLitView<'_>> {
+        let (&ty, &count) = words.first().zip(words.get(1))?;
+        let end = 2usize.checked_add((count as usize).checked_mul(2)?)?;
+        if words.len() != end
+            || words[2..end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| pair[1] == 0)
+            || words[2..end]
+                .as_chunks::<2>()
+                .0
+                .windows(2)
+                .any(|pair| pair[0][0] >= pair[1][0])
+        {
+            return None;
+        }
+        Some(StructLitView {
+            ty: TypeId::from_raw(ty),
+            fields: &words[2..end],
+        })
+    }
+
     /// Decode a `StructLit` payload from its words.
     pub fn decode(words: &[u32]) -> StructLitView<'_> {
-        let ty = TypeId::from_raw(words[0]);
-        let n = words[1] as usize;
-        StructLitView {
-            ty,
-            fields: &words[2..2 + 2 * n],
-        }
+        try_decode(words).expect("malformed StructLit payload")
     }
 }
 

@@ -501,3 +501,19 @@ fn mixed_abi_modes_expand_consistently_at_multiple_calls() {
         "abcd47abcd93start_0123456789012345678901234567890123456789!efghijkl",
     );
 }
+
+#[test]
+fn struct_field_type_mismatch_preserves_source_diagnostic() {
+    let temp_dir = TempDir::new().expect("temp");
+    let src = "struct Point:\n\tx: int\n\nfn main():\n\tp = Point{x=true}\n\tprint(p.x)\n";
+    let test_file = create_test_file(temp_dir.path(), "struct_field_mismatch.ryo", src);
+    let output = run_ryo_command(&["run", "struct_field_mismatch.ryo"], &test_file)
+        .expect("run struct field mismatch");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("expected 'int', found 'bool'"), "{stderr}");
+    assert!(
+        !stderr.contains("internal compiler error") && !stderr.contains("incompatible artifacts"),
+        "{stderr}"
+    );
+}

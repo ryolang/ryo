@@ -346,6 +346,9 @@ fn emit_union_widening<M: Module>(
     builder.switch_to_block(cases[0]);
     store_union_tag(builder, dst, 0);
     if target_ok.ty != ctx.pool.void() {
+        if !super::abi::same_abi(ctx.pool, target_ok.ty, source_ok.ty) {
+            return Err("error union success type changed during coercion".into());
+        }
         emit_field_copy_at(builder, ctx, dst, src, target_ok, source_ok)?;
     }
     builder.ins().jump(merge, &[]);
@@ -434,7 +437,7 @@ fn emit_field_copy_at<M: Module>(
     target: StructField,
     source: StructField,
 ) -> Result<(), String> {
-    debug_assert_eq!(source.ty, target.ty);
+    debug_assert!(super::abi::same_abi(ctx.pool, source.ty, target.ty));
     let src_offset = i32::try_from(source.offset).expect("source field offset exceeds i32");
     let dst_offset = i32::try_from(target.offset).expect("target field offset exceeds i32");
     match ctx.pool.kind(source.ty) {

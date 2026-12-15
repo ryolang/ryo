@@ -757,10 +757,9 @@ fn analyze_struct_lit_with_skips(
         }
         let value = analyze_struct_field_value(sema, fcx, scope, value_ref, field.ty, context);
         let vty = fcx.builder.ty_of(value);
-        if !skip
-            && !super::errors::is_error_union(sema, field.ty)
-            && !sema.pool.compatible(vty, field.ty)
-        {
+        let mismatched =
+            !super::errors::is_error_union(sema, field.ty) && !sema.pool.compatible(vty, field.ty);
+        if !skip && mismatched {
             sema.sink.emit(Diag::error(
                 fspan,
                 DiagCode::TypeMismatch,
@@ -772,7 +771,11 @@ fn analyze_struct_lit_with_skips(
                 ),
             ));
         }
-        by_index[field.idx as usize] = Some(value);
+        by_index[field.idx as usize] = Some(if mismatched {
+            fcx.builder.unreachable(sema.pool.error_type(), fspan)
+        } else {
+            value
+        });
     }
     let missing: Vec<String> = sview
         .fields

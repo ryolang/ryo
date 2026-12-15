@@ -545,16 +545,20 @@ impl<'a> Sema<'a> {
     ) -> Self {
         let n = uir.func_bodies.len();
         let (body_map, declaration_ids, registration_error) =
-            match context.register_declarations(uir, pool) {
-                Ok(registration) => (Some(registration.body_map), registration.ids, None),
-                Err(error) => {
-                    let message = if matches!(error, DeclarationError::InvalidUir(_)) {
-                        error.to_string()
-                    } else {
-                        format!("declaration registration failed: {error}")
-                    };
-                    sink.emit(Diag::error(Span::EMPTY, DiagCode::InternalError, message));
-                    (None, DeclarationIds::default(), Some(error))
+            if let Some(error) = resolution::check_nominal_sources(uir, context, sink) {
+                (None, DeclarationIds::default(), Some(error))
+            } else {
+                match context.register_declarations(uir, pool) {
+                    Ok(registration) => (Some(registration.body_map), registration.ids, None),
+                    Err(error) => {
+                        let message = if matches!(error, DeclarationError::InvalidUir(_)) {
+                            error.to_string()
+                        } else {
+                            format!("declaration registration failed: {error}")
+                        };
+                        sink.emit(Diag::error(Span::EMPTY, DiagCode::InternalError, message));
+                        (None, DeclarationIds::default(), Some(error))
+                    }
                 }
             };
         let body_slots = declaration_ids
@@ -819,11 +823,17 @@ impl<'a> Sema<'a> {
         let signature = self.signatures[&decl].clone();
         let tir = analyze_function(self, decl, body, &signature);
 
-        self.results[index] = Some(tir);
-        if error_inference::is_inferred(self, decl) {
-            error_inference::finalize_inferred_function(self, decl);
+        if self.decl_state[index] != DeclState::Failed {
+            self.results[index] = Some(tir);
+            if error_inference::is_inferred(self, decl) {
+                error_inference::finalize_inferred_function(self, decl);
+            }
         }
-        self.decl_state[index] = DeclState::Resolved;
+        if self.decl_state[index] == DeclState::Failed {
+            self.results[index] = None;
+        } else {
+            self.decl_state[index] = DeclState::Resolved;
+        }
         #[cfg(test)]
         TEST_ACTIVE_BODY.with(|active| active.set(None));
     }

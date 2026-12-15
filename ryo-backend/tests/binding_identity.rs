@@ -86,7 +86,7 @@ fn take_value(value: {value: Single.A!int}) -> int:
 	return value.value catch:
 		Single.A(_): 0
 fn take_pair(value: (Single.A!int, int)) -> int:
-	return value.1
+	return unwrap(value.0) + value.1
 fn member_first() -> !int:
 	return match true:
 		true: member_union()
@@ -117,6 +117,12 @@ fn family_error_first(flag: bool) -> !int:
 fn unwrap_payload(value: Single.A!int) -> int:
 	return value catch:
 		Single.A(item): item
+fn alias_struct_success() -> Single!{value: Single!int}:
+	return {value = family_union()}
+fn forward_success() -> Single.A!{value: Single.A!int}:
+	return alias_struct_success()
+fn unwrap_success(value: Single.A!{value: Single.A!int}) -> Single.A!int:
+	return (try value).value
 errors Ordered:
 	Z(str)
 	A(int)
@@ -185,6 +191,10 @@ fn main():
 	print(int_to_str(unwrap_payload(member_error_first(false))) + "\n")
 	print(int_to_str(unwrap_payload(family_error_first(true))) + "\n")
 	print(int_to_str(unwrap_payload(family_error_first(false))) + "\n")
+	print(int_to_str(unwrap(unwrap_success(forward_success()))) + "\n")
+	mut inout_member = member_union()
+	overwrite_alias(&inout_member)
+	print(int_to_str(unwrap(inout_member)) + "\n")
 "#;
 
 type BindingArtifacts = (
@@ -707,6 +717,6 @@ fn error_family_widening_execution_matches_optimized_and_unoptimized() {
     assert_binding_execution_matrix(
         "error_family_widening_execution_matches_optimized_and_unoptimized",
         7,
-        "ok\nbad\ndone\n42\nbad\ndisk\nz\n7\n9\n9\n1\n2\n3\n2\n1\n2\n4\n7\n8\n8\n7\n",
+        "ok\nbad\ndone\n42\nbad\ndisk\nz\n7\n9\n9\n1\n2\n4\n2\n1\n2\n4\n7\n8\n8\n7\n1\n4\n",
     );
 }

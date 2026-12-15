@@ -114,37 +114,74 @@ struct NominalResolver<'a, 'b> {
     cycle_diagnostics: HashSet<(DeclId, usize, StringId, DeclId)>,
 }
 
-pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
-    if sema.uir.struct_decls.is_empty()
-        && sema.uir.enum_decls.is_empty()
-        && sema.uir.error_decls.is_empty()
-        && sema.uir.error_families.is_empty()
-    {
-        return true;
+pub(super) fn check_nominal_sources(
+    uir: &ryo_core::uir::Uir,
+    context: &ryo_core::compilation::CompilationContext,
+    sink: &mut ryo_core::diag::DiagSink,
+) -> Option<ryo_core::declaration::DeclarationError> {
+    let mut stale = None;
+    for body in &uir.func_bodies {
+        let span = body.span;
+        if span.source != ryo_core::source::SourceId::NONE
+            && let Err(error) = context.sources().require_current(span.source)
+        {
+            stale.get_or_insert(ryo_core::declaration::DeclarationError::InvalidSource(
+                error,
+            ));
+            sink.emit(Diag::error(
+                span,
+                DiagCode::InternalError,
+                format!("stale function declaration source: {error}"),
+            ));
+        }
     }
-    let spans = sema
-        .uir
+    if stale.is_some() {
+        return stale;
+    }
+    if uir.struct_decls.is_empty()
+        && uir.enum_decls.is_empty()
+        && uir.error_decls.is_empty()
+        && uir.error_families.is_empty()
+    {
+        return None;
+    }
+    let spans = uir
         .struct_decls
         .iter()
         .map(|decl| decl.span)
-        .chain(sema.uir.enum_decls.iter().map(|decl| decl.span))
-        .chain(sema.uir.error_decls.iter().map(|decl| decl.span))
-        .chain(sema.uir.error_families.iter().map(|decl| decl.span));
-    let mut stale = false;
+        .chain(uir.enum_decls.iter().map(|decl| decl.span))
+        .chain(uir.error_decls.iter().map(|decl| decl.span))
+        .chain(uir.error_families.iter().map(|decl| decl.span));
     for span in spans {
         if span.source != ryo_core::source::SourceId::NONE
-            && let Err(error) = sema.context.sources().require_current(span.source)
+            && let Err(error) = context.sources().require_current(span.source)
         {
-            stale = true;
-            sema.sink.emit(Diag::error(
+            stale.get_or_insert(ryo_core::declaration::DeclarationError::InvalidSource(
+                error,
+            ));
+            sink.emit(Diag::error(
                 span,
                 DiagCode::InternalError,
                 format!("stale nominal declaration source: {error}"),
             ));
         }
     }
-    if stale {
+    stale
+}
+
+pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
+    if sema.registration_error.is_some() {
         return false;
+    }
+    if check_nominal_sources(sema.uir, sema.context, sema.sink).is_some() {
+        return false;
+    }
+    if sema.uir.struct_decls.is_empty()
+        && sema.uir.enum_decls.is_empty()
+        && sema.uir.error_decls.is_empty()
+        && sema.uir.error_families.is_empty()
+    {
+        return true;
     }
     let mut resolver = NominalResolver::new(sema);
     resolver.declare_all();
@@ -1119,6 +1156,10 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn define_error_family(&mut self, index: usize, work: &mut Vec<DeclId>) -> Option<()> {
         let name = self.sema.uir.error_families[index].name;
         let decl_id = self.sema.declaration_ids.error_families[index];
+        if self.accepted_family_members[index].is_empty() {
+            self.set_state(decl_id, DefState::Failed);
+            return Some(());
+        }
         let mut defined = true;
         for member_index in 0..self.accepted_family_members[index].len() {
             let member = self.accepted_family_members[index][member_index];
@@ -1626,6 +1667,13 @@ impl Sema<'_> {
                     if expanded.iter().any(|&member| !self.type_has_layout(member)) {
                         failed = true;
                     }
+                    if single_error_set_input
+                        && matches!(self.pool.kind(ty), TypeKind::ErrorSet)
+                        && self.pool.nominal_declaration(ty).is_some()
+                    {
+                        family_error_set = Some(ty);
+                        continue;
+                    }
                     if let UirTypeExprKind::Name {
                         name,
                         is_view: false,
@@ -1641,12 +1689,6 @@ impl Sema<'_> {
                             revision: ty,
                             members: expanded.clone(),
                         });
-                    }
-                    if single_error_set_input
-                        && matches!(self.pool.kind(ty), TypeKind::ErrorSet)
-                        && self.pool.nominal_declaration(ty).is_some()
-                    {
-                        family_error_set = Some(ty);
                     }
                     members.extend(expanded);
                 }

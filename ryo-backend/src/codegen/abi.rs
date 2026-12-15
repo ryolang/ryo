@@ -125,13 +125,37 @@ impl<M: Module> Codegen<M> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAME_ABI_PAIR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_same_abi_pair_visits() {
+    SAME_ABI_PAIR_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn same_abi_pair_visits() -> usize {
+    SAME_ABI_PAIR_VISITS.with(|visits| visits.get())
+}
+
 pub(super) fn same_abi(pool: &InternPool, a: TypeId, b: TypeId) -> bool {
     use ryo_core::types::TypeKind;
+    if a == b {
+        return true;
+    }
     let mut pending = vec![(a, b)];
+    let mut visited = std::collections::HashSet::new();
     while let Some((a, b)) = pending.pop() {
         if a == b {
             continue;
         }
+        if !visited.insert((a, b)) {
+            continue;
+        }
+        #[cfg(test)]
+        SAME_ABI_PAIR_VISITS.with(|visits| visits.set(visits.get() + 1));
         match (pool.kind(a), pool.kind(b)) {
             (
                 TypeKind::DeclaredError | TypeKind::ErrorSet,
@@ -218,5 +242,85 @@ mod tests {
         }
 
         assert!(same_abi(&pool, a, b));
+    }
+
+    #[test]
+    fn equal_error_members_have_identical_layouts() {
+        fn assert_layout(pool: &InternPool, a: TypeId, b: TypeId) {
+            assert!(same_abi(pool, a, b));
+            assert_eq!(pool.size_align(a), pool.size_align(b));
+            let a_variants = pool.enum_view(a).variants().collect::<Vec<_>>();
+            let b_variants = pool.enum_view(b).variants().collect::<Vec<_>>();
+            assert_eq!(a_variants.len(), b_variants.len());
+            for (a, b) in a_variants.iter().zip(&b_variants) {
+                assert_eq!((a.name, a.kind, a.offset), (b.name, b.kind, b.offset));
+                assert_eq!(a.fields.len(), b.fields.len());
+                for (a, b) in a.fields.iter().zip(b.fields) {
+                    assert_eq!(
+                        (a.name, a.ty, a.offset, a.idx),
+                        (b.name, b.ty, b.offset, b.idx)
+                    );
+                }
+            }
+        }
+
+        let mut pool = InternPool::new();
+        let unit_name = pool.intern_str("A");
+        let unit = pool.declare_error(DeclId::synthetic(0), unit_name);
+        pool.define_error(
+            unit,
+            EnumVariantDef {
+                name: unit_name,
+                kind: VariantKind::Unit,
+                fields: vec![],
+            },
+        );
+        let payload_name = pool.intern_str("B");
+        let payload = pool.declare_error(DeclId::synthetic(1), payload_name);
+        let field = pool.intern_str("0");
+        pool.define_error(
+            payload,
+            EnumVariantDef {
+                name: payload_name,
+                kind: VariantKind::Tuple,
+                fields: vec![(field, pool.str_())],
+            },
+        );
+        let family = pool.error_family(DeclId::synthetic(10), &[unit, payload]);
+        let structural = pool.error_set(&[unit, payload]);
+        assert_layout(&pool, family, structural);
+
+        let singleton = pool.error_family(DeclId::synthetic(11), &[unit]);
+        assert_layout(&pool, singleton, unit);
+        let payload_singleton = pool.error_family(DeclId::synthetic(12), &[payload]);
+        assert_layout(&pool, payload_singleton, payload);
+        assert_layout(&pool, payload, payload_singleton);
+    }
+
+    #[test]
+    fn shared_alias_struct_abi_compares_each_pair_once() {
+        reset_same_abi_pair_visits();
+        let mut pool = InternPool::new();
+        let error_name = pool.intern_str("A");
+        let member = pool.declare_error(DeclId::synthetic(0), error_name);
+        pool.define_error(
+            member,
+            EnumVariantDef {
+                name: error_name,
+                kind: VariantKind::Unit,
+                fields: Vec::new(),
+            },
+        );
+        let family = pool.error_family(DeclId::synthetic(10), &[member]);
+        let name = pool.intern_str("value");
+        let mut a = family;
+        let mut b = member;
+        for _ in 0..24 {
+            a = pool.anon_struct(&[(name, a), (name, a)]);
+            b = pool.anon_struct(&[(name, b), (name, b)]);
+        }
+
+        assert!(same_abi(&pool, a, b));
+        assert_eq!(same_abi_pair_visits(), 25);
     }
 }

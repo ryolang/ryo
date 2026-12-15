@@ -108,20 +108,25 @@ coverage.
 `CompilationContext::register_declarations` registers functions, structs, enums, declared errors,
 and error families in one atomic batch before name resolution. A `DeclId` combines the context
 identity with a declaration-table index in the shared ID space. Registration keys include the
-declaration kind. Sourced keys add the source revision and per-kind UIR index; source-less keys add
-stable UIR identity and that index. Function IDs allocate first in UIR order, followed by nominal
-IDs in source order. Sema uses an explicit `DeclId -> current body slot` map rather than treating
-the context-global index as a body index.
+declaration kind. Sourced keys add the source revision and declaration span; source-less keys add
+stable UIR identity and the per-kind UIR index. Result arrays retain the current UIR slots when IDs
+replay from an earlier batch. Function IDs allocate first in UIR order, followed by nominal IDs in
+source order. Sema uses an explicit `DeclId -> current body slot` map rather than treating the
+context-global index as a body index.
 
 Registration validates pool identity, source handles, and error-family links before staging or
-capacity reservation. Declaration names, nominal fingerprints, and replay conflicts are checked
+capacity reservation. Function declaration spans must also be current, preventing stale mixed-source
+bodies from driving nominal mutation. Declaration names, nominal fingerprints, and replay conflicts are checked
 during staging. Validation completes before commit; a rejected batch rolls back its staged entries
 and consumes no IDs, although buffer capacities may remain larger. Canonical
 name bytes live in one table-owned arena with a range per declaration. Function replay compares
-kind, UIR index, name, and span; signature or body changes alone do not change its fingerprint.
+kind, name, and span; signature or body changes alone do not change its fingerprint.
 Nominal entries additionally carry a canonical metadata fingerprint over attributes, fields,
-variants, payload forms, family links, and type-expression structure. Names hash by text rather than
-pool-local `StringId` values. Changed nominal metadata for one registration key is a conflict even
+variants, payload forms, family member slots, and type-expression structure. Names hash by text rather than
+pool-local `StringId` values, and family fingerprints do not depend on per-run error positions.
+Each family fingerprint also includes its linked members' stable registration keys in member order.
+Replacing a member with another declaration conflicts; reordering the same sourced declarations replays.
+Changed nominal metadata for one registration key is a conflict even
 when its name and span match. Entries,
 fingerprints, name ranges, bytes, and mappings are staged until the whole batch validates. A conflict
 or invalid handle leaves entries and mappings unchanged and consumes no IDs; buffer capacities may
@@ -132,8 +137,8 @@ available for diagnostics. Duplicate spellings receive distinct IDs with the exi
 lookup and duplicate-definition diagnostic. `Utf8Error` uses a reserved intrinsic key and registers
 lazily on first resolution.
 
-`sema/resolution.rs` rejects UIR containing stale nominal declaration sources before changing
-resolver or layout state, so historical replay cannot displace current types. It then declares
+`sema/resolution.rs` rejects UIR containing stale nominal declaration sources before declaration
+registration, resolver state, or layout state, so historical replay cannot displace current types. It then declares
 nominal shells and resolves their fields and layouts with explicit pending/in-progress/defined/failed
 states keyed by `DeclId`. Resolver side tables map current nominal
 declaration IDs to dense local slots rather than allocating across the compilation's historical ID
@@ -157,10 +162,12 @@ dependency snapshots containing the declaration, exact family `TypeId` revision,
 members. Restoring earlier members therefore does not restore an older dependency snapshot.
 Backend publication validates those exact revisions and direct nominal types, rejecting retired or
 redefined families without invalidating member-specific or purely structural artifacts.
-`join_compatible` merges dependencies from compatible match arms using an explicit work stack, so
-arm order cannot drop family identity. Compatibility and backend ABI comparisons use explicit
-stacks as well. `inout` error-union arguments retain their original storage rather than
-value-coercing into temporaries.
+`join_compatible` merges dependencies from compatible match arms using an explicit work stack and
+caches completed type pairs. One family revision is enforced across the whole join, including
+unchanged nominal fields, so conflicts are rejected and arm order cannot drop family identity or
+repeat shared-subgraph work. Compatibility and backend ABI comparisons use explicit stacks with visited-pair tracking as
+well. `inout` error-union arguments retain their original storage rather than value-coercing into
+temporaries.
 Error-family member types are published only after member definition succeeds, and failed
 family lookups return the error sentinel rather than an empty error set. `Utf8Error` is laid out on
 first name resolution. Empty nominal programs
@@ -206,7 +213,11 @@ Typed bodies, Flow versions, and layout contexts carry process-local identities.
 records its `DeclId`. Sema-built TIR also records its producer pool identity, included in its
 representation stamp. `BuiltProgram` requires an exact producer-pool match from every body before
 constructing Flow. It also validates every call name's pool bounds and UTF-8 before Flow can
-resolve it, returning failures through the analysis error path. Unbound synthetic bodies are
+resolve it, returning failures through the analysis error path. Publication validates every tag's
+payload variant, text and byte-string handles, top-level roots, def-before-use edges, and tree shape.
+Literal, destructure, and match metadata is checked against resolved layouts. Ordinary field-bounds
+validation covers operand-reachable projections; unevaluated owner tokens retain their separate
+provenance checks. Unbound synthetic bodies are
 rejected there and remain usable only in low-level
 tests outside this transition. A direct user-call payload starts with the callee's
 context and local ID, then retains the compatibility name, argument count, arguments, and

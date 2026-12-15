@@ -10,10 +10,11 @@ pub(super) fn join_arm_types(
     for arm in arms {
         match arm.class {
             ArmClass::Value(ty) => {
-                match sema
-                    .pool
-                    .join_compatible(candidate.expect("value candidate exists"), ty)
-                {
+                let current = candidate.expect("value candidate exists");
+                if current == ty {
+                    continue;
+                }
+                match sema.pool.join_compatible(current, ty) {
                     Some(joined) => *candidate = Some(joined),
                     None => offenders.push((arm.span, ty)),
                 }

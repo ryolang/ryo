@@ -756,3 +756,19 @@ fn error_family_end_to_end_runs_aot() {
         ERROR_FAMILY_END_TO_END_OUTPUT,
     );
 }
+
+#[test]
+fn error_field_type_mismatch_preserves_source_diagnostic() {
+    let temp_dir = TempDir::new().expect("temp");
+    let src = "error Invalid(value: int)\nfn main():\n\terr = Invalid(value=true)\n\tprint(err)\n";
+    let test_file = create_test_file(temp_dir.path(), "error_field_mismatch.ryo", src);
+    let output = run_ryo_command(&["run", "error_field_mismatch.ryo"], &test_file)
+        .expect("run error field mismatch");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("expected 'int', found 'bool'"), "{stderr}");
+    assert!(
+        !stderr.contains("internal compiler error") && !stderr.contains("incompatible artifacts"),
+        "{stderr}"
+    );
+}

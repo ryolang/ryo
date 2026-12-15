@@ -17,7 +17,10 @@ use ryo_core::uir::{
 };
 use std::collections::HashMap;
 
+mod diagnostics;
 mod join;
+
+use diagnostics::emit_non_exhaustive;
 
 #[derive(Clone, Copy)]
 pub(crate) enum MatchMode {
@@ -935,108 +938,6 @@ fn warn_unreachable(sema: &mut Sema<'_>, arm: &MatchArmAnalysis, reason: &str) {
             arm.pattern_text,
         ),
     ));
-}
-
-/// E0129: coverage is incomplete and no `_:` arm exists. The message
-/// lists the missing variants by name in declaration order (bool: the
-/// missing `true`/`false`; int/str/anon: the kind name); the help note
-/// teaches the wildcard arm. Anchored on the match expression; enum
-/// scrutinees get a secondary underline on the scrutinee.
-fn emit_non_exhaustive(
-    sema: &mut Sema<'_>,
-    scrutinee_ty: ryo_core::types::TypeId,
-    coverage: &Coverage,
-    match_span: Span,
-    scrutinee_span: Span,
-) {
-    let mut diag = match coverage {
-        Coverage::Enum { bits, total } => {
-            let error_pattern = matches!(
-                sema.pool.kind(scrutinee_ty),
-                TypeKind::DeclaredError | TypeKind::ErrorSet
-            );
-            let variant_names: Vec<StringId> = if error_pattern {
-                sema.pool
-                    .error_set_view(scrutinee_ty)
-                    .members
-                    .into_iter()
-                    .map(|member| sema.pool.enum_view(member).name())
-                    .collect()
-            } else {
-                sema.pool
-                    .enum_view(scrutinee_ty)
-                    .variants()
-                    .map(|variant| variant.name)
-                    .collect()
-            };
-            let names: Vec<String> = bits
-                .missing(*total)
-                .into_iter()
-                .map(|i| format!("'{}'", sema.pool.str(variant_names[i])))
-                .collect();
-            let (noun, verb) = if names.len() == 1 {
-                ("variant", "is")
-            } else {
-                ("variants", "are")
-            };
-            let note = if error_pattern {
-                format!(
-                    "the scrutinee is error set '{}' here",
-                    sema.pool.display(scrutinee_ty)
-                )
-            } else {
-                let ename = sema.pool.str(sema.pool.enum_view(scrutinee_ty).name());
-                format!("the scrutinee is enum '{ename}' here")
-            };
-            Diag::error(
-                match_span,
-                DiagCode::NonExhaustiveMatch,
-                format!(
-                    "non-exhaustive match — {noun} {} {verb} not covered",
-                    names.join(", "),
-                ),
-            )
-            .with_note(Some(scrutinee_span), note)
-        }
-        Coverage::Bool(seen) => {
-            let mut names = Vec::new();
-            if seen & 1 == 0 {
-                names.push("'true'");
-            }
-            if seen & 2 == 0 {
-                names.push("'false'");
-            }
-            let verb = if names.len() == 1 { "is" } else { "are" };
-            Diag::error(
-                match_span,
-                DiagCode::NonExhaustiveMatch,
-                format!(
-                    "non-exhaustive match — {} {verb} not covered",
-                    names.join(", ")
-                ),
-            )
-        }
-        Coverage::Int(_) => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            "non-exhaustive match on 'int' — literal arms cannot cover every integer value",
-        ),
-        Coverage::Str(_) => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            "non-exhaustive match on 'str' — literal arms cannot cover every string value",
-        ),
-        Coverage::Struct => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            format!(
-                "non-exhaustive match on '{}' — struct patterns cannot cover every value",
-                sema.pool.display(scrutinee_ty),
-            ),
-        ),
-    };
-    diag = diag.with_help("add a `_:` arm");
-    sema.sink.emit(diag);
 }
 
 /// Source-faithful rendering of an arm's pattern for W0005's message.

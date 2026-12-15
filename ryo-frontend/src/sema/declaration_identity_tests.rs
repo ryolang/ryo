@@ -857,9 +857,21 @@ fn inferred_match_join_preserves_family_in_both_arm_orders() {
             expected_members,
             "{name}"
         );
-        let dependencies = pool.error_family_dependencies(error_set);
-        assert_eq!(dependencies.len(), 1, "{name}: {dependencies:?}");
-        assert_eq!(dependencies[0].declaration, family, "{name}");
-        assert_eq!(dependencies[0].revision, revision, "{name}");
+        assert_eq!(
+            pool.error_family_dependencies(error_set),
+            &[ryo_core::types::ErrorFamilyDependency {
+                declaration: family,
+                revision,
+                members: expected_members.clone(),
+            }],
+            "{name}"
+        );
     }
+
+    let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("joined match artifacts must analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("joined match artifacts must publish");
 }

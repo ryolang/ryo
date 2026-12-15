@@ -1,6 +1,12 @@
 use super::*;
 
 #[test]
+fn intern_pool_supports_read_only_shared_references() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<InternPool>();
+}
+
+#[test]
 fn float_primitive_has_stable_id() {
     let pool = InternPool::new();
     // Stability contract: `float` is at slot 4, `error` at 5.

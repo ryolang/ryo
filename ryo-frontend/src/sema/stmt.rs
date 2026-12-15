@@ -1470,7 +1470,7 @@ fn fail_destructure_registered(
     if recovery_plan.is_empty() {
         return fcx.builder.unreachable(value_ty, span);
     }
-    let recovery_value = fcx.builder.unreachable(value_ty, span);
+    let recovery_value = fcx.builder.unreachable(error_ty, span);
     for &(field_index, _, ty) in &recovery_plan {
         fcx.builder
             .field_access(recovery_value, field_index, ty, span);

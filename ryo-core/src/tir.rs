@@ -82,6 +82,10 @@ impl ExtraValue for TirRef {
         Self::from_raw(raw)
     }
 
+    fn try_from_extra(raw: u32) -> Option<Self> {
+        NonZeroU32::new(raw).map(Self)
+    }
+
     fn to_extra(self) -> u32 {
         self.raw()
     }
@@ -409,6 +413,10 @@ impl ExtraValue for ParamMode {
         Self::from_u32(raw).unwrap_or_else(|| {
             unreachable!("call_extra mode word {raw} not written by ParamMode::to_u32")
         })
+    }
+
+    fn try_from_extra(raw: u32) -> Option<Self> {
+        Self::from_u32(raw)
     }
 
     fn to_extra(self) -> u32 {

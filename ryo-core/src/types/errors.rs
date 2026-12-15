@@ -24,6 +24,21 @@ pub(super) struct ErrorSetKey {
     families: Vec<ErrorFamilyDependency>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOIN_PAIR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_join_pair_visits() {
+    JOIN_PAIR_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn join_pair_visits() -> usize {
+    JOIN_PAIR_VISITS.with(|visits| visits.get())
+}
+
 impl InternPool {
     fn push_error_item(&mut self, tag: Tag, data: u32) -> TypeId {
         let id = TypeId(
@@ -245,18 +260,38 @@ impl InternPool {
             .flatten()
     }
 
-    fn join_error_set(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+    fn record_family_revision(
+        family_revisions: &mut std::collections::HashMap<DeclId, TypeId>,
+        dependency: &ErrorFamilyDependency,
+    ) -> Option<()> {
+        if let Some(&revision) = family_revisions.get(&dependency.declaration) {
+            if revision != dependency.revision {
+                return None;
+            }
+        } else {
+            family_revisions.insert(dependency.declaration, dependency.revision);
+        }
+        Some(())
+    }
+
+    fn join_error_set(
+        &mut self,
+        a: TypeId,
+        b: TypeId,
+        family_revisions: &mut std::collections::HashMap<DeclId, TypeId>,
+    ) -> Option<TypeId> {
         let members = self.error_set_view(a).members;
         if members != self.error_set_view(b).members {
             return None;
         }
         let mut dependencies = self.error_family_dependencies(a).to_vec();
         dependencies.extend(self.direct_error_family_dependency(a));
-        let other = self.error_family_dependencies(b).to_vec();
-        for dependency in other
-            .into_iter()
-            .chain(self.direct_error_family_dependency(b))
-        {
+        let mut other = self.error_family_dependencies(b).to_vec();
+        other.extend(self.direct_error_family_dependency(b));
+        for dependency in dependencies.iter().chain(&other) {
+            Self::record_family_revision(family_revisions, dependency)?;
+        }
+        for dependency in other {
             if let Some(existing) = dependencies
                 .iter()
                 .find(|existing| existing.declaration == dependency.declaration)
@@ -276,65 +311,138 @@ impl InternPool {
     pub fn join_compatible(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
         enum Task {
             Enter(TypeId, TypeId),
-            FinishUnion,
-            FinishAnon(Vec<StringId>),
+            Inspect(TypeId),
+            FinishUnion(TypeId, TypeId),
+            FinishAnon(Vec<StringId>, TypeId, TypeId),
         }
 
+        if a == b {
+            return Some(a);
+        }
         let mut tasks = vec![Task::Enter(a, b)];
         let mut results = Vec::new();
+        let mut cache = std::collections::HashMap::new();
+        let mut inspected = std::collections::HashSet::new();
+        let mut family_revisions = std::collections::HashMap::new();
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Enter(a, b) => {
-                    if a == b || self.is_error(b) || self.is_never(b) {
+                    if let Some(&result) = cache.get(&(a, b)) {
+                        let ty = result?;
+                        results.push(ty);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    JOIN_PAIR_VISITS.with(|visits| visits.set(visits.get() + 1));
+                    if self.is_error(b) || self.is_never(b) {
+                        cache.insert((a, b), Some(a));
                         results.push(a);
                         continue;
                     }
                     if self.is_error(a) || self.is_never(a) {
+                        cache.insert((a, b), Some(b));
                         results.push(b);
+                        continue;
+                    }
+                    if a == b {
+                        cache.insert((a, b), Some(a));
+                        results.push(a);
+                        tasks.push(Task::Inspect(a));
                         continue;
                     }
                     match (self.kind(a), self.kind(b)) {
                         (
                             TypeKind::DeclaredError | TypeKind::ErrorSet,
                             TypeKind::DeclaredError | TypeKind::ErrorSet,
-                        ) => results.push(self.join_error_set(a, b)?),
+                        ) => {
+                            let result = self.join_error_set(a, b, &mut family_revisions);
+                            cache.insert((a, b), result);
+                            results.push(result?);
+                            tasks.push(Task::Inspect(a));
+                            tasks.push(Task::Inspect(b));
+                        }
                         (TypeKind::ErrorUnion, TypeKind::ErrorUnion) => {
-                            let a = self.error_union_view(a);
-                            let b = self.error_union_view(b);
-                            tasks.push(Task::FinishUnion);
-                            tasks.push(Task::Enter(a.error_set, b.error_set));
-                            tasks.push(Task::Enter(a.success, b.success));
+                            let a_view = self.error_union_view(a);
+                            let b_view = self.error_union_view(b);
+                            tasks.push(Task::FinishUnion(a, b));
+                            tasks.push(Task::Enter(a_view.error_set, b_view.error_set));
+                            tasks.push(Task::Enter(a_view.success, b_view.success));
                         }
                         (TypeKind::AnonStruct, TypeKind::AnonStruct) => {
-                            let a = self.struct_view(a);
-                            let b = self.struct_view(b);
-                            if a.fields.len() != b.fields.len()
-                                || a.fields
+                            let a_view = self.struct_view(a);
+                            let b_view = self.struct_view(b);
+                            if a_view.fields.len() != b_view.fields.len()
+                                || a_view
+                                    .fields
                                     .iter()
-                                    .zip(&b.fields)
+                                    .zip(&b_view.fields)
                                     .any(|(a, b)| a.name != b.name)
                             {
+                                cache.insert((a, b), None);
                                 return None;
                             }
                             tasks.push(Task::FinishAnon(
-                                a.fields.iter().map(|field| field.name).collect(),
+                                a_view.fields.iter().map(|field| field.name).collect(),
+                                a,
+                                b,
                             ));
-                            for (a, b) in a.fields.iter().zip(&b.fields).rev() {
+                            for (a, b) in a_view.fields.iter().zip(&b_view.fields).rev() {
                                 tasks.push(Task::Enter(a.ty, b.ty));
                             }
                         }
-                        _ => return None,
+                        _ => {
+                            cache.insert((a, b), None);
+                            return None;
+                        }
                     }
                 }
-                Task::FinishUnion => {
+                Task::Inspect(ty) => {
+                    if !inspected.insert(ty) {
+                        continue;
+                    }
+                    for dependency in self.error_family_dependencies(ty) {
+                        Self::record_family_revision(&mut family_revisions, dependency)?;
+                    }
+                    if let Some(dependency) = self.direct_error_family_dependency(ty) {
+                        Self::record_family_revision(&mut family_revisions, &dependency)?;
+                    }
+                    match self.kind(ty) {
+                        TypeKind::Struct if !self.is_defined_struct(ty) => {}
+                        TypeKind::Struct | TypeKind::AnonStruct => {
+                            for field in self.struct_view(ty).fields {
+                                tasks.push(Task::Inspect(field.ty));
+                            }
+                        }
+                        TypeKind::Enum | TypeKind::DeclaredError
+                            if !self.is_defined_nominal(ty) => {}
+                        TypeKind::Enum | TypeKind::DeclaredError | TypeKind::ErrorSet => {
+                            for variant in self.enum_view(ty).variants() {
+                                for field in variant.fields {
+                                    tasks.push(Task::Inspect(field.ty));
+                                }
+                            }
+                        }
+                        TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
+                            let view = self.error_union_view(ty);
+                            tasks.push(Task::Inspect(view.error_set));
+                            tasks.push(Task::Inspect(view.success));
+                        }
+                        _ => {}
+                    }
+                }
+                Task::FinishUnion(a, b) => {
                     let error_set = results.pop().expect("union error set resolved");
                     let success = results.pop().expect("union success resolved");
-                    results.push(self.error_union(error_set, success));
+                    let joined = self.error_union(error_set, success);
+                    cache.insert((a, b), Some(joined));
+                    results.push(joined);
                 }
-                Task::FinishAnon(names) => {
+                Task::FinishAnon(names, a, b) => {
                     let types = results.split_off(results.len() - names.len());
                     let fields = names.into_iter().zip(types).collect::<Vec<_>>();
-                    results.push(self.anon_struct(&fields));
+                    let joined = self.anon_struct(&fields);
+                    cache.insert((a, b), Some(joined));
+                    results.push(joined);
                 }
             }
         }
@@ -525,7 +633,12 @@ mod tests {
         let view = pool.error_union_view(inferred);
         assert_eq!(view.error_set, empty);
         assert_eq!(view.success, pool.int());
-        assert!(std::panic::catch_unwind(|| pool.size_align(inferred)).is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.size_align(inferred)
+            }))
+            .is_err()
+        );
 
         let void_union = pool.error_union(empty, pool.void());
         assert_eq!(pool.size_align(void_union), (4, 4));
@@ -535,6 +648,7 @@ mod tests {
 #[cfg(test)]
 mod identity_tests {
     use super::super::*;
+    use super::{join_pair_visits, reset_join_pair_visits};
     use crate::declaration::DeclId;
 
     fn unit_error(pool: &mut InternPool, decl: DeclId, name: &str) -> TypeId {
@@ -744,6 +858,132 @@ mod identity_tests {
     }
 
     #[test]
+    fn aggregate_join_rejects_cross_field_family_revision_conflicts() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let other_member = unit_error(&mut pool, DeclId::synthetic(1), "B");
+        let family = DeclId::synthetic(10);
+        let first_revision = pool.error_family(family, &[member]);
+        pool.error_family(family, &[member, other_member]);
+        let restored_revision = pool.error_family(family, &[member]);
+        assert_ne!(first_revision, restored_revision);
+
+        let left = pool.intern_str("left");
+        let right = pool.intern_str("right");
+        let a = pool.anon_struct(&[(left, first_revision), (right, member)]);
+        let b = pool.anon_struct(&[(left, member), (right, restored_revision)]);
+        assert_eq!(pool.join_compatible(a, b), None);
+
+        let equal_family = pool.anon_struct(&[(left, first_revision), (right, restored_revision)]);
+        assert_eq!(pool.join_compatible(a, equal_family), None);
+        assert_eq!(pool.join_compatible(a, a), Some(a));
+
+        let independent = pool.error_family(DeclId::synthetic(11), &[member]);
+        let independent = pool.anon_struct(&[(left, first_revision), (right, independent)]);
+        assert!(pool.join_compatible(a, independent).is_some());
+    }
+
+    #[test]
+    fn aggregate_join_checks_family_revisions_in_equal_nominal_fields() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let other_member = unit_error(&mut pool, DeclId::synthetic(1), "B");
+        let family = DeclId::synthetic(10);
+        let first_revision = pool.error_family(family, &[member]);
+        pool.error_family(family, &[member, other_member]);
+        let restored_revision = pool.error_family(family, &[member]);
+        assert_ne!(first_revision, restored_revision);
+
+        let value = pool.intern_str("value");
+        let struct_name = pool.intern_str("Holder");
+        let structure = pool.declare_struct(DeclId::synthetic(20), struct_name);
+        pool.define_struct(
+            structure,
+            struct_name,
+            &[(value, first_revision)],
+            StructFlags::default(),
+        );
+        let enum_name = pool.intern_str("HolderEnum");
+        let enumeration = pool.declare_enum(DeclId::synthetic(21), enum_name);
+        let variant_name = pool.intern_str("Some");
+        pool.define_enum(
+            enumeration,
+            enum_name,
+            &[EnumVariantDef {
+                name: variant_name,
+                kind: VariantKind::Tuple,
+                fields: vec![(value, first_revision)],
+            }],
+            StructFlags::default(),
+        );
+        let left = pool.intern_str("left");
+        let right = pool.intern_str("right");
+        for holder in [structure, enumeration] {
+            let a = pool.anon_struct(&[(left, holder), (right, member)]);
+            let b = pool.anon_struct(&[(left, holder), (right, restored_revision)]);
+            assert_eq!(pool.join_compatible(a, b), None);
+
+            let consistent = pool.anon_struct(&[(left, holder), (right, first_revision)]);
+            assert!(pool.join_compatible(a, consistent).is_some());
+        }
+    }
+
+    #[test]
+    fn aggregate_join_checks_family_revisions_in_equal_error_payloads() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let other_member = unit_error(&mut pool, DeclId::synthetic(1), "B");
+        let family = DeclId::synthetic(10);
+        let first_revision = pool.error_family(family, &[member]);
+        pool.error_family(family, &[member, other_member]);
+        let restored_revision = pool.error_family(family, &[member]);
+        assert_ne!(first_revision, restored_revision);
+
+        let value = pool.intern_str("value");
+        let error_name = pool.intern_str("Payload");
+        let payload_error = pool.declare_error(DeclId::synthetic(2), error_name);
+        pool.define_error(
+            payload_error,
+            EnumVariantDef {
+                name: error_name,
+                kind: VariantKind::Tuple,
+                fields: vec![(value, first_revision)],
+            },
+        );
+        let error_set = pool.error_set(&[payload_error, other_member]);
+        let left = pool.intern_str("left");
+        let right = pool.intern_str("right");
+        for holder in [payload_error, error_set] {
+            let a = pool.anon_struct(&[(left, holder), (right, member)]);
+            let b = pool.anon_struct(&[(left, holder), (right, restored_revision)]);
+            assert_eq!(pool.join_compatible(a, b), None);
+
+            let consistent = pool.anon_struct(&[(left, holder), (right, first_revision)]);
+            assert!(pool.join_compatible(a, consistent).is_some());
+        }
+    }
+
+    #[test]
+    fn aggregate_join_preserves_equal_nominal_child_ids() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let family = DeclId::synthetic(10);
+        let revision = pool.error_family(family, &[member]);
+        let left = pool.intern_str("left");
+        let right = pool.intern_str("right");
+        let a = pool.anon_struct(&[(left, revision), (right, member)]);
+        let b = pool.anon_struct(&[(left, revision), (right, revision)]);
+
+        let joined = pool
+            .join_compatible(a, b)
+            .expect("consistent family revisions");
+        let fields = &pool.struct_view(joined).fields;
+        assert_eq!(fields[0].ty, revision);
+        assert_eq!(pool.nominal_declaration(fields[0].ty), Some(family));
+        assert!(pool.compatible(fields[1].ty, revision));
+    }
+
+    #[test]
     fn deep_alias_struct_compatibility_uses_explicit_stack() {
         let mut pool = InternPool::new();
         let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
@@ -758,5 +998,41 @@ mod identity_tests {
 
         assert!(pool.compatible(a, b));
         assert!(pool.join_compatible(a, b).is_some());
+    }
+
+    #[test]
+    fn shared_alias_struct_compatibility_compares_each_pair_once() {
+        reset_compatible_pair_visits();
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let family = pool.error_family(DeclId::synthetic(10), &[member]);
+        let name = pool.intern_str("value");
+        let mut a = family;
+        let mut b = member;
+        for _ in 0..24 {
+            a = pool.anon_struct(&[(name, a), (name, a)]);
+            b = pool.anon_struct(&[(name, b), (name, b)]);
+        }
+
+        assert!(pool.compatible(a, b));
+        assert_eq!(compatible_pair_visits(), 25);
+    }
+
+    #[test]
+    fn shared_alias_struct_join_reuses_completed_pairs() {
+        reset_join_pair_visits();
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let family = pool.error_family(DeclId::synthetic(10), &[member]);
+        let name = pool.intern_str("value");
+        let mut a = family;
+        let mut b = member;
+        for _ in 0..24 {
+            a = pool.anon_struct(&[(name, a), (name, a)]);
+            b = pool.anon_struct(&[(name, b), (name, b)]);
+        }
+
+        assert!(pool.join_compatible(a, b).is_some());
+        assert_eq!(join_pair_visits(), 25);
     }
 }
