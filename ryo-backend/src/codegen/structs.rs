@@ -378,7 +378,7 @@ impl<M: Module> Codegen<M> {
         })
     }
 
-    fn emit_fat_deep_copy(
+    pub(crate) fn emit_fat_deep_copy(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,
         field_addr: Value,

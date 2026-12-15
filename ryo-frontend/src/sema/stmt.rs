@@ -198,6 +198,7 @@ fn analyze_stmt_with_context_inner(
                             sema.pool.display(actual),
                         ),
                     ));
+                    val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
                 }
             } else if !sema.pool.compatible(actual, fcx.return_type) {
                 sema.sink.emit(with_struct_shape_notes(
@@ -214,6 +215,7 @@ fn analyze_stmt_with_context_inner(
                     fcx.return_type,
                     actual,
                 ));
+                val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
             }
             fcx.builder
                 .unary(TirTag::Return, sema.pool.void(), val_tir, span)

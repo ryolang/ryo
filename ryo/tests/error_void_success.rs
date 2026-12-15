@@ -148,3 +148,55 @@ fn try_void_success_without_catch_runs_aot() {
         "try ok\n",
     );
 }
+
+const ASSERT_VOID_SUCCESS: &str = r#"error A
+fn check() -> A!void:
+	return assert(true, "ok")
+fn main():
+	check() catch:
+		A: print("unexpected\n")
+	print("assert ok\n")
+"#;
+
+#[test]
+fn assert_void_success_runs_jit() {
+    assert_ryo_output(
+        "assert_void_success_jit.ryo",
+        ASSERT_VOID_SUCCESS,
+        "assert ok\n",
+    );
+}
+
+#[test]
+fn assert_void_success_runs_aot() {
+    assert_aot_output(
+        "assert_void_success_aot",
+        ASSERT_VOID_SUCCESS,
+        "assert ok\n",
+    );
+}
+
+const ASSERT_VOID_MATCH_ARM: &str = r#"fn main():
+	match true:
+		true: assert(true, "ok")
+		false: print("unexpected\n")
+	print("assert match arm ok\n")
+"#;
+
+#[test]
+fn assert_void_match_arm_runs_jit() {
+    assert_ryo_output(
+        "assert_void_match_arm_jit.ryo",
+        ASSERT_VOID_MATCH_ARM,
+        "assert match arm ok\n",
+    );
+}
+
+#[test]
+fn assert_void_match_arm_runs_aot() {
+    assert_aot_output(
+        "assert_void_match_arm_aot",
+        ASSERT_VOID_MATCH_ARM,
+        "assert match arm ok\n",
+    );
+}

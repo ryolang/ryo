@@ -238,6 +238,28 @@ fn require_current_nominal_types(
     pending.extend(tir.params.iter().map(|param| param.ty));
     pending.extend(tir.bindings().iter().map(|binding| binding.ty));
     pending.extend(tir.instructions.iter().skip(1).map(|inst| inst.ty));
+    for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
+        let r = ryo_core::tir::TirRef::from_raw(
+            u32::try_from(index).expect("TIR instruction index exceeds u32"),
+        );
+        match inst.tag {
+            ryo_core::tir::TirTag::Match => {
+                let view = tir
+                    .try_match_view(r)
+                    .expect("backend transition requires validated match payloads");
+                for arm in view.arms() {
+                    pending.extend(arm.bindings().map(|binding| binding.ty));
+                }
+            }
+            ryo_core::tir::TirTag::Destructure => {
+                let view = tir
+                    .try_destructure_view(r)
+                    .expect("backend transition requires validated destructure payloads");
+                pending.extend(view.fields.iter().map(|field| field.ty));
+            }
+            _ => {}
+        }
+    }
     while let Some(ty) = pending.pop() {
         if !visited.insert(ty) {
             continue;
@@ -470,13 +492,20 @@ mod tests {
         callee: DeclId,
         call_name: &str,
     ) -> Tir {
+        let is_print = call_name == "print";
         let name = pool.intern_str("main");
         let call_name = pool.intern_str(call_name);
         let span = declaration_span(context, body_decl);
         let mut builder = TirBuilder::new(name, vec![], pool.void(), span)
             .with_decl(body_decl)
             .with_layout_context(pool);
-        let call = builder.call(callee, call_name, &[], &[], pool.void(), span);
+        let (args, modes) = if is_print {
+            let arg = builder.str_const(pool.intern_str("fixture"), pool.str_(), span);
+            (vec![arg], vec![ryo_core::tir::ParamMode::Borrow])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let call = builder.call(callee, call_name, &args, &modes, pool.void(), span);
         let statement = builder.unary(TirTag::ExprStmt, pool.void(), call, span);
         let end = builder.return_void(pool.void(), span);
         builder.finish(&[statement, end])
@@ -1878,45 +1907,6 @@ mod tests {
             error.contains("nominal declaration kind mismatch"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn backend_rejects_non_error_set_family_mapping_without_panicking() {
-        let mut pool = InternPool::new();
-        let mut context = CompilationContext::new();
-        let source = context.register_source(std::path::PathBuf::from("family.ryo"), "F".into());
-        let span = ryo_core::span::Span::in_source(source, 0, 1);
-        let name = pool.intern_str("F");
-        let mut builder = ryo_core::uir::UirBuilder::new();
-        builder.add_error_family_decl(ryo_core::uir::UirErrorFamilyDecl {
-            name,
-            name_span: span,
-            member_names: Vec::new(),
-            members: Vec::new(),
-            visibility: ryo_core::ast::DeclVisibility::Module,
-            span,
-            source_index: 0,
-        });
-        let uir = builder.finish().with_layout_context(&pool);
-        let family = context
-            .register_declarations(&uir, &pool)
-            .unwrap()
-            .ids
-            .error_families[0];
-        let revision = pool.declare_struct(family, name);
-        let error_set = pool.error_set_with_dependencies(
-            &[],
-            vec![ryo_core::types::ErrorFamilyDependency {
-                declaration: family,
-                revision,
-                members: Vec::new(),
-            }],
-        );
-
-        let error = require_current_error_family_dependencies(&context, &pool, error_set)
-            .expect_err("a struct mapping must not be decoded as an error set");
-
-        assert!(error.contains("family revision"), "{error}");
     }
 
     #[test]

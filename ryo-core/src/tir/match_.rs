@@ -548,6 +548,16 @@ fn validate_match_arm(slice: &[u32], instruction_count: usize) -> Option<()> {
     if bindings_end > slice.len() {
         return None;
     }
+    let bindings = &slice[pos + match_extra::BINDINGS..bindings_end];
+    let (bindings, _) = bindings.as_chunks::<{ match_extra::BINDING_LEN }>();
+    for (index, binding) in bindings.iter().enumerate() {
+        if bindings[..index]
+            .iter()
+            .any(|previous| previous[0] == binding[0])
+        {
+            return None;
+        }
+    }
     pos = bindings_end;
     let guard_count = *slice.get(pos + match_extra::GUARD_COUNT)? as usize;
     let mut guards_end = pos.checked_add(1)?;
@@ -1440,6 +1450,88 @@ mod validation_tests {
         });
         tir.spans.push(sp());
         tir.extra[12] = later.raw();
+        assert!(tir.try_match_view(matched).is_none());
+    }
+
+    #[test]
+    fn try_match_view_rejects_duplicate_field_bindings_per_arm() {
+        let mut pool = InternPool::new();
+        let int = pool.int();
+        let main = pool.intern_str("main");
+        let first_name = pool.intern_str("first");
+        let second_name = pool.intern_str("second");
+        let field = pool.intern_str("value");
+        let other = pool.intern_str("other");
+        let struct_ty = pool.anon_struct(&[(field, int), (other, int)]);
+        let mut builder = TirBuilder::new(main, vec![], int, sp());
+        let first = builder.register_binding(crate::tir::BindingInfo::new(
+            first_name,
+            int,
+            crate::tir::BindingKind::Local {
+                mutable: false,
+                borrowed: false,
+            },
+            crate::tir::ScopeId::from_index(0),
+            sp(),
+        ));
+        let second = builder.register_binding(crate::tir::BindingInfo::new(
+            second_name,
+            int,
+            crate::tir::BindingKind::Local {
+                mutable: false,
+                borrowed: false,
+            },
+            crate::tir::ScopeId::from_index(0),
+            sp(),
+        ));
+        let value = builder.int_const(1, int, sp());
+        let other_value = builder.int_const(2, int, sp());
+        let scrutinee = builder.struct_lit(struct_ty, &[(0, value), (1, other_value)], sp());
+        let first_body = builder.int_const(3, int, sp());
+        let second_body = builder.int_const(4, int, sp());
+        let matched = builder.match_expr(
+            scrutinee,
+            int,
+            &[
+                TypedMatchArm {
+                    span: sp(),
+                    discriminant: Discriminant::Wildcard,
+                    bindings: &[
+                        MatchBinding {
+                            field_index: 0,
+                            id: first,
+                            ty: int,
+                        },
+                        MatchBinding {
+                            field_index: 1,
+                            id: second,
+                            ty: int,
+                        },
+                    ],
+                    guards: &[],
+                    body: TypedMatchBody::Expr(first_body),
+                },
+                TypedMatchArm {
+                    span: sp(),
+                    discriminant: Discriminant::Wildcard,
+                    bindings: &[MatchBinding {
+                        field_index: 0,
+                        id: first,
+                        ty: int,
+                    }],
+                    guards: &[],
+                    body: TypedMatchBody::Expr(second_body),
+                },
+            ],
+            sp(),
+        );
+        let mut tir = builder.finish(&[matched]);
+        assert!(tir.try_match_view(matched).is_some());
+        let TirData::Extra(range) = tir.instructions[matched.index()].data else {
+            unreachable!()
+        };
+        tir.extra[range.offset as usize + match_extra::ARMS_START + 10] = 0;
+
         assert!(tir.try_match_view(matched).is_none());
     }
 

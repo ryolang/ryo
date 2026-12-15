@@ -1103,9 +1103,16 @@ impl InternPool {
             data: u32::MAX,
         });
         self.record_nominal_declaration(fresh, decl);
-        let previous = self.nominal_types.insert(decl, fresh);
-        debug_assert_eq!(previous, Some(id));
         fresh
+    }
+
+    fn publish_nominal_type(&mut self, id: TypeId) {
+        let decl = self
+            .nominal_declaration(id)
+            .expect("nominal layout publication requires a declaration");
+        debug_assert!(self.is_defined_nominal(id));
+        let previous = self.nominal_types.insert(decl, id);
+        debug_assert!(previous.is_some());
     }
 
     /// Install or revise a declared struct's field list, computed layout
@@ -1184,6 +1191,7 @@ impl InternPool {
             self.extra.push(*field_offset);
         }
         self.items[id.0 as usize].data = data;
+        self.publish_nominal_type(id);
         id
     }
 
@@ -1396,6 +1404,9 @@ impl InternPool {
             }
         }
         self.items[id.0 as usize].data = data;
+        if matches!(item.tag, Tag::Enum | Tag::DeclaredError) {
+            self.publish_nominal_type(id);
+        }
         id
     }
 

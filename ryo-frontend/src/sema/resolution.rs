@@ -173,9 +173,6 @@ pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
     if sema.registration_error.is_some() {
         return false;
     }
-    if check_nominal_sources(sema.uir, sema.context, sema.sink).is_some() {
-        return false;
-    }
     if sema.uir.struct_decls.is_empty()
         && sema.uir.enum_decls.is_empty()
         && sema.uir.error_decls.is_empty()

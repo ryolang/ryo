@@ -596,12 +596,10 @@ impl Tir {
                     self.bindings.require(self.for_range_view(r).id)?;
                 }
                 TirTag::Destructure => {
-                    for id in self
-                        .destructure_view(r)
-                        .fields
-                        .iter()
-                        .filter_map(|f| f.bind)
-                    {
+                    let view = self.try_destructure_view(r).ok_or_else(|| {
+                        format!("malformed destructure payload at instruction {index}")
+                    })?;
+                    for id in view.fields.iter().filter_map(|f| f.bind) {
                         self.bindings.require(id)?;
                     }
                 }

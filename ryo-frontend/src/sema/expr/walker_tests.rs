@@ -1137,6 +1137,25 @@ fn main():
 }
 
 #[test]
+fn view_field_diagnostics_match_at_every_depth_limit() {
+    let src = r#"error E
+fn take(value: {value: E!int}):
+	return
+fn main():
+	text = "fixture"
+	take({value=text[:]})
+"#;
+    let baseline = snapshot(run_differential(src));
+    for limit in [0, 1, 64] {
+        assert_eq!(
+            snapshot(run_differential_with_expr_limit(src, limit)),
+            baseline,
+            "view-field diagnostics differed at expression depth limit {limit}"
+        );
+    }
+}
+
+#[test]
 fn shallow_analysis_does_not_start_allocating_machine() {
     let src = DeepExpr::program("1+2*3-4".to_string());
     super::walker::reset_machine_call_count();

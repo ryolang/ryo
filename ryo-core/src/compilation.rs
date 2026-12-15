@@ -64,6 +64,8 @@ impl CompilationContext {
             .map_err(DeclarationError::InvalidUir)?;
         uir.require_layout(pool)
             .map_err(|_| DeclarationError::InvalidLayout)?;
+        uir.require_valid_type_expr_names(pool)
+            .map_err(DeclarationError::InvalidUir)?;
         let spans = uir
             .func_bodies
             .iter()

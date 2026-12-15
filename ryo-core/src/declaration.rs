@@ -736,6 +736,9 @@ impl DeclarationTable {
         pool: &InternPool,
     ) -> Result<DeclarationIds, DeclarationError> {
         let linked_errors = linked_error_declarations(uir, pool)?;
+        for (index, body) in uir.func_bodies.iter().enumerate() {
+            valid_name(pool, body.name, DeclarationKind::Function, index)?;
+        }
         let nominal_count = uir.struct_decls.len()
             + uir.enum_decls.len()
             + uir.error_decls.len()
@@ -779,6 +782,23 @@ impl DeclarationTable {
                     .filter(|&(index, decl)| is_new(DeclarationKind::ErrorFamily, index, decl.span))
                     .count()
         };
+        let mut order = Vec::with_capacity(nominal_count);
+        for (index, decl) in uir.struct_decls.iter().enumerate() {
+            order.push((decl.source_index, DeclarationKind::Struct, index));
+        }
+        for (index, decl) in uir.enum_decls.iter().enumerate() {
+            order.push((decl.source_index, DeclarationKind::Enum, index));
+        }
+        for (index, decl) in uir.error_families.iter().enumerate() {
+            order.push((decl.source_index, DeclarationKind::ErrorFamily, index));
+        }
+        for (index, decl) in uir.error_decls.iter().enumerate() {
+            order.push((decl.source_index, DeclarationKind::Error, index));
+        }
+        order.sort_by_key(|&(source_index, _, _)| source_index);
+        for &(_, kind, index) in &order {
+            valid_name(pool, name_id_for_kind(uir, kind, index), kind, index)?;
+        }
         self.declarations.reserve(new_declaration_count);
         self.names.reserve(new_declaration_count);
         self.name_bytes
@@ -808,20 +828,6 @@ impl DeclarationTable {
                 ids.functions[index] = id;
             }
 
-            let mut order = Vec::with_capacity(nominal_count);
-            for (index, decl) in uir.struct_decls.iter().enumerate() {
-                order.push((decl.source_index, DeclarationKind::Struct, index));
-            }
-            for (index, decl) in uir.enum_decls.iter().enumerate() {
-                order.push((decl.source_index, DeclarationKind::Enum, index));
-            }
-            for (index, decl) in uir.error_families.iter().enumerate() {
-                order.push((decl.source_index, DeclarationKind::ErrorFamily, index));
-            }
-            for (index, decl) in uir.error_decls.iter().enumerate() {
-                order.push((decl.source_index, DeclarationKind::Error, index));
-            }
-            order.sort_by_key(|&(source_index, _, _)| source_index);
             let mut cache = None;
             for (_, kind, index) in order {
                 let (name, span) = match kind {
@@ -1194,6 +1200,12 @@ mod tests {
             .register_functions(&uir, &pool)
             .expect_err("a non-UTF-8 declaration name must be rejected");
         assert!(error.to_string().contains("declaration name"));
+        let table = context.declarations();
+        assert!(table.is_empty());
+        assert_eq!(table.declarations.capacity(), 0);
+        assert_eq!(table.names.capacity(), 0);
+        assert_eq!(table.name_bytes.capacity(), 0);
+        assert_eq!(table.by_registration_key.capacity(), 0);
 
         uir.func_bodies[0].name = pool.intern_str("main");
         let ids = register_functions(&mut context, &uir, &pool).unwrap();
@@ -1678,9 +1690,7 @@ mod tests {
         let uir = nominal_uir(&mut pool, source, false);
         context.register_declarations(&uir, &pool).unwrap();
         context.register_declarations(&uir, &pool).unwrap();
-        let error_source = context.register_source(PathBuf::from("error.ryo"), "error".into());
         let mut mutated = uir.clone();
-        mutated.error_decls[0].span = Span::in_source(error_source, 0, 1);
         mutated.error_families[0].member_names[0] = pool.intern_str("Other");
         mutated.error_families[0].members[0] = pool.intern_str("Family.Other");
         mutated.error_decls[0].name = pool.intern_str("Family.Other");

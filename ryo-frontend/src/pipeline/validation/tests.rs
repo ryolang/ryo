@@ -55,6 +55,139 @@ fn rejects_out_of_range_struct_field_projection() {
 }
 
 #[test]
+fn rejects_loop_instructions_as_value_operands() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = builder(&mut pool);
+    let cond = builder.bool_const(true, pool.bool_(), span);
+    let body = builder.push_typed(TirTag::Break, TirData::None, pool.void(), span);
+    let loop_ = builder.while_loop(cond, &[body], pool.void(), span);
+    let end = builder.unary(TirTag::Return, pool.void(), loop_, span);
+    let tir = builder.finish(&[end]);
+
+    reject(tir, &pool, "statement-only instruction");
+}
+
+#[test]
+fn accepts_if_statement_as_assert_operand() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = builder(&mut pool);
+    let cond = builder.bool_const(true, pool.bool_(), span);
+    let if_ = builder.if_stmt(cond, &[], &[], None, pool.void(), span);
+    let statement = builder.unary(TirTag::ExprStmt, pool.void(), if_, span);
+    let tir = builder.finish(&[statement]);
+
+    assert!(
+        BuiltProgram::build(vec![tir], &pool)
+            .analysis_ready(&pool)
+            .is_ok()
+    );
+}
+
+#[test]
+fn accepts_if_statement_as_void_error_union_success() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let error_name = pool.intern_str("Failure");
+    let failure = pool.declare_error(DeclId::synthetic(40), error_name);
+    pool.define_error(
+        failure,
+        ryo_core::types::EnumVariantDef {
+            name: error_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let target = pool.error_union(failure, pool.void());
+    let name = pool.intern_str("main");
+    let mut builder = TirBuilder::new(name, vec![], target, span)
+        .with_decl(DeclId::synthetic(0))
+        .with_layout_context(&pool);
+    let cond = builder.bool_const(true, pool.bool_(), span);
+    let assertion = builder.if_stmt(cond, &[], &[], None, pool.void(), span);
+    let success = builder.error_union_coerce(assertion, target, span);
+    let end = builder.unary(TirTag::Return, target, success, span);
+    let tir = builder.finish(&[end]);
+
+    assert!(
+        BuiltProgram::build(vec![tir], &pool)
+            .analysis_ready(&pool)
+            .is_ok()
+    );
+}
+
+#[test]
+fn accepts_if_statement_in_void_match_arm() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let mut match_builder = builder(&mut pool);
+    let scrutinee = match_builder.bool_const(true, pool.bool_(), span);
+    let condition = match_builder.bool_const(true, pool.bool_(), span);
+    let assertion = match_builder.if_stmt(condition, &[], &[], None, pool.void(), span);
+    let matched = match_builder.match_expr(
+        scrutinee,
+        pool.void(),
+        &[TypedMatchArm {
+            span,
+            discriminant: Discriminant::Bool(true),
+            bindings: &[],
+            guards: &[],
+            body: TypedMatchBody::Expr(assertion),
+        }],
+        span,
+    );
+    let statement = match_builder.unary(TirTag::ExprStmt, pool.void(), matched, span);
+    let match_tir = match_builder.finish(&[statement]);
+    assert!(
+        BuiltProgram::build(vec![match_tir], &pool)
+            .analysis_ready(&pool)
+            .is_ok()
+    );
+}
+
+#[test]
+fn rejects_if_statement_as_match_scrutinee() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = builder(&mut pool);
+    let condition = builder.bool_const(true, pool.bool_(), span);
+    let assertion = builder.if_stmt(condition, &[], &[], None, pool.void(), span);
+    let body = builder.return_void(pool.void(), span);
+    let matched = builder.match_expr(
+        assertion,
+        pool.void(),
+        &[TypedMatchArm {
+            span,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: TypedMatchBody::Stmts(&[body]),
+        }],
+        span,
+    );
+    let statement = builder.unary(TirTag::ExprStmt, pool.void(), matched, span);
+    let tir = builder.finish(&[statement]);
+
+    reject(tir, &pool, "statement-only instruction");
+}
+
+#[test]
+fn rejects_if_statement_as_value_operand() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = builder(&mut pool);
+    let cond = builder.bool_const(true, pool.bool_(), span);
+    let if_ = builder.if_stmt(cond, &[], &[], None, pool.void(), span);
+    let value = builder.int_const(1, pool.int(), span);
+    let sum = builder.binary(TirTag::IAdd, pool.int(), if_, value, span);
+    let statement = builder.unary(TirTag::ExprStmt, pool.void(), sum, span);
+    let tir = builder.finish(&[statement]);
+
+    reject(tir, &pool, "statement-only instruction");
+}
+
+#[test]
 fn rejects_shared_instruction_references() {
     let mut pool = InternPool::new();
     let span = ryo_core::span::Span::EMPTY;
@@ -110,6 +243,65 @@ fn accepts_distinct_reads_of_one_binding() {
             .analysis_ready(&pool)
             .is_ok()
     );
+}
+
+#[test]
+fn validates_runtime_call_arity() {
+    let cases = [
+        ("print", 0),
+        ("process_exit", 0),
+        ("io_eprint", 0),
+        ("process_argc", 1),
+        ("process_argv", 0),
+        ("process_env", 0),
+        ("io_read_line", 1),
+        ("int_to_str", 0),
+        ("float_to_str", 0),
+        ("bool_to_str", 0),
+        ("str_push", 0),
+        ("bytes_push", 0),
+        ("__ryo_panic", 1),
+        ("__ryo_str_from_view", 0),
+        ("__ryo_bytes_repr", 0),
+        ("__ryo_bytes_from_view", 0),
+        ("__ryo_bytes_to_str", 0),
+        ("__ryo_str_to_bytes", 0),
+    ];
+    for (name, supplied) in cases {
+        let mut pool = InternPool::new();
+        let span = ryo_core::span::Span::EMPTY;
+        let name = pool.intern_str(name);
+        let mut builder = builder(&mut pool);
+        let args = (0..supplied)
+            .map(|_| builder.int_const(1, pool.int(), span))
+            .collect::<Vec<_>>();
+        let modes = vec![ryo_core::tir::ParamMode::Borrow; supplied];
+        let call = builder.builtin_call(name, &args, &modes, pool.void(), span);
+        let statement = builder.unary(TirTag::ExprStmt, pool.void(), call, span);
+        let tir = builder.finish(&[statement]);
+        reject(tir, &pool, "runtime call arity mismatch");
+    }
+
+    for name in ["process_argc", "io_read_line"] {
+        let mut pool = InternPool::new();
+        let span = ryo_core::span::Span::EMPTY;
+        let name = pool.intern_str(name);
+        let mut builder = builder(&mut pool);
+        let result = if pool.str(name) == "process_argc" {
+            pool.int()
+        } else {
+            pool.str_()
+        };
+        let call = builder.builtin_call(name, &[], &[], result, span);
+        let statement = builder.unary(TirTag::ExprStmt, pool.void(), call, span);
+        let tir = builder.finish(&[statement]);
+        assert!(
+            BuiltProgram::build(vec![tir], &pool)
+                .analysis_ready(&pool)
+                .is_ok(),
+            "zero-argument runtime callee must remain valid"
+        );
+    }
 }
 
 #[test]
@@ -191,6 +383,43 @@ fn rejects_invalid_string_handles_in_match_patterns() {
     for tir in [discriminant_tir, guard_tir] {
         reject(tir, &pool, "string handle");
     }
+}
+
+#[test]
+fn rejects_mismatched_instruction_and_span_counts() {
+    let mut pool = InternPool::new();
+    let tir = builder(&mut pool).finish(&[]);
+    assert!(
+        BuiltProgram::build(vec![tir.clone()], &pool)
+            .analysis_ready(&pool)
+            .is_ok()
+    );
+    let mut missing_span = tir.clone();
+    missing_span.spans.pop();
+    let mut extra_span = tir;
+    extra_span.spans.push(ryo_core::span::Span::EMPTY);
+
+    reject(missing_span, &pool, "span count");
+    reject(extra_span, &pool, "span count");
+}
+
+#[test]
+fn rejects_destructure_field_type_mismatch() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let field = pool.intern_str("value");
+    let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+    let mut builder = builder(&mut pool);
+    let value = builder.int_const(1, pool.int(), span);
+    let rhs = builder.struct_lit(struct_ty, &[(0, value)], span);
+    let plan = builder.destructure(rhs, &[(0, None, pool.int())], span);
+    let mut tir = builder.finish(&[plan]);
+    let TirData::Extra(range) = tir.instructions[plan.index()].data else {
+        unreachable!()
+    };
+    tir.extra[range.offset as usize + 4] = pool.bool_().raw();
+
+    reject(tir, &pool, "destructure field type mismatch");
 }
 
 #[test]
@@ -295,6 +524,80 @@ fn rejects_match_guards_that_disagree_with_the_field_layout() {
 
     reject(out_of_range, &pool, "guard field index");
     reject(wrong_type, &pool, "guard type");
+}
+
+#[test]
+fn rejects_match_bindings_without_payload_layout() {
+    let mut pool = InternPool::new();
+    let span = ryo_core::span::Span::EMPTY;
+    let enum_name = pool.intern_str("Choice");
+    let enum_ty = pool.declare_enum(DeclId::synthetic(40), enum_name);
+    let variant_name = pool.intern_str("A");
+    pool.define_enum(
+        enum_ty,
+        enum_name,
+        &[ryo_core::types::EnumVariantDef {
+            name: variant_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        }],
+        ryo_core::types::StructFlags::default(),
+    );
+    let mut builder = builder(&mut pool);
+    let binding = builder.register_binding(ryo_core::tir::BindingInfo::new(
+        pool.intern_str("bound"),
+        pool.int(),
+        ryo_core::tir::BindingKind::Local {
+            mutable: false,
+            borrowed: false,
+        },
+        ryo_core::tir::ScopeId::from_index(0),
+        span,
+    ));
+    let scrutinee = builder.enum_lit(enum_ty, 0, false, &[], span);
+    let body = builder.var(binding, pool.int(), span);
+    let matched = builder.match_expr(
+        scrutinee,
+        pool.int(),
+        &[TypedMatchArm {
+            span,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[ryo_core::tir::MatchBinding {
+                field_index: 0,
+                id: binding,
+                ty: pool.int(),
+            }],
+            guards: &[],
+            body: TypedMatchBody::Expr(body),
+        }],
+        span,
+    );
+    let statement = builder.unary(TirTag::ExprStmt, pool.void(), matched, span);
+    let tir = builder.finish(&[statement]);
+    reject(tir, &pool, "no payload layout");
+
+    let mut valid_builder = self::builder(&mut pool);
+    let scrutinee = valid_builder.enum_lit(enum_ty, 0, false, &[], span);
+    let body = valid_builder.int_const(0, pool.int(), span);
+    let matched = valid_builder.match_expr(
+        scrutinee,
+        pool.int(),
+        &[TypedMatchArm {
+            span,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: TypedMatchBody::Expr(body),
+        }],
+        span,
+    );
+    let statement = valid_builder.unary(TirTag::ExprStmt, pool.void(), matched, span);
+    let valid = valid_builder.finish(&[statement]);
+    assert!(
+        BuiltProgram::build(vec![valid], &pool)
+            .analysis_ready(&pool)
+            .is_ok()
+    );
 }
 
 #[test]

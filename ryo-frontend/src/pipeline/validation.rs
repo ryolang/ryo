@@ -279,6 +279,14 @@ fn extra_shape_valid(tir: &Tir, inst: &ryo_core::tir::TypedInst) -> bool {
 }
 
 pub(super) fn require_valid_types(tir: &Tir, pool: &InternPool) -> Result<(), String> {
+    if tir.spans.len() != tir.instructions.len() {
+        return Err(format!(
+            "instruction/span count mismatch in declaration {:?}: {} instructions, {} spans",
+            tir.decl,
+            tir.instructions.len(),
+            tir.spans.len()
+        ));
+    }
     require_valid_string_handle(pool, tir.name, true)?;
     for name in tir
         .params
@@ -439,6 +447,12 @@ pub(super) fn require_valid_types(tir: &Tir, pool: &InternPool) -> Result<(), St
                                     pool.display(binding.ty)
                                 ));
                             }
+                        } else if !pool.is_error(scrutinee_ty) && !pool.is_never(scrutinee_ty) {
+                            return Err(format!(
+                                "match binding field {} has no payload layout in type {}",
+                                binding.field_index,
+                                scrutinee_ty.raw()
+                            ));
                         }
                     }
                 }
@@ -473,6 +487,15 @@ pub(super) fn require_valid_types(tir: &Tir, pool: &InternPool) -> Result<(), St
                             return Err(format!(
                                 "destructure field index {} is selected more than once",
                                 field.field_index
+                            ));
+                        }
+                        let source_ty = fields[field.field_index as usize].ty;
+                        if !pool.compatible(field.ty, source_ty) {
+                            return Err(format!(
+                                "destructure field type mismatch for field {}: expected {}, found {}",
+                                field.field_index,
+                                pool.display(source_ty),
+                                pool.display(field.ty)
                             ));
                         }
                     }
@@ -635,6 +658,16 @@ pub(super) fn require_valid_call_names(tir: &Tir, pool: &InternPool) -> Result<(
         {
             return Err(format!("invalid call name in declaration {:?}", tir.decl));
         }
+        if let Some(arity) = ryo_core::builtins::runtime_callee_arity(name, pool)
+            && view.args.len() != arity
+        {
+            return Err(format!(
+                "runtime call arity mismatch in declaration {:?}: expected {}, found {}",
+                tir.decl,
+                arity,
+                view.args.len()
+            ));
+        }
     }
     Ok(())
 }
@@ -659,14 +692,62 @@ pub(super) fn require_def_before_use(tir: &Tir, pool: &InternPool) -> Result<(),
             u32::try_from(index).expect("TIR instruction index exceeds u32"),
         );
         let mut invalid = None;
-        tir.walk_operands(r, &mut |_, child, _| {
-            if invalid.is_none() && (child.raw() == 0 || child.index() >= index) {
+        let mut statement_operand = None;
+        tir.walk_operands(r, &mut |parent, child, kind| {
+            if invalid.is_some() || statement_operand.is_some() {
+                return;
+            }
+            if child.raw() == 0 || child.index() >= index {
                 invalid = Some(child);
+                return;
+            }
+            let child_inst = tir.instructions[child.index()];
+            let parent_inst = tir.instructions[parent.index()];
+            let void_if_stmt_context = child_inst.tag == ryo_core::tir::TirTag::IfStmt
+                && child_inst.ty == pool.void()
+                && (parent_inst.tag == ryo_core::tir::TirTag::ExprStmt
+                    || (parent_inst.tag == ryo_core::tir::TirTag::ErrorUnionCoerce
+                        && matches!(
+                            pool.kind(parent_inst.ty),
+                            ryo_core::types::TypeKind::ErrorUnion
+                                | ryo_core::types::TypeKind::InferredErrorUnion
+                        )
+                        && pool.error_union_view(parent_inst.ty).success == pool.void())
+                    || (parent_inst.tag == ryo_core::tir::TirTag::Match
+                        && parent_inst.ty == pool.void()
+                        && tir.match_view(parent).scrutinee != child));
+            if kind == ryo_core::tir::ChildKind::Operand
+                && (matches!(
+                    child_inst.tag,
+                    ryo_core::tir::TirTag::VarDecl
+                        | ryo_core::tir::TirTag::Assign
+                        | ryo_core::tir::TirTag::CompoundAssign
+                        | ryo_core::tir::TirTag::FieldAssign
+                        | ryo_core::tir::TirTag::CompoundFieldAssign
+                        | ryo_core::tir::TirTag::Destructure
+                        | ryo_core::tir::TirTag::Return
+                        | ryo_core::tir::TirTag::ReturnVoid
+                        | ryo_core::tir::TirTag::ExprStmt
+                        | ryo_core::tir::TirTag::WhileLoop
+                        | ryo_core::tir::TirTag::ForRange
+                        | ryo_core::tir::TirTag::Break
+                        | ryo_core::tir::TirTag::Continue
+                ) || (child_inst.tag == ryo_core::tir::TirTag::IfStmt && !void_if_stmt_context))
+            {
+                statement_operand = Some(child);
             }
         });
         if let Some(child) = invalid {
             return Err(format!(
                 "TIR instruction reference {} must precede parent instruction {} in declaration {:?}",
+                child.raw(),
+                index,
+                tir.decl
+            ));
+        }
+        if let Some(child) = statement_operand {
+            return Err(format!(
+                "statement-only instruction {} cannot be an operand of instruction {} in declaration {:?}",
                 child.raw(),
                 index,
                 tir.decl

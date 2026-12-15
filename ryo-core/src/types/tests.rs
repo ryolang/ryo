@@ -764,6 +764,140 @@ fn error_layout_replay_and_revision_produce_fresh_unions() {
 }
 
 #[test]
+fn failed_struct_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Payload");
+    let field = pool.intern_str("value");
+    let first = pool.declare_struct(decl, name);
+    pool.define_struct(first, name, &[(field, pool.int())], StructFlags::default());
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_struct(first, name, &[(field, undefined)], StructFlags::default());
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_struct(first, name, &[(field, pool.int())], StructFlags::default()),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_enum_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Choice");
+    let variant = pool.intern_str("Value");
+    let first = pool.declare_enum(decl, name);
+    pool.define_enum(
+        first,
+        name,
+        &[unit_variant(variant)],
+        StructFlags::default(),
+    );
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let field = pool.intern_str("0");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_enum(
+            first,
+            name,
+            &[tuple_variant(variant, vec![(field, undefined)])],
+            StructFlags::default(),
+        );
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_enum(
+            first,
+            name,
+            &[unit_variant(variant)],
+            StructFlags::default()
+        ),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_error_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Failure");
+    let field = pool.intern_str("value");
+    let first = pool.declare_error(decl, name);
+    pool.define_error(
+        first,
+        EnumVariantDef {
+            name,
+            kind: VariantKind::Tuple,
+            fields: vec![(field, pool.int())],
+        },
+    );
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Tuple,
+                fields: vec![(field, undefined)],
+            },
+        );
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Tuple,
+                fields: vec![(field, pool.int())],
+            }
+        ),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_family_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let family = DeclId::synthetic(0);
+    let member_name = pool.intern_str("Member");
+    let member = pool.declare_error(DeclId::synthetic(1), member_name);
+    pool.define_error(member, unit_variant(member_name));
+    let first = pool.error_family(family, &[member]);
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_error(DeclId::synthetic(2), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.error_family(family, &[undefined]);
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(family), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(pool.error_family(family, &[member]), first);
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
 #[should_panic]
 fn nominal_declaration_cannot_change_kind() {
     let mut pool = InternPool::new();

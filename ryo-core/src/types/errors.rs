@@ -135,6 +135,13 @@ impl InternPool {
         let canonical = self.canonical_error_members(members);
         for dependency in &mut families {
             dependency.members = self.canonical_error_members(&dependency.members);
+            assert!(
+                self.checked_kind(dependency.revision) == Some(TypeKind::ErrorSet)
+                    && self.nominal_declaration(dependency.revision)
+                        == Some(dependency.declaration)
+                    && self.error_set_view(dependency.revision).members == dependency.members,
+                "error family dependency snapshot does not match its revision"
+            );
         }
         families.sort_unstable_by_key(|dependency| dependency.declaration.raw_parts());
         families.dedup();
@@ -145,12 +152,15 @@ impl InternPool {
             }),
             "conflicting error family dependency snapshots"
         );
-        debug_assert!(families.iter().all(|dependency| {
-            dependency
-                .members
-                .iter()
-                .all(|member| canonical.contains(member))
-        }));
+        assert!(
+            families.iter().all(|dependency| {
+                dependency
+                    .members
+                    .iter()
+                    .all(|member| canonical.contains(member))
+            }),
+            "error family dependency members must be contained in the error set"
+        );
         if canonical.len() == 1 && families.is_empty() {
             return canonical[0];
         }
@@ -201,6 +211,7 @@ impl InternPool {
             }
             let id = self.fresh_nominal_type(id);
             self.write_error_set_layout(id, &canonical);
+            self.publish_nominal_type(id);
             return id;
         }
         let id = self.new_error_set_layout(&canonical);
@@ -337,11 +348,13 @@ impl InternPool {
                     if self.is_error(b) || self.is_never(b) {
                         cache.insert((a, b), Some(a));
                         results.push(a);
+                        tasks.push(Task::Inspect(a));
                         continue;
                     }
                     if self.is_error(a) || self.is_never(a) {
                         cache.insert((a, b), Some(b));
                         results.push(b);
+                        tasks.push(Task::Inspect(b));
                         continue;
                     }
                     if a == b {
@@ -796,6 +809,63 @@ mod identity_tests {
     }
 
     #[test]
+    fn family_snapshots_require_containment_and_allow_supersets() {
+        let mut pool = InternPool::new();
+        let first = unit_error(&mut pool, DeclId::synthetic(0), "First");
+        let second = unit_error(&mut pool, DeclId::synthetic(1), "Second");
+        let third = unit_error(&mut pool, DeclId::synthetic(2), "Third");
+        let family = DeclId::synthetic(10);
+        let revision = pool.error_family(family, &[first, second]);
+        let dependency = ErrorFamilyDependency {
+            declaration: family,
+            revision,
+            members: vec![first, second],
+        };
+
+        let missing_member = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.error_set_with_dependencies(&[first], vec![dependency.clone()]);
+        }));
+        assert!(missing_member.is_err());
+
+        let wrong_snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.error_set_with_dependencies(
+                &[first, second],
+                vec![ErrorFamilyDependency {
+                    declaration: family,
+                    revision,
+                    members: vec![first],
+                }],
+            );
+        }));
+        assert!(wrong_snapshot.is_err());
+
+        let widened =
+            pool.error_set_with_dependencies(&[first, second, third], vec![dependency.clone()]);
+        assert_eq!(pool.error_family_dependencies(widened), &[dependency]);
+    }
+
+    #[test]
+    fn family_snapshots_require_a_family_revision() {
+        let mut pool = InternPool::new();
+        let family = DeclId::synthetic(10);
+        let name = pool.intern_str("NotASet");
+        let revision = pool.declare_struct(family, name);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.error_set_with_dependencies(
+                &[],
+                vec![ErrorFamilyDependency {
+                    declaration: family,
+                    revision,
+                    members: vec![],
+                }],
+            );
+        }));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn error_family_preserves_identity_and_revisions() {
         let mut pool = InternPool::new();
         let family = DeclId::synthetic(10);
@@ -881,6 +951,38 @@ mod identity_tests {
         let independent = pool.error_family(DeclId::synthetic(11), &[member]);
         let independent = pool.anon_struct(&[(left, first_revision), (right, independent)]);
         assert!(pool.join_compatible(a, independent).is_some());
+    }
+
+    #[test]
+    fn passthrough_join_checks_retained_family_revisions() {
+        let mut pool = InternPool::new();
+        let member = unit_error(&mut pool, DeclId::synthetic(0), "A");
+        let other_member = unit_error(&mut pool, DeclId::synthetic(1), "B");
+        let family = DeclId::synthetic(10);
+        let first_revision = pool.error_family(family, &[member]);
+        pool.error_family(family, &[member, other_member]);
+        let restored_revision = pool.error_family(family, &[member]);
+        let left = pool.intern_str("left");
+        let right = pool.intern_str("right");
+        let conflicting = pool.anon_struct(&[(left, first_revision), (right, restored_revision)]);
+        let consistent = pool.anon_struct(&[(left, first_revision), (right, first_revision)]);
+
+        assert_eq!(pool.join_compatible(conflicting, pool.never()), None);
+        assert_eq!(pool.join_compatible(pool.never(), conflicting), None);
+        assert_eq!(pool.join_compatible(conflicting, pool.error_type()), None);
+        assert_eq!(pool.join_compatible(pool.error_type(), conflicting), None);
+        assert_eq!(
+            pool.join_compatible(consistent, pool.never()),
+            Some(consistent)
+        );
+        assert_eq!(
+            pool.join_compatible(pool.never(), consistent),
+            Some(consistent)
+        );
+        assert_eq!(
+            pool.join_compatible(conflicting, conflicting),
+            Some(conflicting)
+        );
     }
 
     #[test]

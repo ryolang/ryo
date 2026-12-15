@@ -236,3 +236,51 @@ fn main():
         assert!(stderr.contains("E0012"), "wrong diagnostic: {stderr}");
     }
 }
+
+const BORROWED_ALIAS_SNAPSHOT: &str = r#"errors F:
+	A
+errors G:
+	B(str)
+fn read(value: F!int, dummy: int) -> int:
+	return value catch:
+		F.A: -1
+fn change(inout value: F.A!int) -> int:
+	value = 2
+	return 0
+fn read_g(value: G!int, dummy: int) -> int:
+	return 0
+fn change_g(inout value: G.B!int) -> int:
+	value = 2
+	return 0
+fn borrow_f(value: F!str):
+	return
+fn main():
+	mut x: F.A!int = 1
+	print(int_to_str(read(x, 0)) + "\n")
+	print(int_to_str(read(x, change(&x))) + "\n")
+	mut y: G.B!int = G.B("heap payload:abcdefghijklmnopqrstuvwxyz0123456789")
+	print(int_to_str(read_g(y, change_g(&y))) + "\n")
+	z: F.A!str = "heap success:abcdefghijklmnopqrstuvwxyz0123456789"
+	borrow_f(z)
+	result = z catch as err:
+		F.A: "error\n"
+	print(result + "\n")
+"#;
+
+#[test]
+fn borrowed_alias_arguments_snapshot_before_mutation_jit() {
+    assert_ryo_output(
+        "borrowed_alias_snapshot_jit.ryo",
+        BORROWED_ALIAS_SNAPSHOT,
+        "1\n1\n0\nheap success:abcdefghijklmnopqrstuvwxyz0123456789\n",
+    );
+}
+
+#[test]
+fn borrowed_alias_arguments_snapshot_before_mutation_aot() {
+    assert_aot_output(
+        "borrowed_alias_snapshot_aot",
+        BORROWED_ALIAS_SNAPSHOT,
+        "1\n1\n0\nheap success:abcdefghijklmnopqrstuvwxyz0123456789\n",
+    );
+}

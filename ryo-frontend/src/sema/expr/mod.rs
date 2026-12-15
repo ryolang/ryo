@@ -755,7 +755,8 @@ fn analyze_struct_lit_with_skips(
             );
             continue;
         }
-        let value = analyze_struct_field_value(sema, fcx, scope, value_ref, field.ty, context);
+        let value =
+            analyze_struct_field_value(sema, fcx, scope, value_ref, field.ty, false, context);
         let vty = fcx.builder.ty_of(value);
         let mismatched =
             !super::errors::is_error_union(sema, field.ty) && !sema.pool.compatible(vty, field.ty);
@@ -815,6 +816,7 @@ fn analyze_struct_field_value(
     scope: &Scope,
     value_ref: InstRef,
     target: TypeId,
+    report_view: bool,
     context: SemaExprContext,
 ) -> TirRef {
     let mut value = if sema.uir.inst(value_ref).tag == InstTag::StructLit {
@@ -836,6 +838,17 @@ fn analyze_struct_field_value(
             context.child(),
         )
     };
+    let initializer_ty = fcx.builder.ty_of(value);
+    if report_view && sema.pool.is_view(initializer_ty) {
+        sema.sink.emit(Diag::error(
+            sema.uir.span(value_ref),
+            DiagCode::ViewFieldType,
+            format!(
+                "struct fields must be owned values; '{}' is a projection (Rule 6)",
+                sema.pool.display(initializer_ty)
+            ),
+        ));
+    }
     if super::errors::is_error_union(sema, target) {
         value = super::errors::coerce_to_error_union(
             sema,
@@ -844,6 +857,11 @@ fn analyze_struct_field_value(
             target,
             sema.uir.span(value_ref),
         );
+        if !sema.pool.compatible(fcx.builder.ty_of(value), target) {
+            value = fcx
+                .builder
+                .unreachable(sema.pool.error_type(), sema.uir.span(value_ref));
+        }
     }
     value
 }
@@ -910,16 +928,28 @@ fn analyze_anon_struct_lit(
         }
         let expected_field = expected.as_ref().map(|(_, fields)| fields[index]);
         let value = if let Some(field) = expected_field {
-            analyze_struct_field_value(sema, fcx, scope, value_ref, field.ty, context)
+            analyze_struct_field_value(sema, fcx, scope, value_ref, field.ty, !skip, context)
         } else {
-            analyze_expr_with(
+            let value = analyze_expr_with(
                 sema,
                 fcx,
                 scope,
                 value_ref,
                 NeverMode::Reject,
                 context.child(),
-            )
+            );
+            let initializer_ty = fcx.builder.ty_of(value);
+            if !skip && sema.pool.is_view(initializer_ty) {
+                sema.sink.emit(Diag::error(
+                    fspan,
+                    DiagCode::ViewFieldType,
+                    format!(
+                        "struct fields must be owned values; '{}' is a projection (Rule 6)",
+                        sema.pool.display(initializer_ty)
+                    ),
+                ));
+            }
+            value
         };
         let vty = fcx.builder.ty_of(value);
         if let Some(field) = expected_field
@@ -928,20 +958,20 @@ fn analyze_anon_struct_lit(
         {
             expected_compatible = false;
         }
-        if sema.pool.is_error(vty) {
-            poisoned = true;
-        }
-        if !skip && sema.pool.is_view(vty) {
-            sema.sink.emit(Diag::error(
-                fspan,
-                DiagCode::ViewFieldType,
-                format!(
-                    "struct fields must be owned values; '{}' is a projection (Rule 6)",
-                    sema.pool.display(vty)
-                ),
-            ));
-        }
-        fields.push((fname, vty, value));
+        let pair_ty = match expected_field {
+            Some(field)
+                if sema.pool.is_error(vty) && super::errors::is_error_union(sema, field.ty) =>
+            {
+                field.ty
+            }
+            _ => {
+                if sema.pool.is_error(vty) {
+                    poisoned = true;
+                }
+                vty
+            }
+        };
+        fields.push((fname, pair_ty, value));
     }
     if poisoned {
         return fcx.builder.unreachable(error_ty, span);

@@ -1656,3 +1656,44 @@ fn fallible_literal_views_reject_invalid_references_and_tags() {
     tir.extra[range.offset as usize + 5] = 0;
     assert!(tir.try_enum_lit_view(literal).is_none());
 }
+
+#[test]
+fn require_bindings_rejects_malformed_destructure_plan() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let first = pool.intern_str("first");
+    let second = pool.intern_str("second");
+    let third = pool.intern_str("third");
+    let struct_ty = pool.anon_struct(&[(first, int), (second, int), (third, int)]);
+    let span = Span::EMPTY;
+    let mut builder = TirBuilder::new(main, vec![], pool.void(), span);
+    let first_value = builder.int_const(1, int, span);
+    let second_value = builder.int_const(2, int, span);
+    let third_value = builder.int_const(3, int, span);
+    let rhs = builder.struct_lit(
+        struct_ty,
+        &[(0, first_value), (1, second_value), (2, third_value)],
+        span,
+    );
+    let plan = builder.destructure(
+        rhs,
+        &[
+            (0, None, int),
+            (1, None, int),
+            (2, Some(BindingId::from_index(99)), int),
+        ],
+        span,
+    );
+    let mut tir = builder.finish(&[plan]);
+    let TirData::Extra(range) = tir.instructions[plan.index()].data else {
+        unreachable!()
+    };
+    tir.extra[range.offset as usize + 8] = 0;
+
+    let error = tir
+        .require_bindings()
+        .expect_err("malformed plan must fail");
+    assert!(error.contains("destructure"), "{error}");
+    assert!(error.contains(&plan.raw().to_string()), "{error}");
+}

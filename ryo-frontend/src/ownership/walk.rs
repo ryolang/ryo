@@ -627,29 +627,45 @@ impl<'a> Walk<'a> {
                 if let TirData::UnOp(operand) = inst.data
                     && needs_tracking(self.tir.inst(operand).ty, self.pool)
                 {
+                    let borrow_arg = self.pool.compatible(inst.ty, self.tir.inst(operand).ty)
+                        && self.flow.parent_of(r).is_some_and(|parent| {
+                            if self.tir.inst(parent).tag != TirTag::Call {
+                                return false;
+                            }
+                            let call = self.tir.call_view(parent);
+                            call.args.iter().enumerate().any(|(index, arg)| {
+                                arg == r
+                                    && call.modes.get(index).unwrap_or(ParamMode::Borrow)
+                                        == ParamMode::Borrow
+                            })
+                        });
                     let span = self.tir.span(operand);
-                    let consumed_name = consumed_binding_name(self.tir, operand);
-                    check_source_projected(
-                        self.tir,
-                        self.flow,
-                        self.pool,
-                        own,
-                        sink,
-                        own.underlying_owner(operand),
-                        span,
-                        "move",
-                        consumed_name,
-                    );
-                    consume_for_assignment(
-                        self.tir,
-                        self.pool,
-                        own,
-                        sink,
-                        operand,
-                        span,
-                        consumed_name,
-                        r,
-                    );
+                    if borrow_arg {
+                        check_use_moved(self.tir, self.pool, own, sink, operand, span);
+                    } else {
+                        let consumed_name = consumed_binding_name(self.tir, operand);
+                        check_source_projected(
+                            self.tir,
+                            self.flow,
+                            self.pool,
+                            own,
+                            sink,
+                            own.underlying_owner(operand),
+                            span,
+                            "move",
+                            consumed_name,
+                        );
+                        consume_for_assignment(
+                            self.tir,
+                            self.pool,
+                            own,
+                            sink,
+                            operand,
+                            span,
+                            consumed_name,
+                            r,
+                        );
+                    }
                 }
             }
             TirTag::Call => self.analyze_call(own, sink, r),
@@ -1186,12 +1202,17 @@ impl<'a> Walk<'a> {
 
     /// The owner an argument contributes to Rule-7 partition and aliasing
     /// checks. For a borrow-mode `ViewAsOwner` re-borrow, this is the
-    /// projection's root owner when one exists; otherwise the argument's
-    /// underlying owner (P6', E4).
+    /// projection's root owner when one exists. A borrow-mode union coercion
+    /// uses its source operand's owner. Other arguments use their underlying owner.
     fn call_arg_owner(&self, own: &Ownership, mode: ParamMode, arg: TirRef) -> Owner {
         if mode == ParamMode::Borrow && self.tir.inst(arg).tag == TirTag::ViewAsOwner {
             projection_root(own, self.tir, self.flow, self.pool, arg)
                 .unwrap_or_else(|| own.underlying_owner(arg))
+        } else if mode == ParamMode::Borrow && self.tir.inst(arg).tag == TirTag::ErrorUnionCoerce {
+            let TirData::UnOp(operand) = self.tir.inst(arg).data else {
+                unreachable!("ErrorUnionCoerce must carry an operand")
+            };
+            own.underlying_owner(operand)
         } else {
             own.underlying_owner(arg)
         }

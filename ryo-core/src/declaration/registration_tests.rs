@@ -220,3 +220,105 @@ fn replacing_linked_member_with_another_declaration_conflicts() {
         })
     ));
 }
+
+#[test]
+fn direct_registration_rejects_invalid_annotation_names_without_mutation() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let invalid_text = pool.intern_bytes(&[0xff]);
+    let int = pool.intern_str("int");
+    let field = pool.intern_str("field");
+    let mut builder = UirBuilder::new();
+    let param_type = builder.type_name(int, false, Span::EMPTY);
+    let local_type = builder.type_name(int, false, Span::EMPTY);
+    let return_type = builder.type_name(int, false, Span::EMPTY);
+    let field_type = builder.type_name(int, false, Span::EMPTY);
+    let anon_type = builder.type_anon(&[(field, field_type)], Span::EMPTY);
+    let initializer = builder.int_literal(1, Span::EMPTY);
+    let local = builder.var_decl(
+        pool.intern_str("local"),
+        false,
+        Some(local_type),
+        initializer,
+        Span::EMPTY,
+    );
+    builder.add_function(
+        pool.intern_str("main"),
+        vec![
+            crate::uir::UirParam {
+                name: pool.intern_str("param"),
+                type_expr: param_type,
+                mode: crate::tir::ParamMode::Borrow,
+                span: Span::EMPTY,
+            },
+            crate::uir::UirParam {
+                name: pool.intern_str("anon"),
+                type_expr: anon_type,
+                mode: crate::tir::ParamMode::Borrow,
+                span: Span::EMPTY,
+            },
+        ],
+        Some(return_type),
+        &[local],
+        Span::EMPTY,
+    );
+    let valid = builder.finish().with_layout_context(&pool);
+
+    for type_expr in [param_type, local_type, return_type] {
+        let mut invalid = valid.clone();
+        invalid.type_exprs[type_expr.index()].kind = crate::uir::UirTypeExprKind::Name {
+            name: invalid_text,
+            is_view: false,
+        };
+        assert!(matches!(
+            context.register_declarations(&invalid, &pool),
+            Err(DeclarationError::InvalidUir(_))
+        ));
+        assert!(context.declarations().is_empty());
+    }
+    for name in [invalid_text, crate::types::StringId::from_raw(u32::MAX)] {
+        let mut invalid = valid.clone();
+        invalid.type_field_lists[0].0 = name;
+        assert!(matches!(
+            context.register_declarations(&invalid, &pool),
+            Err(DeclarationError::InvalidUir(_))
+        ));
+        assert!(context.declarations().is_empty());
+    }
+
+    let registered = context.register_declarations(&valid, &pool).unwrap();
+    assert_eq!(registered.functions.len(), 1);
+}
+
+#[test]
+fn invalid_nominal_name_does_not_reserve_declaration_storage() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let invalid_name = pool.intern_bytes(&[0xff]);
+    let int = pool.intern_str("int");
+    let mut builder = UirBuilder::new();
+    let field_type = builder.type_name(int, false, Span::EMPTY);
+    builder.add_struct_decl(crate::uir::UirStructDecl {
+        name: invalid_name,
+        name_span: Span::EMPTY,
+        attrs: crate::ast::StructAttrs::default(),
+        fields: vec![crate::uir::UirStructField {
+            name: pool.intern_str("value"),
+            type_expr: field_type,
+            span: Span::EMPTY,
+        }],
+        span: Span::EMPTY,
+        source_index: 0,
+    });
+    let uir = builder.finish().with_layout_context(&pool);
+
+    let result = context.register_declarations(&uir, &pool);
+
+    assert!(matches!(result, Err(DeclarationError::InvalidName { .. })));
+    let table = context.declarations();
+    assert!(table.is_empty());
+    assert_eq!(table.declarations.capacity(), 0);
+    assert_eq!(table.names.capacity(), 0);
+    assert_eq!(table.name_bytes.capacity(), 0);
+    assert_eq!(table.by_registration_key.capacity(), 0);
+}

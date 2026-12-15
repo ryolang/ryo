@@ -51,6 +51,38 @@ fn explicit_error_unions_are_valid_owned_annotations() {
 }
 
 #[test]
+fn failed_error_union_field_coercion_recovers_with_unreachable() {
+    let named =
+        "error E\nstruct Holder:\n\tvalue: E!int\nfn main():\n\tvalue = Holder{value=true}\n";
+    let anonymous =
+        "error E\nfn take(value: {value: E!int}):\n\treturn\nfn main():\n\ttake({value=true})\n";
+    let independent = "error E\nfn take(value: {result: E!int, count: int}):\n\treturn\nfn main():\n\ttake({result=true, count=false})\n";
+
+    for (src, expected_diagnostics) in [(named, 1), (anonymous, 1), (independent, 2)] {
+        let (tirs, diags, pool) = run_with_errors(src);
+        assert_eq!(
+            count_code(&diags, DiagCode::TypeMismatch),
+            expected_diagnostics,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags.len(),
+            expected_diagnostics,
+            "unexpected diagnostics: {diags:?}"
+        );
+        assert!(tirs.iter().any(|tir| {
+            tir.instructions
+                .iter()
+                .skip(1)
+                .any(|inst| inst.tag == TirTag::Unreachable && inst.ty == pool.error_type())
+        }));
+        crate::pipeline::BuiltProgram::build(tirs, &pool)
+            .analysis_ready(&pool)
+            .expect("diagnosed field coercions must leave inspectable artifacts");
+    }
+}
+
+#[test]
 fn duplicate_error_declaration_is_rejected() {
     let (_tirs, diags, _pool) = run_with_errors("error A\nerror A\n");
     assert_eq!(count_code(&diags, DiagCode::DuplicateDeclaration), 1);
@@ -271,6 +303,113 @@ fn ordinary_calls_reject_named_arguments() {
         }),
         "unexpected diagnostics: {diags:?}"
     );
+}
+
+#[test]
+fn rejected_return_assert_recovers_with_unreachable() {
+    let (tirs, diags, pool) = run_with_errors("fn main():\n\treturn assert(true, \"ok\")\n");
+    assert_eq!(count_code(&diags, DiagCode::TypeMismatch), 1, "{diags:?}");
+    let main = tir_named(&tirs, &pool, "main");
+    let root = stmt_at(main, 0);
+    let TirData::UnOp(operand) = main.inst(root).data else {
+        panic!("return must have an operand")
+    };
+    assert_eq!(main.inst(operand).tag, TirTag::Unreachable);
+    assert_eq!(main.inst(operand).ty, pool.error_type());
+    crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analysis_ready(&pool)
+        .expect("rejected return expressions must leave inspectable artifacts");
+}
+
+#[test]
+fn borrowed_error_union_alias_forwarding_preserves_ownership() {
+    let src = "errors IoError:\n\tEof\n\tReadFailed(str)\nfn take(value: (IoError.Eof | IoError.ReadFailed)!str):\n\treturn\nfn forward(value: IoError!str):\n\ttake(value)\nfn main():\n\tforward(IoError.Eof)\n";
+    let (tirs, pool) = run(src).expect("equivalent union spellings should type-check");
+    let forward = tir_named(&tirs, &pool, "forward");
+    assert!(
+        forward
+            .instructions
+            .iter()
+            .skip(1)
+            .any(|inst| { inst.tag == TirTag::ErrorUnionCoerce })
+    );
+    let mut sink = DiagSink::new();
+    crate::pipeline::BuiltProgram::build(tirs, &pool)
+        .analyze(&pool, &mut sink)
+        .expect("equivalent union spellings must preserve borrowed parameters");
+    assert!(!sink.has_errors(), "{sink:?}");
+}
+
+#[test]
+fn coerced_borrow_and_move_share_source_owner() {
+    let declarations =
+        "errors G:\n\tB(str)\nfn check(borrowed: G!int, move moved: G.B!int):\n\treturn\n";
+    for (main, expected) in [
+        (
+            "fn main():\n\tx: G.B!int = G.B(\"heap\")\n\tcheck(x, x)\n",
+            1,
+        ),
+        (
+            "fn main():\n\tx: G.B!int = G.B(\"x\")\n\ty: G.B!int = G.B(\"y\")\n\tcheck(x, y)\n",
+            0,
+        ),
+    ] {
+        let src = format!("{declarations}{main}");
+        let (tirs, pool) = run(&src).expect("call should type-check");
+        let main_tir = tir_named(&tirs, &pool, "main").clone();
+        assert!(
+            main_tir
+                .instructions
+                .iter()
+                .skip(1)
+                .any(|inst| inst.tag == TirTag::ErrorUnionCoerce)
+        );
+        let mut sink = DiagSink::new();
+        let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
+            .analyze(&pool, &mut sink)
+            .expect("ownership analysis should complete");
+        for flow in analyzed.flows() {
+            for (index, inst) in main_tir.instructions.iter().enumerate().skip(1) {
+                if inst.tag != TirTag::ErrorUnionCoerce {
+                    continue;
+                }
+                let r = ryo_core::tir::TirRef::from_raw(index as u32);
+                let Some(parent) = flow.parent_of(r) else {
+                    continue;
+                };
+                if main_tir.inst(parent).tag != TirTag::Call {
+                    continue;
+                }
+                let call = main_tir.call_view(parent);
+                for (arg_index, arg) in call.args.iter().enumerate() {
+                    if arg != r {
+                        continue;
+                    }
+                    let mode = call
+                        .modes
+                        .get(arg_index)
+                        .unwrap_or(ryo_core::tir::ParamMode::Borrow);
+                    let TirData::UnOp(operand) = inst.data else {
+                        unreachable!()
+                    };
+                    if mode == ryo_core::tir::ParamMode::Borrow {
+                        assert!(
+                            pool.compatible(inst.ty, main_tir.instructions[operand.index()].ty),
+                            "borrow argument has incompatible coercion: {} to {}",
+                            pool.display(main_tir.instructions[operand.index()].ty),
+                            pool.display(inst.ty)
+                        );
+                    }
+                }
+            }
+        }
+        let diags = sink.into_diags();
+        assert_eq!(
+            count_code(&diags, DiagCode::MoveWhileBorrowedInCall),
+            expected,
+            "{diags:?}"
+        );
+    }
 }
 
 #[test]

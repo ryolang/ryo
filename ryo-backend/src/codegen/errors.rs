@@ -175,6 +175,23 @@ fn emit_error_field_value<M: Module>(
     Codegen::emit_debug_push(builder, ctx, result, ptr, len)
 }
 
+fn borrow_mode_argument<M: Module>(ctx: &FunctionContext<'_, M>, r: TirRef) -> bool {
+    ctx.flow.parent_of(r).is_some_and(|parent| {
+        if ctx.tir.inst(parent).tag != ryo_core::tir::TirTag::Call {
+            return false;
+        }
+        let call = ctx.tir.call_view(parent);
+        call.args.iter().enumerate().any(|(index, arg)| {
+            arg == r
+                && call
+                    .modes
+                    .get(index)
+                    .unwrap_or(ryo_core::tir::ParamMode::Borrow)
+                    == ryo_core::tir::ParamMode::Borrow
+        })
+    })
+}
+
 pub(crate) fn emit_error_union_coerce<M: Module>(
     builder: &mut FunctionBuilder,
     ctx: &mut FunctionContext<'_, M>,
@@ -187,10 +204,13 @@ pub(crate) fn emit_error_union_coerce<M: Module>(
     };
     let target = inst.ty;
     let source = ctx.tir.inst(operand).ty;
+    let deep = borrow_mode_argument(ctx, r) && super::abi::same_abi(ctx.pool, source, target);
     let slot = Codegen::enum_slot(builder, ctx, target);
     let dst = builder.ins().stack_addr(ctx.int_type, slot, 0);
     match ctx.pool.kind(source) {
-        TypeKind::ErrorUnion => emit_union_widening(builder, ctx, operand, dst, source, target)?,
+        TypeKind::ErrorUnion => {
+            emit_union_widening(builder, ctx, operand, dst, source, target, deep)?
+        }
         TypeKind::DeclaredError | TypeKind::ErrorSet => {
             let target_err = union_variant_fields(ctx, target).1;
             store_union_tag(builder, dst, 1);
@@ -200,7 +220,7 @@ pub(crate) fn emit_error_union_coerce<M: Module>(
                 unreachable!("error-set operand must produce an enum repr")
             };
             let dst_err = offset_addr(builder, dst, target_err.offset);
-            emit_error_set_convert(builder, ctx, dst_err, src, source, target_err.ty)?;
+            emit_error_set_convert(builder, ctx, dst_err, src, source, target_err.ty, deep)?;
         }
         TypeKind::InferredErrorUnion => {
             return Err("unresolved inferred error union reached codegen".into());
@@ -332,6 +352,7 @@ fn emit_union_widening<M: Module>(
     dst: Value,
     source: TypeId,
     target: TypeId,
+    deep: bool,
 ) -> Result<(), String> {
     let (source_ok, source_err) = union_variant_fields(ctx, source);
     let (target_ok, target_err) = union_variant_fields(ctx, target);
@@ -349,7 +370,7 @@ fn emit_union_widening<M: Module>(
         if !super::abi::same_abi(ctx.pool, target_ok.ty, source_ok.ty) {
             return Err("error union success type changed during coercion".into());
         }
-        emit_field_copy_at(builder, ctx, dst, src, target_ok, source_ok)?;
+        emit_field_copy_at(builder, ctx, dst, src, deep, target_ok, source_ok)?;
     }
     builder.ins().jump(merge, &[]);
 
@@ -358,7 +379,15 @@ fn emit_union_widening<M: Module>(
     store_union_tag(builder, dst, 1);
     let src_err = offset_addr(builder, src, source_err.offset);
     let dst_err = offset_addr(builder, dst, target_err.offset);
-    emit_error_set_convert(builder, ctx, dst_err, src_err, source_err.ty, target_err.ty)?;
+    emit_error_set_convert(
+        builder,
+        ctx,
+        dst_err,
+        src_err,
+        source_err.ty,
+        target_err.ty,
+        deep,
+    )?;
     builder.ins().jump(merge, &[]);
 
     builder.seal_block(otherwise);
@@ -376,8 +405,12 @@ fn emit_error_set_convert<M: Module>(
     src: Value,
     source: TypeId,
     target: TypeId,
+    deep: bool,
 ) -> Result<(), String> {
     if source == target {
+        if deep {
+            return Codegen::emit_enum_deep_copy(builder, ctx, dst, src, source);
+        }
         return Codegen::emit_enum_copy(builder, ctx, dst, src, source);
     }
 
@@ -416,7 +449,7 @@ fn emit_error_set_convert<M: Module>(
             if source_field.ty != target_field.ty {
                 return Err("nominal error payload type changed during widening".into());
             }
-            emit_field_copy_at(builder, ctx, dst, src, *target_field, *source_field)?;
+            emit_field_copy_at(builder, ctx, dst, src, deep, *target_field, *source_field)?;
         }
         builder.ins().jump(merge, &[]);
     }
@@ -434,6 +467,7 @@ fn emit_field_copy_at<M: Module>(
     ctx: &mut FunctionContext<'_, M>,
     dst: Value,
     src: Value,
+    deep: bool,
     target: StructField,
     source: StructField,
 ) -> Result<(), String> {
@@ -452,6 +486,12 @@ fn emit_field_copy_at<M: Module>(
             let cap = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), src, src_offset + 16);
+            let (ptr, len, cap) = if deep {
+                let field_addr = offset_addr(builder, src, source.offset);
+                Codegen::emit_fat_deep_copy(builder, ctx, field_addr, ptr, len, cap, source.ty)?
+            } else {
+                (ptr, len, cap)
+            };
             builder
                 .ins()
                 .store(MemFlagsData::trusted(), ptr, dst, dst_offset);
@@ -467,12 +507,20 @@ fn emit_field_copy_at<M: Module>(
         TypeKind::Struct | TypeKind::AnonStruct => {
             let src = offset_addr(builder, src, source.offset);
             let dst = offset_addr(builder, dst, target.offset);
-            Codegen::emit_struct_copy(builder, ctx, dst, src, source.ty)
+            if deep {
+                Codegen::emit_struct_deep_copy(builder, ctx, dst, src, source.ty)
+            } else {
+                Codegen::emit_struct_copy(builder, ctx, dst, src, source.ty)
+            }
         }
         TypeKind::Enum | TypeKind::DeclaredError | TypeKind::ErrorSet | TypeKind::ErrorUnion => {
             let src = offset_addr(builder, src, source.offset);
             let dst = offset_addr(builder, dst, target.offset);
-            Codegen::emit_enum_copy(builder, ctx, dst, src, source.ty)
+            if deep {
+                Codegen::emit_enum_deep_copy(builder, ctx, dst, src, source.ty)
+            } else {
+                Codegen::emit_enum_copy(builder, ctx, dst, src, source.ty)
+            }
         }
         _ => {
             let ty = cranelift_type_for(source.ty, ctx.pool, ctx.int_type);

@@ -777,6 +777,169 @@ fn backend_rejects_stale_family_in_inferred_composite_union() {
 }
 
 #[test]
+fn backend_rejects_stale_family_in_match_binding_payload() {
+    let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let _ = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let family_decl = declarations.error_families[0];
+    let family = pool.nominal_type(family_decl).unwrap();
+    let structural = pool.error_set(&pool.error_set_view(family).members);
+    let inspect_decl = declarations.functions[0];
+    let span = context.declarations().get(inspect_decl).unwrap().span;
+    let name = pool.intern_str("inspect");
+    let field = pool.intern_str("value");
+    let holder = pool.anon_struct(&[(field, structural)]);
+    let mut builder = ryo_core::tir::TirBuilder::new(name, vec![], pool.int(), span)
+        .with_decl(inspect_decl)
+        .with_layout_context(&pool);
+    let binding = builder.register_binding(ryo_core::tir::BindingInfo::new(
+        pool.intern_str("code"),
+        structural,
+        ryo_core::tir::BindingKind::Local {
+            mutable: false,
+            borrowed: false,
+        },
+        ryo_core::tir::ScopeId::from_index(0),
+        span,
+    ));
+    let error = builder.enum_lit(structural, 0, false, &[], span);
+    let scrutinee = builder.struct_lit(holder, &[(0, error)], span);
+    let body = builder.int_const(0, pool.int(), span);
+    let matched = builder.match_expr(
+        scrutinee,
+        pool.int(),
+        &[ryo_core::tir::TypedMatchArm {
+            span,
+            discriminant: ryo_core::tir::Discriminant::Wildcard,
+            bindings: &[ryo_core::tir::MatchBinding {
+                field_index: 0,
+                id: binding,
+                ty: structural,
+            }],
+            guards: &[],
+            body: ryo_core::tir::TypedMatchBody::Expr(body),
+        }],
+        span,
+    );
+    let end = builder.unary(ryo_core::tir::TirTag::Return, pool.int(), matched, span);
+    let mut inspect = builder.finish(&[end]);
+    let decoded = inspect.try_match_view(matched).unwrap();
+    assert_eq!(decoded.arm(0).bindings().next().unwrap().ty, structural);
+    let ryo_core::tir::TirData::Extra(range) = inspect.instructions[matched.index()].data else {
+        unreachable!()
+    };
+    inspect.extra[range.offset as usize
+        + ryo_core::tir::match_extra::ARMS_START
+        + ryo_core::tir::match_extra::DISC_PAYLOAD
+        + ryo_core::tir::match_extra::BINDINGS
+        + 2] = family.raw();
+
+    let analyzed = crate::pipeline::BuiltProgram::build(vec![inspect], &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("a current compatible match-binding payload should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("a current family payload should publish");
+
+    let third_name = pool.intern_str("C");
+    let third = pool.declare_error(ryo_core::declaration::DeclId::synthetic(1_000), third_name);
+    pool.define_error(
+        third,
+        ryo_core::types::EnumVariantDef {
+            name: third_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let mut members = pool.error_set_view(family).members;
+    members.push(third);
+    let revised = pool.error_family(family_decl, &members);
+    assert_ne!(family, revised);
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("stale side-arena family revisions must not publish");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_stale_family_in_destructure_payload() {
+    let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let declarations = context.register_declarations(&uir, &pool).unwrap();
+    let _ = analyze(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!sink.has_errors(), "{sink:?}");
+    let family_decl = declarations.error_families[0];
+    let family = pool.nominal_type(family_decl).unwrap();
+    let structural = pool.error_set(&pool.error_set_view(family).members);
+    let inspect_decl = declarations.functions[0];
+    let span = context.declarations().get(inspect_decl).unwrap().span;
+    let name = pool.intern_str("inspect");
+    let field = pool.intern_str("value");
+    let holder = pool.anon_struct(&[(field, structural)]);
+    let mut builder = ryo_core::tir::TirBuilder::new(name, vec![], pool.int(), span)
+        .with_decl(inspect_decl)
+        .with_layout_context(&pool);
+    let error = builder.enum_lit(structural, 0, false, &[], span);
+    let rhs = builder.struct_lit(holder, &[(0, error)], span);
+    let plan = builder.destructure(rhs, &[(0, None, structural)], span);
+    let body = builder.int_const(0, pool.int(), span);
+    let end = builder.unary(ryo_core::tir::TirTag::Return, pool.int(), body, span);
+    let mut inspect = builder.finish(&[plan, end]);
+    let decoded = inspect.try_destructure_view(plan).unwrap();
+    assert_eq!(decoded.fields[0].ty, structural);
+    let ryo_core::tir::TirData::Extra(range) = inspect.instructions[plan.index()].data else {
+        unreachable!()
+    };
+    inspect.extra[range.offset as usize + 4] = family.raw();
+
+    let analyzed = crate::pipeline::BuiltProgram::build(vec![inspect], &pool)
+        .analyze(&pool, &mut DiagSink::new())
+        .expect("a current compatible destructure payload should analyze");
+    let _ready = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect("a current family payload should publish");
+
+    let third_name = pool.intern_str("C");
+    let third = pool.declare_error(ryo_core::declaration::DeclId::synthetic(1_000), third_name);
+    pool.define_error(
+        third,
+        ryo_core::types::EnumVariantDef {
+            name: third_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let mut members = pool.error_set_view(family).members;
+    members.push(third);
+    let revised = pool.error_family(family_decl, &members);
+    assert_ne!(family, revised);
+
+    let error = analyzed
+        .require_backend_transition(&context, &pool)
+        .expect_err("stale destructure family revisions must not publish");
+    assert!(error.contains("stale nominal declaration"), "{error}");
+}
+
+#[test]
 fn backend_distinguishes_singleton_family_from_its_member() {
     let input = "errors F:\n\tA\nerror B\nfn member() -> F.A!int:\n\treturn F.A\nfn alias() -> F!int:\n\treturn F.A\n";
     let mut context = CompilationContext::new();
