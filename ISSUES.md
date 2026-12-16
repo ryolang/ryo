@@ -783,27 +783,6 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-### I-284 — Introduce a compilation context with resolved declaration and binding identities
-
-**Severity:** Correctness / Hygiene
-**Area:** core-ir
-
-**Files:** ryo-frontend/src/sema/expr/mod.rs:30; ryo-core/src/tir/wires.rs:19; ryo-core/src/flow/build.rs:251; ryo-core/src/types.rs:953; ryo-backend/src/codegen/binding_storage.rs:7
-
-**Summary:** Sema checks local names but emits StringId reads and callees. Flow repeats lexical resolution, while backend slot tables require scope restoration. Nominal structs, enums, and errors also deduplicate by spelling alone. These representations cannot distinguish same-named declarations across modules or generic instances without conventions that every consumer must repeat.
-
-**Resolution:** Introduce a compilation context that owns sources, module and declaration tables, and interned semantic types. Assign compilation-local DeclIds, body-local BindingIds, and SourceIds. Store resolved identities in typed reads, writes, and calls. Key nominal types by declaration identity and future generic instances by declaration plus type arguments. Derive backend symbols from declaration identity. Use names for lookup during resolution and for diagnostic labels afterward. Migrate backend storage to resolved places.
-
-**State machine:** The compilation context owns identity allocation. Separate signature resolution from body resolution so recursive function signatures do not require completed bodies. Each resolution progresses through Unresolved -> Resolving -> Resolved or Failed. Publish only complete results. Guard reentrant resolution with dependency-kind checks and cycle diagnostics. Failed resolution returns an error result without publishing an executable body. Reject cross-context handles and invalidate dependent analysis when a body changes.
-
-**Migration:** Architectural priority 1. Coordinate source ownership with I-288 and Sema-owned centralized semantic resolution. Establish identities before the Flow redesign in I-286. Then separate ownership passes in I-287 and physical lowering in I-293. Complete execution contexts in I-290 before task integration. Keep existing crate boundaries during this migration.
-
-**Validation:** Test shadowed bindings, duplicate spellings in separate declaration environments, recursive signatures, failed dependencies, reentrant resolution, and cross-context rejection. Preserve current diagnostics and execution behavior. Future generic instantiation must distinguish argument sets without renaming source identifiers.
-
-**Gate:** This proposal changes compiler identity and ownership of compiler data. It does not authorize new module syntax, generic syntax, or language semantics.
-
----
-
 ### I-286 — Make Flow a self-contained executable control-flow IR
 
 **Severity:** Correctness / Hygiene
@@ -817,7 +796,7 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 **State machine:** A mutable builder produces an unverified body. Verification checks operand availability, types, place projections, edge arguments, and exactly one terminator per block. Publish an immutable verified body only on success. A transformation creates a new body version, invalidates affected analyses, and must pass verification before publication. A failed transformation leaves the previous body usable. Synthetic return and loop-exit edges must carry complete execution effects.
 
-**Dependencies:** Architectural priority 2, after resolved identities in I-284 and coordinated with Sema-owned centralized semantic resolution. Coordinate ownership consumers with I-287. Complete the execution contract before general CFG rewrites or the inlining work in I-217 depend on it.
+**Dependencies:** Architectural priority 2, after resolved source, declaration, binding, and nominal identities and coordinated with Sema-owned centralized semantic resolution. Coordinate ownership consumers with I-287. Complete the execution contract before general CFG rewrites or the inlining work in I-217 depend on it.
 
 **Validation:** Test equivalent execution after block renumbering, edge splitting, and supported CFG simplification. Cover nested loops, short-circuit expressions, match joins, early returns, try propagation, break, and continue. Reject unavailable operands and incompatible join arguments. No executable branch or storage scope may depend on source-region visitation order.
 
@@ -853,7 +832,7 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 **Summary:** Span contains only start and end byte offsets. The renderer receives one source string and filename and applies that filename to every diagnostic note. TIR and Flow retain offsets, but cannot identify an imported declaration or a generic definition in another file. Backend emission does not attach source locations to CLIF.
 
-**Resolution:** Make source storage part of the compilation context in I-284. Add SourceId to spans and resolve diagnostic labels through a source database. Preserve definition and call-site provenance through typed analysis, instantiation, Flow, and physical lowering. Mark synthetic operations explicitly and associate them with their originating source operation. Keep source identity independent of filenames used for display. Attach CLIF source locations when implementing debug information.
+**Resolution:** Make source storage part of the compilation context alongside declaration and semantic-type storage. Add SourceId to spans and resolve diagnostic labels through a source database. Preserve definition and call-site provenance through typed analysis, instantiation, Flow, and physical lowering. Mark synthetic operations explicitly and associate them with their originating source operation. Keep source identity independent of filenames used for display. Attach CLIF source locations when implementing debug information.
 
 **State machine:** Source registration assigns an identity to an immutable source revision. IR and diagnostics refer to that revision for their lifetime. Replacing source text creates a new revision rather than reinterpreting old offsets. Keep referenced revisions alive until dependent artifacts are discarded.
 
@@ -1087,24 +1066,6 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
 - Spec: [docs/specification.md](docs/specification.md)
 - Phase plan: [docs/dev/architectural_fixes/pipeline_alignment.md](docs/dev/architectural_fixes/pipeline_alignment.md)
-
----
-
----
-
----
-
----
-
----
-
----
-
----
-
----
-
----
 
 ---
 
