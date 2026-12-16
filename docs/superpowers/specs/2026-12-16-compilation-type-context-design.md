@@ -1,6 +1,6 @@
 # Compilation-Owned Semantic Type Storage
 
-**Status:** Design for review; implementation not started
+**Status:** Approved; implementation planning complete
 
 This is a temporary design artifact. Delete it when the compilation-context migration is complete.
 
