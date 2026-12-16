@@ -56,11 +56,15 @@ pub struct CompilationContext {
 
 impl CompilationContext {
     pub fn new() -> Self {
+        Self::with_pool(InternPool::new())
+    }
+
+    pub fn with_pool(pool: InternPool) -> Self {
         let context_id = CompilationContextId::fresh();
         Self {
             sources: SourceDb::new(context_id),
             declarations: DeclarationTable::new(context_id),
-            pool: InternPool::new(),
+            pool,
         }
     }
 

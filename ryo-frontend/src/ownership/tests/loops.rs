@@ -1091,7 +1091,8 @@ fn main():
 		i += 1
 	print("done")
 "#;
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -1171,7 +1172,8 @@ fn main():
 		print(child.text)
 	print("done")
 "#;
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -1269,7 +1271,8 @@ fn match_arms_with_continue_and_break_in_loop_converge() {
 fn match_continue_arms_free_loop_local_before_continue() {
     // Each continuing arm must release the current iteration's string.
     let src = "fn main():\n\tmut i = 0\n\twhile i < 6:\n\t\ti += 1\n\t\ttext = int_to_str(i) + \" loop payload that needs heap storage\"\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tcontinue\n\t\t\t3:\n\t\t\t\tcontinue\n\t\t\t_:\n\t\t\t\tprint(text)\n\tprint(\"\\ndone\\n\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -1334,7 +1337,8 @@ fn loop_body_return_converges_and_does_not_poison_post_loop_use() {
     // in-loop `return s` must still record the move for the return
     // epilogue (no leak of the returned buffer).
     let src = "fn choose(flag: bool) -> str:\n\ts = \"hello\"\n\twhile flag:\n\t\treturn s\n\treturn s\n\nfn main():\n\tprint(choose(true))\n";
-    let (diags, mut sidecar, tirs, _pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -1347,7 +1351,7 @@ fn loop_body_return_converges_and_does_not_poison_post_loop_use() {
     // the consume record and skips it).
     let choose_idx = tirs
         .iter()
-        .position(|t| _pool.str(t.name) == "choose")
+        .position(|t| pool.str(t.name) == "choose")
         .expect("choose's tir");
     let sc = take_function_sidecar(&mut sidecar, choose_idx);
     let s_init = (1..tirs[choose_idx].instructions.len() as u32)
@@ -1519,7 +1523,8 @@ fn loop_fixed_point_inner_failure_during_outer_check_propagates() {
 #[test]
 fn loop_carried_decl_rank_distinguishes_binding_identity() {
     let src = "fn main():\n\tmut value = \"outer_012345678901234567890123456789\"\n\tmut i = 0\n\twhile i < 1:\n\t\tvalue = value + \"!\"\n\t\tmut value = \"inner_012345678901234567890123456789\" + int_to_str(i)\n\t\tvalue = value + \"?\"\n\t\tprint(value)\n\t\ti += 1\n\tprint(value)\n";
-    let (diags, _sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, _sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -1562,9 +1567,9 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
         .find(|(_, inst)| inst.tag == TirTag::WhileLoop)
         .map(|(index, _)| TirRef::from_raw(index as u32))
         .expect("while loop");
-    let flow = build_flow(tir, &pool);
+    let flow = build_flow(tir, pool);
     let dead_stores = DeadStoreAnalysis::default();
-    let mut walk = Walk::new(tir, &flow, &pool, &dead_stores, None);
+    let mut walk = Walk::new(tir, &flow, pool, &dead_stores, None);
     for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
         if inst.tag != TirTag::VarDecl {
             continue;
@@ -1588,7 +1593,8 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
 #[test]
 fn break_releases_reassigned_inner_shadow_without_touching_outer() {
     let src = "fn main():\n\tmut s = \"outer_012345678901234567890123456789\" + \"!\"\n\twhile true:\n\t\tmut s = \"inner_012345678901234567890123456789\" + \"?\"\n\t\ts = s + \"!\"\n\t\tif true:\n\t\t\tbreak\n\t\tprint(s)\n\tprint(s)\n";
-    let (diags, sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()

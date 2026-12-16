@@ -32,7 +32,8 @@ fn moved_in_one_arm_moves_at_merge_union() {
     // arm — the lattice was snapshotted pre-match). The post-match read
     // sees the union: moved in any arm ⇒ moved ⇒ E0020.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\to = Opt.Some(\"alice\")\n\tmatch o:\n\t\tSome(v):\n\t\t\tprint(v)\n\t\t_:\n\t\t\tprint(o)\n\tprint(o)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     let uam = diags
         .iter()
         .filter(|d| d.code == DiagCode::UseAfterMove)
@@ -47,13 +48,13 @@ fn moved_in_one_arm_moves_at_merge_union() {
     // arm's path (the role the old branch tags played). Arm-body temp
     // frees also anchor in arm blocks, so the filter pins the TARGET:
     // the scrutinee's owner (the EnumLit), not an arm-local temp.
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let m = find_match(&tirs[0]);
     let scrutinee_owner = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::EnumLit)
         .expect("the scrutinee's EnumLit");
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
     assert_eq!(arm_blocks.len(), 2, "one Flow IR block per arm");
     let gated: Vec<_> = f
@@ -116,7 +117,8 @@ fn copy_payload_match_binds_freely() {
 fn copy_payload_binding_shadow_keeps_outer_owner() {
     // A Copy payload binding must not replace a same-named outer owner.
     let src = "enum Number:\n\tValue(int)\n\tEmpty\n\nfn main():\n\tvalue = int_to_str(73) + \" outer heap-backed owner\"\n\tmatch Number.Value(9):\n\t\tValue(value):\n\t\t\tprint(int_to_str(value))\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n\tprint(value)\n\tprint(\"\\n\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -175,7 +177,8 @@ fn borrowed_param_scrutinee_registers_no_drops() {
     // lattice) even wildcard payload fields drop NOTHING: no arm-start
     // drops, no arm-conditional frees, and the scrutinee is not consumed.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn show(o: Opt):\n\tmatch o:\n\t\tSome(_):\n\t\t\tprint(\"some\")\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n\tprint(o)\n\nfn main():\n\tshow(Opt.Some(\"alice\"))\n";
-    let (diags, mut sidecar, _tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, _tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -210,14 +213,15 @@ fn anon_owned_partial_move_registers_arm_start_drop() {
     // the scrutinee valid — the union merge stamps it moved after the
     // match, so an arm-conditional whole-value Free covers that arm.
     let src = "fn main():\n\tp = {name=\"alice\", tag=\"x\"}\n\tmatch p:\n\t\t{name=q, tag=_}:\n\t\t\tprint(q)\n\t\t_:\n\t\t\tprint(\"other\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let m = find_match(&tirs[0]);
     // The arm-start drop targets the match wire's scrutinee (the
     // `var p` read); the whole-value arm-conditional Free targets the
@@ -227,7 +231,7 @@ fn anon_owned_partial_move_registers_arm_start_drop() {
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::StructLit)
         .expect("the scrutinee's StructLit owner");
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
     assert_eq!(arm_blocks.len(), 2, "one Flow IR block per arm");
     let arm_start: Vec<_> = block_start_drops(&f)
@@ -272,16 +276,17 @@ fn wildcard_payload_field_on_owned_enum_registers_arm_start_drop() {
     // Complement of the anon case: `Both(x, _)` moves field 0 out of the
     // owned enum, so field 1 (the wildcard `_`) must drop at arm start.
     let src = "enum Pair:\n\tBoth(str, str)\n\nfn main():\n\tp = Pair.Both(\"a\", \"b\")\n\tmatch p:\n\t\tBoth(x, _):\n\t\t\tprint(x)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let m = find_match(&tirs[0]);
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
     assert_eq!(arm_blocks.len(), 1, "single exhaustive arm");
     let m_scrut = tirs[0].match_view(m).scrutinee;
@@ -336,14 +341,15 @@ fn no_consuming_arm_leaves_scrutinee_valid() {
     // field by move, the scrutinee is untouched — post-match use is
     // legal, no arm-gated frees, no arm-start drops.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\to = Opt.Some(\"alice\")\n\tmatch o:\n\t\tSome(_):\n\t\t\tprint(\"some\")\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n\tprint(o)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no-consumption match must be error-free; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     assert!(
         block_start_drops(&f).is_empty(),
         "no consuming arm → no arm-start drops; got {:?}",
@@ -358,7 +364,7 @@ fn no_consuming_arm_leaves_scrutinee_valid() {
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::EnumLit)
         .expect("the scrutinee's EnumLit");
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
     assert!(
         f.drops.iter().all(|d| {
@@ -383,14 +389,15 @@ fn dead_bind_in_returning_arm_single_epilogue_free() {
     // ungated after-match Free (that would free garbage on the
     // sibling arm's path).
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\to = Opt.Some(\"alice\")\n\tmatch o:\n\t\tSome(v):\n\t\t\treturn\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n\tprint(o)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let m = find_match(&tirs[0]);
     let token = ryo_core::tir::TirRef::from_raw((m.index() - 1) as u32);
     let token_frees: Vec<_> = f.drops.iter().filter(|fp| fp.target == token).collect();
@@ -409,7 +416,8 @@ fn dead_bind_in_returning_arm_single_epilogue_free() {
 fn local_before_returning_match_is_freed_once() {
     // An unused local must be released once even when one match arm returns.
     let src = "fn finish(should_return: bool):\n\towned = int_to_str(42) + \" payload that needs heap storage\"\n\tmatch should_return:\n\t\ttrue:\n\t\t\tprint(\"returning\\n\")\n\t\t\treturn\n\t\tfalse:\n\t\t\tprint(\"fall through\\n\")\n\tprint(\"after match\\n\")\n\nfn main():\n\tfinish(true)\n\tfinish(false)\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -449,7 +457,8 @@ fn local_before_returning_match_is_freed_once() {
 fn local_before_all_returning_match_arms_is_freed_once() {
     // A local must be released when every match arm returns.
     let src = "fn finish(flag: bool):\n\towned = int_to_str(17) + \" return payload that needs heap storage\"\n\tmatch flag:\n\t\ttrue:\n\t\t\treturn\n\t\tfalse:\n\t\t\treturn\n\nfn main():\n\tfinish(true)\n\tfinish(false)\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -635,14 +644,15 @@ fn break_in_stmt_match_arm_gets_loop_exit_free() {
     // the loop-local heap str leaked on the break path (the `_` arm's
     // last-use Free is not on that path).
     let src = "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = int_to_str(i) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tbreak\n\t\t\t_:\n\t\t\t\tprint(s)\n\t\ti = i + 1\n\tprint(\"done\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let find = |tag: ryo_core::tir::TirTag| {
         (1..tirs[0].instructions.len())
@@ -680,14 +690,15 @@ fn prune_match_arms_covers_expression_arm_siblings() {
     // expression arm body as the arm root: the break keeps its exit
     // Free for `s`.
     let src = "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = int_to_str(i) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tbreak\n\t\t\t_: s.len()\n\t\ti = i + 1\n\tprint(\"done\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -719,14 +730,15 @@ fn named_vardecl_in_stmt_match_arm_freed_exactly_once() {
     // wrapper (`stmt_match`), or the anon-temp pass schedules a second
     // Free on top of the named last-use Free — a double free.
     let src = "fn main():\n\tmut i = 0\n\twhile i < 2:\n\t\tmatch i:\n\t\t\t0:\n\t\t\t\ts = int_to_str(i) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\t\t\tprint(s)\n\t\t\t_:\n\t\t\t\tprint(\"other\")\n\t\ti = i + 1\n\tprint(\"done\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -753,14 +765,15 @@ fn break_in_value_position_match_arm_gets_loop_exit_free() {
     // path (its last-use Free, anchored after the match, never fires
     // there — the match does not complete on that path).
     let src = "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = int_to_str(i) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\tn = match i:\n\t\t\t1:\n\t\t\t\tbreak\n\t\t\t_: 0\n\t\tprint(s)\n\t\ti = i + 1\n\tprint(\"done\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -793,7 +806,8 @@ fn return_in_value_position_match_arm_gets_promo_epilogue() {
     // and read only in the sibling arm, is freed on this return path
     // only by the epilogue-anchored copy.
     let src = "enum E:\n\tA\n\tB\n\nfn f(p: str, e: E) -> int:\n\tv = p[0:8]\n\treturn match e:\n\t\tA: v.len()\n\t\tB:\n\t\t\treturn 1\n\nfn main():\n\tf(\"0123456789012345678901234567890123456789\", E.A)\n\tf(\"0123456789012345678901234567890123456789\", E.B)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -831,19 +845,20 @@ fn dead_bind_in_expr_arm_freed_exactly_once_in_arm() {
     // anchored at the arm-body expression. Codegen must flush it
     // inside the arm (before the merge jump) or the buffer leaks.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\to = Opt.Some(\"alice-in-wonderland-0000000000000000000\")\n\tn = match o:\n\t\tSome(v): 1\n\t\t_: 0\n\tprint(int_to_str(n))\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let m = find_match(&tirs[0]);
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
     let token = tirs[0]
-        .match_by_move_owner_refs(m, &pool)
+        .match_by_move_owner_refs(m, pool)
         .into_iter()
         .next()
         .expect("one by-move owner token for `v`");
@@ -874,23 +889,24 @@ fn dead_payload_in_continue_arm_is_freed_before_continue() {
     // Moving an unread heap payload out of the scrutinee and then
     // continuing must release the payload on that iteration's path.
     let src = "enum Item:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 4:\n\t\ti += 1\n\t\titem = match i:\n\t\t\t1: Item.Text(int_to_str(i) + \" payload that needs heap storage\")\n\t\t\t_: Item.Empty\n\t\tmatch item:\n\t\t\tText(unused):\n\t\t\t\tcontinue\n\t\t\tEmpty:\n\t\t\t\tprint(\"empty\\n\")\n\tprint(\"done\\n\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, &pool);
+    let f = main_sidecar(&mut sidecar, pool);
     let consuming_match = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
         .find(|&r| {
             tirs[0].inst(r).tag == ryo_core::tir::TirTag::Match
-                && !tirs[0].match_by_move_owner_refs(r, &pool).is_empty()
+                && !tirs[0].match_by_move_owner_refs(r, pool).is_empty()
         })
         .expect("the match that moves `unused`");
     let token = tirs[0]
-        .match_by_move_owner_refs(consuming_match, &pool)
+        .match_by_move_owner_refs(consuming_match, pool)
         .into_iter()
         .next()
         .expect("one by-move owner token for `unused`");
@@ -898,7 +914,7 @@ fn dead_payload_in_continue_arm_is_freed_before_continue() {
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::Continue)
         .expect("the continue in the consuming match arm");
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let continue_block = flow
         .terms
         .iter()
@@ -1052,7 +1068,8 @@ fn borrowed_scalar_arm_result_is_not_rejected() {
 #[test]
 fn payload_yield_transfer_leaves_single_result_free() {
     let src = "enum Opt:\n\tSome(str)\n\tNone\n\nfn main():\n\to = Opt.Some(\"0123456789012345678901234567890123456789\" + \"!\")\n\tx = match o:\n\t\tSome(v): v\n\t\tNone: \"none\"\n\tprint(x)\n";
-    let (diags, mut sidecar, tirs, _pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -1067,7 +1084,7 @@ fn payload_yield_transfer_leaves_single_result_free() {
         .collect();
     assert_eq!(matches.len(), 1, "one value match; got {matches:?}");
     let m = matches[0];
-    let tokens = tir.match_by_move_owner_refs(m, &_pool);
+    let tokens = tir.match_by_move_owner_refs(m, pool);
     assert_eq!(tokens.len(), 1, "one by-move payload token");
     let token = tokens[0];
     // Exactly one Free targets the match inst — the consumer's
@@ -1094,7 +1111,8 @@ fn payload_yield_transfer_leaves_single_result_free() {
 #[test]
 fn producer_arm_transfer_leaves_single_result_free() {
     let src = "fn pick(b: bool):\n\ts = match b:\n\t\ttrue: int_to_str(1) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\tfalse: \"no\"\n\tprint(s)\n\tprint(\"\\n\")\n\nfn main():\n\tpick(true)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -1231,7 +1249,8 @@ fn main():
 		A(message): describe(err, message)
 	print(value)
 "#;
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -1257,7 +1276,7 @@ fn main():
         Some(&OwnerState::Valid),
         "the shared error must retain its original allocation"
     );
-    let flow = build_flow(tir, &pool);
+    let flow = build_flow(tir, pool);
     let target = owner.tirref(&flow);
     let sc = take_function_sidecar(&mut sidecar, main);
     assert!(

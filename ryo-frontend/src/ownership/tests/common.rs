@@ -144,14 +144,14 @@ pub(in crate::ownership) fn check_src_full(
     Vec<Diag>,
     OwnershipSidecar,
     Vec<ryo_core::tir::Tir>,
-    InternPool,
+    ryo_core::compilation::CompilationContext,
 ) {
-    let (diags, sidecar, tirs, pool) = check_src_full_with_loop_budget(input, None);
+    let (diags, sidecar, tirs, context) = check_src_full_with_loop_budget(input, None);
     (
         diags,
         sidecar.expect("ownership analysis failed"),
         tirs,
-        pool,
+        context,
     )
 }
 
@@ -184,7 +184,7 @@ fn check_src_full_with_loop_budget(
     Vec<Diag>,
     Result<OwnershipSidecar, OwnershipError>,
     Vec<ryo_core::tir::Tir>,
-    InternPool,
+    ryo_core::compilation::CompilationContext,
 ) {
     use crate::grammar::ParseState;
     use chumsky::Parser as _;
@@ -209,10 +209,9 @@ fn check_src_full_with_loop_budget(
     let (ast, mut pool) = state.into_parts();
     let mut sink = DiagSink::new();
     let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
-    let mut context = ryo_core::compilation::CompilationContext::new();
+    let mut context = ryo_core::compilation::CompilationContext::with_pool(pool);
     let (tirs, sema_warnings) = crate::sema::analyze_buffered(
         &uir,
-        &mut pool,
         &mut sink,
         input,
         std::path::Path::new("<test>"),
@@ -220,13 +219,13 @@ fn check_src_full_with_loop_budget(
     );
     let flows: Vec<ryo_core::flow::Flow> = tirs
         .iter()
-        .map(|t| ryo_core::flow::Flow::build(t, &pool))
+        .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
         .collect();
     let sidecar = match loop_budget {
         Some(override_) => {
-            try_check_with_loop_budget_override(&tirs, &flows, &pool, &mut sink, override_)
+            try_check_with_loop_budget_override(&tirs, &flows, context.pool(), &mut sink, override_)
         }
-        None => try_check(&tirs, &flows, &pool, &mut sink),
+        None => try_check(&tirs, &flows, context.pool(), &mut sink),
     };
     // Match the driver's deferred flush: sema warnings surface only
     // when the whole unit (including the ownership pass) is clean.
@@ -235,7 +234,7 @@ fn check_src_full_with_loop_budget(
             sink.emit(d);
         }
     }
-    (sink.into_diags(), sidecar, tirs, pool)
+    (sink.into_diags(), sidecar, tirs, context)
 }
 
 pub(super) fn w0003_count(diags: &[Diag]) -> usize {

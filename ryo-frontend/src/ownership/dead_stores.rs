@@ -866,11 +866,12 @@ mod tests {
             .unwrap();
         }
         source.push_str("\tassert(value >= 0, \"value\")\n");
-        let (_, _, tirs, pool) = check_src_full(&source);
-        let flow = Flow::build(&tirs[0], &pool);
+        let (_, _, tirs, context) = check_src_full(&source);
+        let pool = context.pool();
+        let flow = Flow::build(&tirs[0], pool);
 
         READ_ANALYSIS_VISITS.set(0);
-        let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &pool);
+        let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, pool);
         assert_eq!(analysis.pending().count(), 0, "the final read is reachable");
         let visits = READ_ANALYSIS_VISITS.get();
         assert!(
@@ -895,12 +896,13 @@ mod tests {
         for index in 0..128 {
             writeln!(source, "\tprint(x{index})").unwrap();
         }
-        let (_, _, tirs, pool) = check_src_full(&source);
+        let (_, _, tirs, context) = check_src_full(&source);
+        let pool = context.pool();
         let tir = tirs.iter().find(|tir| pool.str(tir.name) == "run").unwrap();
-        let flow = Flow::build(tir, &pool);
+        let flow = Flow::build(tir, pool);
 
         READ_ANALYSIS_VISITS.set(0);
-        let analysis = DeadStoreAnalysis::analyze(tir, &flow, &pool);
+        let analysis = DeadStoreAnalysis::analyze(tir, &flow, pool);
         assert_eq!(analysis.pending().count(), 0);
         let visits = READ_ANALYSIS_VISITS.get();
         assert!(
@@ -930,8 +932,9 @@ mod tests {
             "\telse:\n",
             "\t\tdead = \"else\"\n",
         );
-        let (_, _, tirs, pool) = check_src_full(src);
-        let flow = Flow::build(&tirs[0], &pool);
+        let (_, _, tirs, context) = check_src_full(src);
+        let pool = context.pool();
+        let flow = Flow::build(&tirs[0], pool);
         let dominators = Dominators::new(&flow);
         for block in flow.forward_order() {
             if flow.blocks[block.0 as usize].unreachable {

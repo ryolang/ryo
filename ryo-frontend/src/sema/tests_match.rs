@@ -51,8 +51,9 @@ fn int_match_with_literal_and_wildcard_arms_resolves() {
     // `match 5:` with an int-literal arm and a wildcard: clean resolution
     // types as the joined arm type (both arms yield int).
     let src = "fn main():\n\tmatch 5:\n\t\t42: 1\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 0);
     assert!(
         matches!(main.inst(m).tag, TirTag::Match),
@@ -75,7 +76,8 @@ fn void_scrutinee_is_rejected_with_e0136() {
     // the scrutinee type and lists what IS matchable. The match recovers
     // with the error-typed sentinel.
     let src = "fn void_fn():\n\tprint(\"hi\")\n\nfn main():\n\tmatch void_fn():\n\t\t_: 0\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     let diag = diags
         .iter()
         .find(|d| d.code == DiagCode::InvalidMatchScrutinee)
@@ -102,7 +104,7 @@ fn void_scrutinee_is_rejected_with_e0136() {
         "E0136 must underline the scrutinee, got {:?}",
         diag.span
     );
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let stub = match_stmt_operand(main, 0);
     assert_eq!(
         main.inst(stub).ty,
@@ -636,7 +638,7 @@ pub(super) fn run_with_error_set_param(input: &str) -> (Vec<Tir>, Vec<Diag>, Int
     });
 
     let mut context = CompilationContext::new();
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -651,8 +653,9 @@ pub(super) fn run_with_error_set_param(input: &str) -> (Vec<Tir>, Vec<Diag>, Int
 fn declared_error_match_resolves_nominal_member_and_payload() {
     let src = "error NotFound(str)\n\
                fn main():\n\terr = NotFound(\"missing\")\n\tmatch err:\n\t\tNotFound(message): message.len()\n";
-    let (tirs, pool) = run(src).expect("declared error should be matchable");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("declared error should be matchable");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 1);
     let view = main.match_view(m);
     assert_eq!(
@@ -803,7 +806,7 @@ fn compiler_error_union_dispatch_synthesizes_hidden_alternatives() {
     assert_eq!(view.arm(1).bindings().next().unwrap().ty, error);
 }
 
-fn analyze_qualified_union_catch(member: &str) -> (Vec<Tir>, Vec<Diag>, InternPool) {
+fn analyze_qualified_union_catch(member: &str) -> (Vec<Tir>, Vec<Diag>, CompilationContext) {
     let args = if member == "ReadFailed" {
         "(payload)"
     } else {
@@ -844,25 +847,27 @@ fn assert_error_member_arm(
 
 #[test]
 fn qualified_error_family_catch_patterns_resolve_members() {
-    let (tirs, diags, pool) = analyze_qualified_union_catch("Eof");
+    let (tirs, diags, context) = analyze_qualified_union_catch("Eof");
+    let pool = context.pool();
     assert!(diags.is_empty(), "{diags:?}");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let init = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(main.inst(init).tag, TirTag::Match);
-    assert_error_member_arm(main, &pool, Discriminant::Variant(0), None);
+    assert_error_member_arm(main, pool, Discriminant::Variant(0), None);
 }
 
 #[test]
 fn qualified_error_family_catch_binds_str_payload() {
-    let (tirs, diags, pool) = analyze_qualified_union_catch("ReadFailed");
+    let (tirs, diags, context) = analyze_qualified_union_catch("ReadFailed");
+    let pool = context.pool();
     assert!(diags.is_empty(), "{diags:?}");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let init = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(main.inst(init).tag, TirTag::Match);
     let payload = pool.find_str("payload").expect("payload binding");
     assert_error_member_arm(
         main,
-        &pool,
+        pool,
         Discriminant::Variant(1),
         Some((payload, pool.str_())),
     );

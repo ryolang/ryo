@@ -61,7 +61,8 @@ fn dead_store_schedules_free_after_decl() {
 #[test]
 fn match_payload_last_use_across_if_paths_frees_at_if_join() {
     let src = "enum Message:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmessage = Message.Text(\"first-\" + \"abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz\")\n\tmatch message:\n\t\tMessage.Text(payload):\n\t\t\tif payload.len() > 5:\n\t\t\t\tprint(payload)\n\t\t\telse:\n\t\t\t\tprint(payload)\n\t\tMessage.Empty:\n\t\t\tprint(\"empty\")\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -74,7 +75,7 @@ fn match_payload_last_use_across_if_paths_frees_at_if_join() {
         .map(|i| TirRef::from_raw(i as u32))
         .find(|&r| tir.inst(r).tag == TirTag::Match)
         .expect("match instruction");
-    let payload_token = tir.match_by_move_owner_refs(match_inst, &pool)[0];
+    let payload_token = tir.match_by_move_owner_refs(match_inst, pool)[0];
     let if_inst = (1..tir.instructions.len())
         .map(|i| TirRef::from_raw(i as u32))
         .find(|&r| tir.inst(r).tag == TirTag::IfStmt)

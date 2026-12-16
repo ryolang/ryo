@@ -562,6 +562,8 @@ mod tests {
             });
         }
         context
+            .semantic_parts()
+            .1
             .register_declarations(&uir, pool)
             .unwrap()
             .ids
@@ -1463,6 +1465,8 @@ mod tests {
             span: ryo_core::span::Span::EMPTY,
         });
         let sourceless = context
+            .semantic_parts()
+            .1
             .register_declarations(&sourceless_uir, &pool)
             .unwrap()
             .functions[0];
@@ -1525,6 +1529,8 @@ mod tests {
         });
         assert_eq!(
             context
+                .semantic_parts()
+                .1
                 .register_declarations(&second_uir, &second_pool)
                 .expect("identical name text must register")
                 .functions,
@@ -1634,6 +1640,8 @@ mod tests {
             span: ryo_core::span::Span::in_source(new_source, 0, 4),
         });
         let new_decl = context
+            .semantic_parts()
+            .1
             .register_declarations(&new_uir, &pool)
             .unwrap()
             .functions[0];

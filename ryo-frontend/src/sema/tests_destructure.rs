@@ -96,10 +96,11 @@ fn arity_error_never_leaks_compiler_temp_names() {
 #[test]
 fn named_recovery_uses_canonical_sequential_field_indices() {
     let src = "struct P:\n\tx: int\n\nfn main():\n\tp = P{x=1}\n\t{z = a} = p\n\tprint(a)\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert_eq!(count_code(&diags, DiagCode::DestructureUnknownField), 1);
     assert_eq!(diags.len(), 1, "diagnostics: {diags:?}");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let recovery = (1..main.instructions.len())
         .map(|index| TirRef::from_raw(index as u32))
         .rfind(|reference| main.inst(*reference).tag == TirTag::Destructure)
@@ -112,6 +113,6 @@ fn named_recovery_uses_canonical_sequential_field_indices() {
     );
     let binding = view.fields[0].bind.expect("recovery binding");
     assert_eq!(main.destructure_bound_owner_refs(recovery).len(), 1);
-    let flow = ryo_core::flow::Flow::build(main, &pool);
+    let flow = ryo_core::flow::Flow::build(main, pool);
     assert!(flow.resolve(binding).is_some(), "recovery token place");
 }

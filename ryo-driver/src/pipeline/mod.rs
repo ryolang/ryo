@@ -16,7 +16,6 @@ use ryo_core::compilation::CompilationContext;
 use ryo_core::diag::{Diag, DiagSink};
 use ryo_core::errors::CompilerError;
 use ryo_core::source::SourceId;
-use ryo_core::types::InternPool;
 use ryo_core::uir::Uir;
 use ryo_frontend::{astgen, sema};
 use std::fs;
@@ -51,7 +50,6 @@ fn compilation_from_source(
 /// its own staging so it can print partial UIR / TIR after a failure.
 pub(super) fn lower_and_analyze(
     program: &ast::Ast,
-    pool: &mut InternPool,
     context: &mut CompilationContext,
     source_id: SourceId,
     file_path: &Path,
@@ -66,16 +64,15 @@ pub(super) fn lower_and_analyze(
     for d in parse_diags {
         sink.emit(d);
     }
-    let uir = astgen::generate(program, pool, &mut sink);
+    let uir = astgen::generate(program, context.pool_mut(), &mut sink);
     // Run sema even if astgen emitted errors: the Error sentinel
     // keeps cascades in check, and surfacing every problem in one
     // run is the whole point of the structured-diagnostics phase.
     // Sema warnings are buffered and flushed after ownership so an
     // ownership error suppresses them exactly like a sema error.
-    let report =
-        sema::analyze_buffered_report(&uir, pool, &mut sink, &source_text, file_path, context);
-    let analyzed = match ryo_frontend::pipeline::BuiltProgram::build(report.tirs, pool)
-        .analyze(pool, &mut sink)
+    let report = sema::analyze_buffered_report(&uir, &mut sink, &source_text, file_path, context);
+    let analyzed = match ryo_frontend::pipeline::BuiltProgram::build(report.tirs, context.pool())
+        .analyze(context.pool(), &mut sink)
     {
         Ok(analyzed) => analyzed,
         Err(error) => {
@@ -84,6 +81,7 @@ pub(super) fn lower_and_analyze(
         }
     };
     if show_inferred_errors && !sink.has_errors() {
+        let pool = context.pool();
         for signature in &report.inferred {
             let error_set = pool.error_union_view(signature.return_type).error_set;
             let suffix = if pool.error_set_view(error_set).members.is_empty() {

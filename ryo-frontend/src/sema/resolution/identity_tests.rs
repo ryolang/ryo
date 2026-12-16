@@ -142,7 +142,7 @@ fn invalid_replay_repeats_nominal_diagnostics() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut first_sink,
@@ -175,7 +175,7 @@ fn invalid_replay_repeats_nominal_diagnostics() {
     assert_eq!(first_eq_count, 1, "{first_diags:?}");
 
     let mut replay_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut replay_sink,
@@ -201,8 +201,12 @@ fn resolver_storage_is_bounded_by_current_revision() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (original_uir, mut original_sink) = lower_source_with_pool(&context, source, &mut pool);
-    let original_ids = context.register_declarations(&original_uir, &pool).unwrap();
-    crate::sema::analyze(
+    let original_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&original_uir, &pool)
+        .unwrap();
+    crate::sema::analyze_with_pool(
         &original_uir,
         &mut pool,
         &mut original_sink,
@@ -220,7 +224,7 @@ fn resolver_storage_is_bounded_by_current_revision() {
         let input = "fn history():\n\treturn\n";
         history = context.replace_source(history, input.into()).unwrap();
         let (uir, mut sink) = lower_source_with_pool(&context, history, &mut pool);
-        crate::sema::analyze(
+        crate::sema::analyze_with_pool(
             &uir,
             &mut pool,
             &mut sink,
@@ -359,7 +363,11 @@ fn mixed_source_dependency_gets_a_fresh_layout() {
     let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
     let mut pool = InternPool::new();
     let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
-    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    let first_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&first_uir, &pool)
+        .unwrap();
     let family_name = pool.intern_str("Failures");
     let mut first_sink = DiagSink::new();
     let mut first_sema = Sema::new(
@@ -387,7 +395,11 @@ fn mixed_source_dependency_gets_a_fresh_layout() {
         .replace_source(payload_source, "new payload".into())
         .unwrap();
     let second_uir = mixed_source_uir(&mut pool, carrier_source, new_payload_source, "str");
-    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let second_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&second_uir, &pool)
+        .unwrap();
     let mut second_sink = DiagSink::new();
     let mut second_sema = Sema::new(
         &second_uir,
@@ -434,9 +446,13 @@ fn failed_dependency_replay_does_not_publish_stale_family_layout() {
     let payload_source = context.register_source(PathBuf::from("payload.ryo"), "payload".into());
     let mut pool = InternPool::new();
     let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
-    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    let first_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&first_uir, &pool)
+        .unwrap();
     let mut first_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -453,7 +469,11 @@ fn failed_dependency_replay_does_not_publish_stale_family_layout() {
         .replace_source(payload_source, "missing payload".into())
         .unwrap();
     let second_uir = mixed_source_uir(&mut pool, carrier_source, new_payload_source, "Missing");
-    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let second_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&second_uir, &pool)
+        .unwrap();
     let mut second_sink = DiagSink::new();
     let mut second_sema = Sema::new(
         &second_uir,
@@ -534,7 +554,7 @@ fn stale_nominal_analysis_does_not_register_declarations() {
         .replace_source(old_source, "current".into())
         .unwrap();
     let mut stale_sink = DiagSink::new();
-    let stale_tirs = crate::sema::analyze(
+    let stale_tirs = crate::sema::analyze_with_pool(
         &stale_uir,
         &mut pool,
         &mut stale_sink,
@@ -549,7 +569,7 @@ fn stale_nominal_analysis_does_not_register_declarations() {
 
     let current_uir = struct_uir(&mut pool, current_source);
     let mut current_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &current_uir,
         &mut pool,
         &mut current_sink,
@@ -569,7 +589,7 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
     let mut pool = InternPool::new();
     let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
     let mut first_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -601,9 +621,13 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
             mode: ryo_core::tir::ParamMode::Borrow,
             span: carrier_span,
         });
-    let second_ids = context.register_declarations(&second_uir, &pool).unwrap();
+    let second_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&second_uir, &pool)
+        .unwrap();
     let mut second_sink = DiagSink::new();
-    let second_tirs = crate::sema::analyze(
+    let second_tirs = crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -621,7 +645,7 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
         .expect("current artifacts should publish");
 
     let mut replay_sink = DiagSink::new();
-    let replay_tirs = crate::sema::analyze(
+    let replay_tirs = crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut replay_sink,
@@ -681,7 +705,7 @@ fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
             span: carrier_span,
         });
     let mut first_sink = DiagSink::new();
-    let first_tirs = crate::sema::analyze(
+    let first_tirs = crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -702,7 +726,7 @@ fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
         .unwrap();
     let second_uir = mixed_source_uir(&mut pool, carrier_source, missing_payload_source, "Missing");
     let mut second_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -744,7 +768,7 @@ fn missing_error_members_keep_declaration_order_after_rebuild() {
     let mut pool = InternPool::new();
     let (mut first_uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
     first_uir.struct_decls[0].span = Span::in_source(payload_source, 0, 1);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -759,7 +783,7 @@ fn missing_error_members_keep_declaration_order_after_rebuild() {
         .unwrap();
     let (mut second_uir, mut second_sink) = lower_source_with_pool(&context, source, &mut pool);
     second_uir.struct_decls[0].span = Span::in_source(new_payload_source, 0, 1);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -789,7 +813,7 @@ fn missing_composite_error_members_keep_declaration_order_after_rebuild() {
     let mut pool = InternPool::new();
     let (mut first_uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
     first_uir.struct_decls[0].span = Span::in_source(payload_source, 0, 1);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -804,7 +828,7 @@ fn missing_composite_error_members_keep_declaration_order_after_rebuild() {
         .unwrap();
     let (mut second_uir, mut second_sink) = lower_source_with_pool(&context, source, &mut pool);
     second_uir.struct_decls[0].span = Span::in_source(new_payload_source, 0, 1);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -822,7 +846,7 @@ fn rebuilt_member_order_uses_uir_declaration_order() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (first_uir, mut first_sink) = lower_source_with_pool(&context, source, &mut pool);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -835,7 +859,7 @@ fn rebuilt_member_order_uses_uir_declaration_order() {
     second_uir.error_families[0].span = Span::in_source(new_a_source, 0, 1);
     second_uir.error_decls[0].span = Span::in_source(new_a_source, 0, 1);
     let mut second_sink = DiagSink::new();
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -865,7 +889,7 @@ fn reordered_storage_uses_source_indices_for_diagnostics() {
     uir.error_decls[0].source_index = 1;
     uir.error_decls[1].source_index = 0;
     uir.error_decls[2].source_index = 2;
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -892,7 +916,7 @@ fn reordered_family_members_use_member_slots_for_diagnostics() {
     let mut pool = InternPool::new();
     let (mut uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
     uir.error_decls.swap(0, 1);
-    crate::sema::analyze(
+    crate::sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -921,9 +945,13 @@ fn stale_function_source_blocks_nominal_mutation() {
         context.register_source(PathBuf::from("other.ryo"), "other payload".into());
     let mut pool = InternPool::new();
     let first_uir = mixed_source_uir(&mut pool, carrier_source, payload_source, "int");
-    let first_ids = context.register_declarations(&first_uir, &pool).unwrap();
+    let first_ids = context
+        .semantic_parts()
+        .1
+        .register_declarations(&first_uir, &pool)
+        .unwrap();
     let mut first_sink = DiagSink::new();
-    let first_tirs = crate::sema::analyze(
+    let first_tirs = crate::sema::analyze_with_pool(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -946,7 +974,7 @@ fn stale_function_source_blocks_nominal_mutation() {
     second_uir.func_bodies[0].span = Span::in_source(function_source, 0, 10);
     let mut second_sink = DiagSink::new();
 
-    let second_tirs = crate::sema::analyze(
+    let second_tirs = crate::sema::analyze_with_pool(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -1183,4 +1211,63 @@ fn family_with_no_accepted_members_fails_without_panicking() {
     resolver.define_all();
 
     assert_eq!(resolver.state(family), Some(DefState::Failed));
+}
+
+fn lower_source_with_context(
+    context: &mut CompilationContext,
+    source_id: SourceId,
+) -> (Uir, DiagSink) {
+    let (program, parse_diags) = {
+        let (source, pool) = context.source_and_pool_mut(source_id).unwrap();
+        crate::parse::parse_source_with_source(source, pool).expect("parse")
+    };
+    assert!(parse_diags.is_empty());
+    let mut sink = DiagSink::new();
+    let uir = astgen::generate(&program, context.pool_mut(), &mut sink);
+    (uir, sink)
+}
+
+#[test]
+fn source_revisions_share_only_the_context_owned_pool() {
+    let first_input = "struct Box:\n\tvalue: int\nfn main():\n\treturn\n";
+    let second_input = "struct Box:\n\tvalue: str\nfn main():\n\treturn\n";
+    let mut context = CompilationContext::new();
+    let old_source = context.register_source(PathBuf::from("test.ryo"), first_input.into());
+    let (first_uir, mut first_sink) = lower_source_with_context(&mut context, old_source);
+    let first_ids = context.register_declarations(&first_uir).unwrap();
+    let first_identity = context.pool().identity();
+    let first_report = crate::sema::analyze_buffered_report(
+        &first_uir,
+        &mut first_sink,
+        first_input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!first_sink.has_errors(), "{first_sink:?}");
+    assert_eq!(first_report.tirs.len(), 1);
+    let old_decl = first_ids.structs[0];
+    let old_type = context.pool().nominal_type(old_decl).unwrap();
+
+    let new_source = context
+        .replace_source(old_source, second_input.into())
+        .unwrap();
+    let (second_uir, mut second_sink) = lower_source_with_context(&mut context, new_source);
+    let second_ids = context.register_declarations(&second_uir).unwrap();
+    let second_report = crate::sema::analyze_buffered_report(
+        &second_uir,
+        &mut second_sink,
+        second_input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    assert!(!second_sink.has_errors(), "{second_sink:?}");
+    assert_eq!(second_report.tirs.len(), 1);
+    let new_decl = second_ids.structs[0];
+    let new_type = context.pool().nominal_type(new_decl).unwrap();
+
+    assert_eq!(context.pool().identity(), first_identity);
+    assert_ne!(old_decl, new_decl);
+    assert_ne!(old_type, new_type);
+    assert_eq!(context.pool().nominal_declaration(old_type), Some(old_decl));
+    assert_eq!(context.pool().nominal_declaration(new_type), Some(new_decl));
 }

@@ -29,8 +29,9 @@ fn note_text(d: &Diag) -> String {
 #[test]
 fn type_literal_return_type_checks() {
     let src = "fn divmod(a: int, b: int) -> {q: int, r: int}:\n\treturn {q=a / b, r=a % b}\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let divmod = tir_named(&tirs, &pool, "divmod");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let divmod = tir_named(&tirs, pool, "divmod");
     assert!(
         matches!(pool.kind(divmod.return_type), TypeKind::AnonStruct),
         "return annotation must resolve to an anonymous struct"
@@ -81,7 +82,8 @@ fn type_literal_view_field_rejected() {
     // projection and is rejected with the same ViewFieldType diagnostic
     // as a named struct declaration / anonymous value literal.
     let src = "fn f(p: {v: strview}) -> int:\n\treturn 1\n";
-    let (_t, diags, pool) = run_with_errors(src);
+    let (_t, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert!(any_code(&diags, DiagCode::ViewFieldType), "got {diags:?}");
     let d = diags
         .iter()
@@ -274,13 +276,14 @@ fn sema_resolves_annotations_and_inferred_unions_from_uir() {
                fn inferred() -> !int:\n\treturn 1\n\
                struct Later:\n\tvalue: int\n\
                error Failure\n";
-    let (tirs, pool) = run(src).expect("Sema resolves every unresolved annotation form");
+    let (tirs, context) = run(src).expect("Sema resolves every unresolved annotation form");
+    let pool = context.pool();
 
-    let forward = tir_named(&tirs, &pool, "forward");
+    let forward = tir_named(&tirs, pool, "forward");
     assert_eq!(forward.params[0].ty, forward.return_type);
     assert_eq!(pool.display(forward.return_type).to_string(), "Later");
 
-    let structural = tir_named(&tirs, &pool, "structural");
+    let structural = tir_named(&tirs, pool, "structural");
     let parameter = pool.struct_view(structural.params[0].ty);
     assert_eq!(pool.str(parameter.fields[0].name), "item");
     let item = pool.struct_view(parameter.fields[0].ty);
@@ -298,7 +301,7 @@ fn sema_resolves_annotations_and_inferred_unions_from_uir() {
     assert_eq!(pool.display(nested.fields[0].ty).to_string(), "Later");
     assert_eq!(nested.fields[1].ty, pool.int());
 
-    let positional = tir_named(&tirs, &pool, "positional");
+    let positional = tir_named(&tirs, pool, "positional");
     assert_eq!(positional.params[0].ty, positional.return_type);
     let positional_type = pool.struct_view(positional.return_type);
     let names: Vec<_> = positional_type
@@ -310,13 +313,13 @@ fn sema_resolves_annotations_and_inferred_unions_from_uir() {
     assert_eq!(positional_type.fields[0].ty, pool.int());
     assert_eq!(positional_type.fields[1].ty, pool.str_());
 
-    let explicit = tir_named(&tirs, &pool, "explicit");
+    let explicit = tir_named(&tirs, pool, "explicit");
     assert_eq!(pool.kind(explicit.return_type), TypeKind::ErrorUnion);
     assert_eq!(
         pool.display(explicit.return_type).to_string(),
         "Failure!int"
     );
-    let inferred = tir_named(&tirs, &pool, "inferred");
+    let inferred = tir_named(&tirs, pool, "inferred");
     assert_eq!(pool.kind(inferred.return_type), TypeKind::ErrorUnion);
     assert_eq!(pool.display(inferred.return_type).to_string(), "!int");
 }
@@ -325,9 +328,10 @@ fn sema_resolves_annotations_and_inferred_unions_from_uir() {
 fn positional_type_expr_resolves_to_same_type_as_anon_fields() {
     let src = "fn positional() -> (int, str):\n\treturn (1, \"a\")\n\
                fn anon() -> {0: int, 1: str}:\n\treturn (1, \"a\")\n";
-    let (tirs, pool) = run(src).expect("both structural spellings resolve");
-    let positional = tir_named(&tirs, &pool, "positional").return_type;
-    let anon = tir_named(&tirs, &pool, "anon").return_type;
+    let (tirs, context) = run(src).expect("both structural spellings resolve");
+    let pool = context.pool();
+    let positional = tir_named(&tirs, pool, "positional").return_type;
+    let anon = tir_named(&tirs, pool, "anon").return_type;
     assert_eq!(positional, anon);
     assert!(matches!(pool.kind(positional), TypeKind::AnonStruct));
     let view = pool.struct_view(positional);
@@ -383,7 +387,7 @@ fn deeply_nested_nominal_field_type_resolves_without_stack_overflow() {
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
 
-    let _tirs = analyze(
+    let _tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,

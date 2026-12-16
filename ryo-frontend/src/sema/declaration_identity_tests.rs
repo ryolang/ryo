@@ -108,7 +108,7 @@ fn conflicting_registration_emits_internal_error_without_tirs() {
     let input = "fn main():\n\tpass\n";
     let mut context = CompilationContext::new();
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
-    let first = Sema::run(
+    let first = Sema::run_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -119,7 +119,7 @@ fn conflicting_registration_emits_internal_error_without_tirs() {
     assert!(!first.tirs.is_empty());
     uir.func_bodies[0].name = pool.intern_str("other");
 
-    let report = Sema::run(
+    let report = Sema::run_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -159,7 +159,7 @@ fn source_revision_recompiles_direct_recursive_and_inferred_calls() {
     for (name, first_input, second_input) in cases {
         let mut context = CompilationContext::new();
         let (first_uir, mut first_pool, mut first_sink) = lower(&mut context, first_input);
-        let first_tirs = analyze(
+        let first_tirs = analyze_with_pool(
             &first_uir,
             &mut first_pool,
             &mut first_sink,
@@ -174,7 +174,7 @@ fn source_revision_recompiles_direct_recursive_and_inferred_calls() {
             .replace_source(old_source, second_input.into())
             .unwrap();
         let (second_uir, mut second_pool, mut second_sink) = lower_source(&context, new_source);
-        let second_tirs = analyze(
+        let second_tirs = analyze_with_pool(
             &second_uir,
             &mut second_pool,
             &mut second_sink,
@@ -240,7 +240,7 @@ fn built_program_rejects_tir_from_another_pool() {
     let input = "fn main():\n\tprint(\"one\")\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -270,7 +270,7 @@ fn source_revision_recompiles_implicit_main_for_backend() {
     let mut context = CompilationContext::new();
     let (first_uir, mut first_pool, mut first_sink) = lower(&mut context, first_input);
     let old_source = first_uir.func_bodies[0].span.source;
-    let first_tirs = analyze(
+    let first_tirs = analyze_with_pool(
         &first_uir,
         &mut first_pool,
         &mut first_sink,
@@ -286,7 +286,7 @@ fn source_revision_recompiles_implicit_main_for_backend() {
         .unwrap();
     let (second_uir, mut second_pool, mut second_sink) = lower_source(&context, new_source);
     assert_eq!(second_uir.func_bodies[0].span.source, new_source);
-    let second_tirs = analyze(
+    let second_tirs = analyze_with_pool(
         &second_uir,
         &mut second_pool,
         &mut second_sink,
@@ -313,7 +313,7 @@ fn empty_implicit_main_tracks_source_revisions() {
     let mut context = CompilationContext::new();
     let old_source = context.register_source(PathBuf::from("test.ryo"), String::new());
     let (uir, mut pool, mut sink) = lower_source(&context, old_source);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -339,7 +339,7 @@ fn empty_implicit_main_tracks_source_revisions() {
     assert!(error.contains("stale declaration"), "{error}");
 
     let (new_uir, mut new_pool, mut new_sink) = lower_source(&context, new_source);
-    let new_tirs = analyze(
+    let new_tirs = analyze_with_pool(
         &new_uir,
         &mut new_pool,
         &mut new_sink,
@@ -413,7 +413,7 @@ fn flow_preserves_reserved_binding_recovery() {
     for (label, input) in cases {
         let mut context = CompilationContext::new();
         let (uir, mut pool, mut sink) = lower(&mut context, input);
-        let tirs = analyze(
+        let tirs = analyze_with_pool(
             &uir,
             &mut pool,
             &mut sink,
@@ -448,7 +448,7 @@ fn backend_rejects_stale_nominal_source() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
     uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -481,7 +481,7 @@ fn backend_rejects_old_nominal_type_after_layout_revision() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
     uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -524,7 +524,7 @@ fn backend_rejects_stale_error_member_in_return_type() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("error.ryo"), "error".into());
     uir.error_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -557,7 +557,7 @@ fn backend_rejects_stale_error_family_in_return_type() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -590,7 +590,7 @@ fn backend_rejects_stale_family_in_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -621,8 +621,12 @@ fn backend_rejects_revised_family_in_composite_union() {
     let input = "errors F:\n\tA\n\tB\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -658,7 +662,7 @@ fn backend_retains_singleton_family_provenance_in_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -689,8 +693,12 @@ fn backend_rejects_revised_singleton_family_in_composite_union() {
     let input = "errors F:\n\tA\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -731,8 +739,12 @@ fn backend_rejects_stale_family_in_inferred_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -781,8 +793,12 @@ fn backend_rejects_stale_family_in_match_binding_payload() {
     let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let _ = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -877,8 +893,12 @@ fn backend_rejects_stale_family_in_destructure_payload() {
     let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let _ = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -944,8 +964,12 @@ fn backend_distinguishes_singleton_family_from_its_member() {
     let input = "errors F:\n\tA\nerror B\nfn member() -> F.A!int:\n\treturn F.A\nfn alias() -> F!int:\n\treturn F.A\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -998,8 +1022,12 @@ fn inferred_match_join_preserves_family_in_both_arm_orders() {
     let input = "errors F:\n\tA\nfn member() -> F.A!int:\n\treturn 2\nfn alias() -> F!int:\n\treturn 1\nfn member_first() -> !int:\n\treturn match true:\n\t\ttrue: member()\n\t\tfalse: alias()\nfn alias_first() -> !int:\n\treturn match true:\n\t\ttrue: alias()\n\t\tfalse: member()\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,

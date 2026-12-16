@@ -12,7 +12,7 @@ pub(super) fn sp() -> Span {
     Span::EMPTY
 }
 
-pub(super) type RunOk = (Vec<Tir>, InternPool);
+pub(super) type RunOk = (Vec<Tir>, CompilationContext);
 
 pub(super) fn lower(input: &str) -> (Uir, InternPool, Vec<Diag>) {
     let mut pool = InternPool::new();
@@ -40,10 +40,10 @@ pub(super) fn lower(input: &str) -> (Uir, InternPool, Vec<Diag>) {
 }
 
 /// Lex + parse + astgen + sema. Returns either the typed TIR
-/// (alongside the pool) or the diagnostics that stopped one of
+/// (alongside the compilation context) or the diagnostics that stopped one of
 /// those stages.
 pub(super) fn run(input: &str) -> Result<RunOk, Vec<Diag>> {
-    let (uir, mut pool, diags) = lower(input);
+    let (uir, pool, diags) = lower(input);
     if diags
         .iter()
         .any(|diag| diag.severity == ryo_core::diag::Severity::Error)
@@ -51,65 +51,43 @@ pub(super) fn run(input: &str) -> Result<RunOk, Vec<Diag>> {
         return Err(diags);
     }
     let mut sink = DiagSink::new();
-    let mut context = CompilationContext::new();
-    let tirs = analyze(
-        &uir,
-        &mut pool,
-        &mut sink,
-        input,
-        Path::new("<test>"),
-        &mut context,
-    );
+    let mut context = CompilationContext::with_pool(pool);
+    let tirs = analyze(&uir, &mut sink, input, Path::new("<test>"), &mut context);
     if sink.has_errors() {
         return Err(sink.into_diags());
     }
-    Ok((tirs, pool))
+    Ok((tirs, context))
 }
 
 /// Variant that returns TIR even when sema reported errors —
 /// used to assert the "Unreachable + diag" invariant from §4.5.
-pub(super) fn run_with_errors(input: &str) -> (Vec<Tir>, Vec<Diag>, InternPool) {
-    let (tirs, diags, pool, _) = run_with_errors_and_context(input);
-    (tirs, diags, pool)
+pub(super) fn run_with_errors(input: &str) -> (Vec<Tir>, Vec<Diag>, CompilationContext) {
+    run_with_errors_and_context(input)
 }
 
 pub(super) fn run_with_errors_and_context(
     input: &str,
-) -> (Vec<Tir>, Vec<Diag>, InternPool, CompilationContext) {
-    let (uir, mut pool, diags) = lower(input);
+) -> (Vec<Tir>, Vec<Diag>, CompilationContext) {
+    let (uir, pool, diags) = lower(input);
     let mut sink = DiagSink::new();
     for diag in diags {
         sink.emit(diag);
     }
-    let mut context = CompilationContext::new();
-    let tirs = analyze(
-        &uir,
-        &mut pool,
-        &mut sink,
-        input,
-        Path::new("<test>"),
-        &mut context,
-    );
-    (tirs, sink.into_diags(), pool, context)
+    let mut context = CompilationContext::with_pool(pool);
+    let tirs = analyze(&uir, &mut sink, input, Path::new("<test>"), &mut context);
+    (tirs, sink.into_diags(), context)
 }
 
 fn analyze_return_flow(input: &str) -> Vec<Diag> {
-    let (uir, mut pool, diags) = lower(input);
+    let (uir, pool, diags) = lower(input);
     let mut sink = DiagSink::new();
     for diag in diags {
         sink.emit(diag);
     }
-    let mut context = CompilationContext::new();
-    let tirs = analyze(
-        &uir,
-        &mut pool,
-        &mut sink,
-        input,
-        Path::new("<test>"),
-        &mut context,
-    );
-    crate::pipeline::BuiltProgram::build(tirs, &pool)
-        .analyze(&pool, &mut sink)
+    let mut context = CompilationContext::with_pool(pool);
+    let tirs = analyze(&uir, &mut sink, input, Path::new("<test>"), &mut context);
+    crate::pipeline::BuiltProgram::build(tirs, context.pool())
+        .analyze(context.pool(), &mut sink)
         .expect("compatible test artifacts");
     sink.into_diags()
 }
@@ -151,8 +129,9 @@ pub(super) fn stmt_at(tir: &Tir, i: usize) -> TirRef {
 
 #[test]
 fn fills_types_on_flat_integer_var() {
-    let (tirs, pool) = run("x = 42").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("x = 42").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     // Implicit-main is now void; the var-decl itself is still int.
     assert_eq!(main.return_type, pool.void());
     let var_decl = stmt_at(main, 0);
@@ -161,7 +140,8 @@ fn fills_types_on_flat_integer_var() {
 
 #[test]
 fn infers_string_literal_type() {
-    let (tirs, pool) = run("x = \"hello\"").unwrap();
+    let (tirs, context) = run("x = \"hello\"").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     let v = main.var_decl_view(stmt_at(main, 0));
     assert_eq!(main.inst(v.initializer).ty, pool.str_());
@@ -169,21 +149,24 @@ fn infers_string_literal_type() {
 
 #[test]
 fn typed_variable_annotation_honored() {
-    let (tirs, pool) = run("x: int = 42").unwrap();
+    let (tirs, context) = run("x: int = 42").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     assert_eq!(main.inst(stmt_at(main, 0)).ty, pool.int());
 }
 
 #[test]
 fn bool_annotation_resolves() {
-    let (tirs, pool) = run("x: bool = true").unwrap();
+    let (tirs, context) = run("x: bool = true").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     assert_eq!(main.inst(stmt_at(main, 0)).ty, pool.bool_());
 }
 
 #[test]
 fn variable_reference_type_resolved() {
-    let (tirs, pool) = run("x = 42\ny = x").unwrap();
+    let (tirs, context) = run("x = 42\ny = x").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     let stmts = main.body_stmts();
     let v = main.var_decl_view(stmts.at(1));
@@ -195,8 +178,9 @@ fn variable_reference_type_resolved() {
 #[test]
 fn shadowed_bindings_have_distinct_ids_and_initializer_cannot_resolve_early() {
     let src = "fn main():\n\tvalue = 1\n\tif true:\n\t\tmut value = value + 1\n\tprint(value)\n";
-    let (tirs, pool) = run(src).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let declarations = (1..main.instructions.len())
         .filter_map(|index| {
             let reference = TirRef::from_raw(index as u32);
@@ -232,8 +216,9 @@ fn shadowed_bindings_have_distinct_ids_and_initializer_cannot_resolve_early() {
 #[test]
 fn compound_assignment_uses_each_shadows_resolved_binding_id() {
     let src = "fn main():\n\tmut value = 1\n\tif true:\n\t\tmut value = 2\n\t\tvalue += 3\n\tvalue += 4\n";
-    let (tirs, pool) = run(src).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let declarations = (1..main.instructions.len())
         .filter_map(|index| {
             let reference = TirRef::from_raw(index as u32);
@@ -306,8 +291,9 @@ fn unknown_type_does_not_cascade() {
 #[test]
 fn function_call_return_type_resolved() {
     let code = "fn double(x: int) -> int:\n\treturn x * 2\n\nfn main():\n\tn = double(3)\n";
-    let (tirs, pool) = run(code).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(code).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let var = stmt_at(main, 0);
     let view = main.var_decl_view(var);
     let init = main.inst(view.initializer);
@@ -317,24 +303,27 @@ fn function_call_return_type_resolved() {
 
 #[test]
 fn void_function_signature() {
-    let (tirs, pool) = run("fn greet():\n\tprint(\"hi\")\n\nfn main():\n\tgreet()\n").unwrap();
-    let greet = tir_named(&tirs, &pool, "greet");
+    let (tirs, context) = run("fn greet():\n\tprint(\"hi\")\n\nfn main():\n\tgreet()\n").unwrap();
+    let pool = context.pool();
+    let greet = tir_named(&tirs, pool, "greet");
     assert_eq!(greet.return_type, pool.void());
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert_eq!(main.return_type, pool.void());
 }
 
 #[test]
 fn explicit_void_return_annotation_resolves() {
-    let (tirs, pool) = run("fn greet() -> void:\n\treturn\nfn main():\n\tgreet()\n").unwrap();
-    assert_eq!(tir_named(&tirs, &pool, "greet").return_type, pool.void());
+    let (tirs, context) = run("fn greet() -> void:\n\treturn\nfn main():\n\tgreet()\n").unwrap();
+    let pool = context.pool();
+    assert_eq!(tir_named(&tirs, pool, "greet").return_type, pool.void());
 }
 
 #[test]
 fn explicit_never_return_annotation_resolves() {
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn stop() -> never:\n\tpanic(\"stop\")\nfn main():\n\treturn\n").unwrap();
-    assert_eq!(tir_named(&tirs, &pool, "stop").return_type, pool.never());
+    let pool = context.pool();
+    assert_eq!(tir_named(&tirs, pool, "stop").return_type, pool.never());
 }
 
 #[test]
@@ -352,7 +341,8 @@ fn print_call_has_void_type() {
     // `print(...)` as a bare expression statement is the
     // canonical M8a form. The Call instruction itself is
     // typed `void` since print returns no value.
-    let (tirs, pool) = run("print(\"Hello\\n\")").unwrap();
+    let (tirs, context) = run("print(\"Hello\\n\")").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     let stmt_ref = stmt_at(main, 0);
     let stmt = main.inst(stmt_ref);
@@ -377,7 +367,8 @@ fn binding_to_void_value_rejected() {
 
 #[test]
 fn int_equality_yields_bool() {
-    let (tirs, pool) = run("x = 1 == 2").unwrap();
+    let (tirs, context) = run("x = 1 == 2").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     let v = main.var_decl_view(stmt_at(main, 0));
     assert_eq!(main.inst(v.initializer).ty, pool.bool_());
@@ -415,7 +406,8 @@ fn bool_arithmetic_same_type_rejected_as_unsupported_op() {
 
 #[test]
 fn bool_literal_true_type() {
-    let (tirs, pool) = run("x = true").unwrap();
+    let (tirs, context) = run("x = true").unwrap();
+    let pool = context.pool();
     let main = &tirs[0];
     let v = main.var_decl_view(stmt_at(main, 0));
     assert_eq!(main.inst(v.initializer).ty, pool.bool_());
@@ -625,8 +617,9 @@ fn neg_on_bool_rejected() {
 
 #[test]
 fn neg_on_float_accepted() {
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn main():\n\tx: float = 1.5\n\ty = -x\n").expect("float neg should type-check");
+    let pool = context.pool();
     let main = &tirs[0];
     let fneg = main
         .instructions
@@ -693,7 +686,8 @@ fn type_error_emits_unreachable_and_keeps_going() {
 #[test]
 fn forward_reference_resolves() {
     let code = "fn main():\n\tn = helper(2)\n\nfn helper(x: int) -> int:\n\treturn x + 1\n";
-    let (tirs, pool) = run(code).unwrap();
+    let (tirs, context) = run(code).unwrap();
+    let pool = context.pool();
     // Both decls produced TIR.
     assert_eq!(tirs.len(), 2);
     // Source order is preserved in the result vec.
@@ -829,8 +823,9 @@ mod future {
 
 #[test]
 fn sema_float_literal_has_float_type() {
-    let (tirs, pool) = run("x = 1.5").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("x = 1.5").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let v = main.var_decl_view(stmt_at(main, 0));
     let init = main.inst(v.initializer);
     assert!(matches!(init.tag, TirTag::FloatConst));
@@ -839,8 +834,9 @@ fn sema_float_literal_has_float_type() {
 
 #[test]
 fn sema_float_arithmetic_lowers_to_fadd() {
-    let (tirs, pool) = run("x: float = 1.0\ny = x + 2.5").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("x: float = 1.0\ny = x + 2.5").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let v = main.var_decl_view(stmt_at(main, 1));
     let init = main.inst(v.initializer);
     assert!(matches!(init.tag, TirTag::FAdd));
@@ -849,8 +845,9 @@ fn sema_float_arithmetic_lowers_to_fadd() {
 
 #[test]
 fn sema_int_division_and_modulo_stay_int() {
-    let (tirs, pool) = run("a = 10\nb = 3\nq = a / b\nr = a % b").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("a = 10\nb = 3\nq = a / b\nr = a % b").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let q = main.var_decl_view(stmt_at(main, 2));
     let r = main.var_decl_view(stmt_at(main, 3));
     let q_init = main.inst(q.initializer);
@@ -863,8 +860,9 @@ fn sema_int_division_and_modulo_stay_int() {
 
 #[test]
 fn sema_ordering_returns_bool() {
-    let (tirs, pool) = run("x = 1 < 2").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("x = 1 < 2").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let v = main.var_decl_view(stmt_at(main, 0));
     let init = main.inst(v.initializer);
     assert!(matches!(init.tag, TirTag::ICmpLt));
@@ -873,8 +871,9 @@ fn sema_ordering_returns_bool() {
 
 #[test]
 fn sema_float_ordering_lowers_to_fcmp() {
-    let (tirs, pool) = run("x = 1.0 <= 2.0").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("x = 1.0 <= 2.0").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let v = main.var_decl_view(stmt_at(main, 0));
     assert!(matches!(main.inst(v.initializer).tag, TirTag::FCmpLe));
 }
@@ -991,8 +990,9 @@ fn panic_string_literal_ok() {
 
 #[test]
 fn panic_call_has_never_type() {
-    let (tirs, pool) = run("fn main():\n\tpanic(\"boom\")\n").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("fn main():\n\tpanic(\"boom\")\n").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let call_ref = stmt_at(main, 0);
     let inner = match main.inst(call_ref).data {
         TirData::UnOp(operand) => operand,
@@ -1003,8 +1003,9 @@ fn panic_call_has_never_type() {
 
 #[test]
 fn panic_lowers_to_ryo_panic_call() {
-    let (tirs, pool) = run("fn main():\n\tpanic(\"boom\")\n").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("fn main():\n\tpanic(\"boom\")\n").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     // Statement 0 is ExprStmt wrapping the call
     let stmt = stmt_at(main, 0);
     let call_ref = match main.inst(stmt).data {
@@ -1021,8 +1022,9 @@ fn panic_lowers_to_ryo_panic_call() {
 
 #[test]
 fn assert_desugars_to_if_with_panic() {
-    let (tirs, pool) = run("fn main():\n\tassert(false, \"oops\")\n").unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("fn main():\n\tassert(false, \"oops\")\n").unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let stmt = stmt_at(main, 0);
     let inner_ref = match main.inst(stmt).data {
         TirData::UnOp(operand) => operand,
@@ -1338,8 +1340,9 @@ fn direct_recursion_accepted() {
 #[test]
 fn direct_recursion_return_type_resolved() {
     let code = "fn fib(n: int) -> int:\n\tif n < 2:\n\t\treturn n\n\treturn fib(n - 1) + fib(n - 2)\n\nfn main():\n\tx = fib(10)\n";
-    let (tirs, pool) = run(code).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(code).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let v = main.var_decl_view(stmt_at(main, 0));
     assert_eq!(main.inst(v.initializer).ty, pool.int());
 }
@@ -1358,8 +1361,9 @@ fn mutual_recursion_accepted() {
 #[test]
 fn mutual_recursion_return_types_resolved() {
     let code = "fn is_even(n: int) -> bool:\n\tif n == 0:\n\t\treturn true\n\treturn is_odd(n - 1)\n\nfn is_odd(n: int) -> bool:\n\tif n == 0:\n\t\treturn false\n\treturn is_even(n - 1)\n\nfn main():\n\tx = is_even(4)\n\ty = is_odd(3)\n";
-    let (tirs, pool) = run(code).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(code).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let vx = main.var_decl_view(stmt_at(main, 0));
     let vy = main.var_decl_view(stmt_at(main, 1));
     assert_eq!(main.inst(vx.initializer).ty, pool.bool_());
@@ -1574,7 +1578,8 @@ fn add_chain_src(terms: usize) -> String {
 #[test]
 fn bounded_addition_chain_analyzes_without_overflow() {
     let terms = 255;
-    let (tirs, pool) = run(&add_chain_src(terms)).expect("bounded chain should analyze");
+    let (tirs, context) = run(&add_chain_src(terms)).expect("bounded chain should analyze");
+    let pool = context.pool();
     let main = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
@@ -1601,7 +1606,8 @@ fn bounded_right_nested_addition_chain_analyzes_without_overflow() {
     }
     src.push_str(")\n");
 
-    let (tirs, pool) = run(&src).expect("bounded right-nested chain should analyze");
+    let (tirs, context) = run(&src).expect("bounded right-nested chain should analyze");
+    let pool = context.pool();
     let main = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
@@ -1634,8 +1640,9 @@ fn nested_left_spines_add_chain(groups: usize, spine_terms: usize) -> String {
 fn nested_long_left_spines_analyze_without_overflow() {
     let groups = 3;
     let spine_terms = 70;
-    let (tirs, pool) = run(&nested_left_spines_add_chain(groups, spine_terms))
+    let (tirs, context) = run(&nested_left_spines_add_chain(groups, spine_terms))
         .expect("nested long left spines should analyze");
+    let pool = context.pool();
     let main = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
@@ -1674,7 +1681,8 @@ fn alternating_left_and_right_nested_chain_analyzes_without_overflow() {
     src.push_str(&suffix);
     src.push_str(")\n");
 
-    let (tirs, pool) = run(&src).expect("alternating nested chain should analyze");
+    let (tirs, context) = run(&src).expect("alternating nested chain should analyze");
+    let pool = context.pool();
     let main = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
@@ -1823,7 +1831,7 @@ fn invalid_body_map_blocks_declaration_registration() {
     let invalid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
 
-    let report = Sema::run(
+    let report = Sema::run_with_pool(
         &invalid,
         &mut pool,
         &mut sink,
@@ -1886,7 +1894,7 @@ fn invalid_type_expr_blocks_declaration_registration() {
     let invalid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
 
-    let report = Sema::run(
+    let report = Sema::run_with_pool(
         &invalid,
         &mut pool,
         &mut sink,

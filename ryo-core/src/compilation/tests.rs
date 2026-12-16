@@ -2,6 +2,7 @@ use super::CompilationContext;
 use crate::declaration::DeclarationError;
 use crate::source::SourceError;
 use crate::span::Span;
+use crate::types::InternPool;
 use crate::uir::UirBuilder;
 use std::path::PathBuf;
 
@@ -19,6 +20,18 @@ fn context_retains_pool_across_source_revisions() {
     let pool = context.pool();
     assert_eq!(pool.identity(), identity);
     assert_eq!(pool.str(name), "main");
+}
+
+#[test]
+fn with_pool_preserves_the_producer_identity() {
+    let mut pool = InternPool::new();
+    let identity = pool.identity();
+    let name = pool.intern_str("parsed");
+
+    let context = CompilationContext::with_pool(pool);
+
+    assert_eq!(context.pool().identity(), identity);
+    assert_eq!(context.pool().str(name), "parsed");
 }
 
 #[test]

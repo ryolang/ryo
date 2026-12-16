@@ -843,7 +843,7 @@ fn qualified_error_mixed_payload_fields_emit_one_targeted_diagnostic() {
     }
     let uir = generate(&ast, &mut pool, &mut sink);
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let _ = crate::sema::analyze(
+    let _ = crate::sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,

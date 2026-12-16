@@ -23,10 +23,11 @@ fn slice_yields_str_view() {
 #[test]
 fn slice_shorthand_forms_yield_views() {
     // `s[a:]`, `s[:b]`, `s[:]` — bounds omitted (§3.1).
-    let (tirs, diags, pool) =
+    let (tirs, diags, context) =
         run_with_errors("fn main():\n\ts: str = \"hello\"\n\ta = s[1:]\n\tb = s[:2]\n\tc = s[:]\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let slices: Vec<_> = main
         .instructions
         .iter()
@@ -41,20 +42,22 @@ fn slice_shorthand_forms_yield_views() {
 
 #[test]
 fn view_param_declared_type_and_borrow_mode() {
-    let (tirs, diags, pool) = run_with_errors("fn f(x: strview):\n\tprint(x)\n");
+    let (tirs, diags, context) = run_with_errors("fn f(x: strview):\n\tprint(x)\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let f = tir_named(&tirs, &pool, "f");
+    let f = tir_named(&tirs, pool, "f");
     assert_eq!(f.params[0].ty, pool.str_view());
     assert_eq!(f.params[0].mode, ParamMode::Borrow);
 }
 
 #[test]
 fn view_param_accepts_owned_str_via_conversion() {
-    let (tirs, diags, pool) = run_with_errors(
+    let (tirs, diags, context) = run_with_errors(
         "fn shout(text: strview):\n\tprint(text)\n\nfn main():\n\ts: str = \"hi\"\n\tshout(s)\n",
     );
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         main.instructions.iter().any(|i| i.tag == TirTag::ToView),
         "owned str → strview param must insert a ToView conversion (§3.4)"
@@ -64,11 +67,12 @@ fn view_param_accepts_owned_str_via_conversion() {
 #[test]
 fn view_param_accepts_view_arg_directly() {
     // E4: a view argument to a view parameter needs no conversion.
-    let (tirs, diags, pool) = run_with_errors(
+    let (tirs, diags, context) = run_with_errors(
         "fn shout(text: strview):\n\tprint(text)\n\nfn main():\n\ts: str = \"hi\"\n\tshout(s[0:1])\n",
     );
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         !main.instructions.iter().any(|i| i.tag == TirTag::ToView),
         "view → view must not insert ToView"
@@ -80,11 +84,12 @@ fn view_passes_to_owned_str_param_via_reborrow() {
     // P6': a view passed to an owned `str` parameter re-borrows —
     // sema inserts a ViewAsOwner conversion (cap=0 triple at codegen,
     // no allocation, call-scoped).
-    let (tirs, diags, pool) = run_with_errors(
+    let (tirs, diags, context) = run_with_errors(
         "fn show(s: str):\n\tprint(s)\n\nfn main():\n\ts: str = \"hi\"\n\tshow(s[0:1])\n",
     );
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         main.instructions
             .iter()
@@ -160,10 +165,11 @@ fn owned_to_view_binding_rejected() {
 
 #[test]
 fn view_annotation_over_slice_ok() {
-    let (tirs, diags, pool) =
+    let (tirs, diags, context) =
         run_with_errors("fn main():\n\ts: str = \"hi\"\n\tx: strview = s[0:1]\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert_eq!(main.inst(stmt_at(main, 1)).ty, pool.str_view());
 }
 
@@ -193,20 +199,23 @@ fn mixed_str_view_equality_accepted() {
 #[test]
 fn mixed_equality_wraps_str_side_in_view() {
     // §3.3/§3.4: the owned side of a mixed comparison is converted.
-    let (tirs, diags, pool) = run_with_errors("fn main():\n\ts: str = \"he\"\n\tx = s == s[0:2]\n");
+    let (tirs, diags, context) =
+        run_with_errors("fn main():\n\ts: str = \"he\"\n\tx = s == s[0:2]\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert!(main.instructions.iter().any(|i| i.tag == TirTag::ToView));
     assert!(main.instructions.iter().any(|i| i.tag == TirTag::StrCmpEq));
 }
 
 #[test]
 fn view_view_equality_accepted() {
-    let (tirs, diags, pool) = run_with_errors(
+    let (tirs, diags, context) = run_with_errors(
         "fn main():\n\ts: str = \"he\"\n\tif s[0:1] != s[1:2]:\n\t\tprint(\"ne\")\n",
     );
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     assert!(main.instructions.iter().any(|i| i.tag == TirTag::StrCmpNe));
     assert!(
         !main.instructions.iter().any(|i| i.tag == TirTag::ToView),
@@ -253,10 +262,11 @@ fn str_materialize_typechecks_to_owned_str() {
     // M8.4.1.2: `str(view)` materializes an owned copy — the result
     // type-checks as `str` and lowers to the synthesized
     // `__ryo_str_from_view` call.
-    let (tirs, diags, pool) =
+    let (tirs, diags, context) =
         run_with_errors("fn main():\n\ts: str = \"hi\"\n\tx: str = str(s[0:1])\n\tprint(x)\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {:?}", diags);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let init = main.var_decl_view(stmt_at(main, 1)).initializer;
     let call = main.inst(init);
     assert!(matches!(call.tag, TirTag::Call), "got {:?}", call.tag);

@@ -10,8 +10,9 @@ use ryo_core::types::TypeKind;
 #[test]
 fn struct_literal_type_checks() {
     let src = "struct Point:\n\tx: float\n\ty: float\n\nfn main():\n\tp = Point{x=1.0, y=2.0}\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let decl = main.var_decl_view(stmt_at(main, 0));
     let view = main.struct_lit_view(decl.initializer);
     assert_eq!(view.fields().count(), 2);
@@ -23,8 +24,9 @@ fn struct_literal_fields_emitted_in_canonical_order() {
     // Literal order is irrelevant after sema: the TIR payload is
     // sorted by declaration-order field index.
     let src = "struct Point:\n\tx: float\n\ty: float\n\nfn main():\n\tp = Point{y=2.0, x=1.0}\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let decl = main.var_decl_view(stmt_at(main, 0));
     let view = main.struct_lit_view(decl.initializer);
     let indices: Vec<u32> = view.fields().map(|(i, _)| i).collect();
@@ -101,11 +103,12 @@ fn literal_of_never_declared_struct_still_reports_unknown() {
 #[test]
 fn struct_literal_unknown_name_recovers() {
     let src = "fn main():\n\tp = Nope{x=1.0}\n";
-    let (tirs, diags, _p) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert!(any_code(&diags, DiagCode::UnknownType), "got {diags:?}");
     // Recovery: the slot is poisoned with an Unreachable, TIR stays
     // well-formed.
-    let main = tir_named(&tirs, &_p, "main");
+    let main = tir_named(&tirs, pool, "main");
     let decl = main.var_decl_view(stmt_at(main, 0));
     assert!(matches!(
         main.inst(decl.initializer).tag,
@@ -116,8 +119,9 @@ fn struct_literal_unknown_name_recovers() {
 #[test]
 fn field_access_resolves_type() {
     let src = "struct Point:\n\tx: float\n\nfn get(p: Point) -> float:\n\treturn p.x\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let get = tir_named(&tirs, &pool, "get");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let get = tir_named(&tirs, pool, "get");
     let ret = stmt_at(get, 0);
     let TirData::UnOp(operand) = get.inst(ret).data else {
         panic!("Return must carry TirData::UnOp");
@@ -346,8 +350,9 @@ fn print_struct_rewrites_to_debug_repr() {
     // M9.1: print() on a struct value is rewritten at the TIR level to
     // print(DebugRepr(arg)) — the repr temp is a normal str producer.
     let src = "struct Point:\n\tx: int\n\nfn main():\n\tp = Point{x=1}\n\tprint(p)\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         main.instructions.iter().any(|i| i.tag == TirTag::DebugRepr),
         "print(struct) must lower to a DebugRepr inst"
@@ -364,8 +369,9 @@ fn print_scalar_rewrites_to_debug_repr() {
         "fn main():\n\tprint(true)\n",
     ];
     for src in cases {
-        let (tirs, pool) = run(src).expect("sema ok");
-        let main = tir_named(&tirs, &pool, "main");
+        let (tirs, context) = run(src).expect("sema ok");
+        let pool = context.pool();
+        let main = tir_named(&tirs, pool, "main");
         assert!(
             main.instructions.iter().any(|i| i.tag == TirTag::DebugRepr),
             "print(int/float/bool) must lower to a DebugRepr inst: {src}"
@@ -378,8 +384,9 @@ fn derived_struct_equality_lowers_to_struct_eq() {
     // M9.1: `==` on an Eq-derived struct lowers to TirTag::StructEq —
     // BinOp payload, bool result.
     let src = "#[derive(Eq)] struct P:\n\tx: int\n\nfn main():\n\tp = P{x=1}\n\tq = P{x=2}\n\tr = p == q\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let eq = main
         .instructions
         .iter()
@@ -392,8 +399,9 @@ fn derived_struct_equality_lowers_to_struct_eq() {
 fn derived_struct_inequality_lowers_to_struct_ne() {
     // `!=` lowers to StructNe directly at sema — not StructEq + not.
     let src = "#[derive(Eq)] struct P:\n\tx: int\n\nfn main():\n\tp = P{x=1}\n\tq = P{x=2}\n\tr = p != q\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let ne = main
         .instructions
         .iter()
@@ -451,8 +459,9 @@ fn anon_eq_structural() {
     // the operator. A nested shape compares through the same
     // memberwise path as a nested derived struct.
     let src = "fn main():\n\tp = {x=1, y=2.0, s=\"a\", n={v=3}}\n\tq = {x=1, y=2.0, s=\"a\", n={v=3}}\n\tr = p == q\n\ts = p != q\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let eq = main
         .instructions
         .iter()
@@ -514,7 +523,7 @@ fn sema_rejects_nominal_cycles_duplicates_and_view_fields() {
         );
         let mut sink = DiagSink::new();
         let mut context = CompilationContext::new();
-        let _ = analyze(
+        let _ = analyze_with_pool(
             &uir,
             &mut pool,
             &mut sink,
@@ -595,10 +604,11 @@ fn sema_rejects_nominal_cycles_duplicates_and_view_fields() {
     );
 
     let src = "struct P:\n\tx: int\n\nstruct P:\n\tx: str\n\nfn main():\n\tvalue = P{x=1}\n";
-    let (tirs, diags, mut pool) = run_with_errors(src);
+    let (tirs, diags, mut context) = run_with_errors(src);
+    let pool = context.pool_mut();
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, DiagCode::DuplicateDeclaration);
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let ty = main
         .inst(main.var_decl_view(stmt_at(main, 0)).initializer)
         .ty;

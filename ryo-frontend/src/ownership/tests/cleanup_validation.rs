@@ -14,16 +14,17 @@ use ryo_core::flow::{Place, Terminator};
 /// last-use free.
 #[test]
 fn validator_accepts_straight_line_last_use() {
-    let (diags, mut sidecar, tirs, pool) =
+    let (diags, mut sidecar, tirs, context) =
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
     assert!(
         !sc.drops.is_empty(),
         "fixture must schedule at least one free"
     );
-    let flow = build_flow(&tirs[0], &pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
+    let flow = build_flow(&tirs[0], pool);
+    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -62,11 +63,12 @@ fn validator_accepts_oracle_example() {
 #[test]
 fn validator_accepts_if_else_borrows() {
     let src = "fn main():\n\ts = \"a\"\n\tif true:\n\t\tprint(s)\n\telse:\n\t\tprint(s)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
+    let flow = build_flow(&tirs[0], pool);
+    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -83,15 +85,16 @@ fn validator_accepts_if_else_borrows() {
 #[test]
 fn validator_accepts_match_by_move_arm() {
     let src = "enum Pair:\n\tBoth(str, str)\n\nfn main():\n\tp = Pair.Both(\"a\", \"b\")\n\tmatch p:\n\t\tBoth(x, _):\n\t\t\tprint(x)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
     assert!(
         !block_start_drops(&sc).is_empty(),
         "fixture must schedule at least one arm drop"
     );
-    let flow = build_flow(&tirs[0], &pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
+    let flow = build_flow(&tirs[0], pool);
+    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -108,11 +111,12 @@ fn validator_accepts_match_by_move_arm() {
 fn validator_accepts_loop_body_frees() {
     let src =
         "fn main():\n\tmut i = 0\n\twhile i < 3:\n\t\ts = \"x\"\n\t\tprint(s)\n\t\ti = i + 1\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(diags.is_empty(), "got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
+    let flow = build_flow(&tirs[0], pool);
+    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -127,11 +131,12 @@ fn validator_accepts_loop_body_frees() {
 /// have produces an invalid validation result.
 #[test]
 fn validator_rejects_drop_in_nonexistent_block() {
-    let (diags, mut sidecar, tirs, pool) =
+    let (diags, mut sidecar, tirs, context) =
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let mut sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let real = sc.drops[0];
     sc.drops.push(DropOp {
         position: DropPosition::PreTerminator {
@@ -156,7 +161,8 @@ fn validator_rejects_drop_in_nonexistent_block() {
 #[test]
 fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
     let src = "fn main():\n\tmut s = \"a\"\n\tif s.len() > 0:\n\t\ts = \"b\"\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -164,7 +170,7 @@ fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
         "clean program (warnings allowed — s is dead after); got {diags:?}"
     );
     let mut sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let if_stmt = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
         .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::IfStmt)
@@ -197,12 +203,13 @@ fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
 /// one place) and schedules both at one position.
 #[test]
 fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
-    let (diags, mut sidecar, tirs, pool) =
+    let (diags, mut sidecar, tirs, context) =
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
+    let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let mut sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, &pool);
+    let flow = build_flow(&tirs[0], pool);
+    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     // Any two distinct instructions naming one place.
     let refs: Vec<ryo_core::tir::TirRef> = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
@@ -323,13 +330,14 @@ fn path_check_harness(
     name: &str,
 ) -> (
     Vec<ryo_core::tir::Tir>,
-    InternPool,
+    ryo_core::compilation::CompilationContext,
     ryo_core::tir::TirRef,
     Flow,
     Ownership,
     FunctionSidecar,
 ) {
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -342,12 +350,12 @@ fn path_check_harness(
         .expect("fixture function exists");
     let own = cv::take_test_ownership(tirs[idx].name).expect("captured ownership");
     let sc = take_function_sidecar(&mut sidecar, idx);
-    let flow = build_flow(&tirs[idx], &pool);
+    let flow = build_flow(&tirs[idx], pool);
     let main_ref = tirs[idx]
         .body_stmts()
         .get(0)
         .unwrap_or(ryo_core::tir::TirRef::from_raw(1));
-    (tirs, pool, main_ref, flow, own, sc)
+    (tirs, context, main_ref, flow, own, sc)
 }
 
 fn naive_place_roots(
@@ -473,7 +481,8 @@ fn main():
 		Both(x, _):
 			print(x)
 "#;
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     let tir = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
@@ -660,20 +669,22 @@ fn run_path_checks(
 #[test]
 fn path_coverage_flags_branch_cleanup_removed() {
     let src = "fn main():\n\tmut s = \"a\"\n\tif s.len() > 0:\n\t\ts = \"b\"\n";
-    let (tirs, pool, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     // Remove the fall-through release and keep the replacement's release.
     sc.drops
         .retain(|d| !matches!(d.position, DropPosition::PreTerminator { .. }));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&tirs, &pool, &flow, &own, &sc, true);
+        run_path_checks(&tirs, pool, &flow, &own, &sc, true);
     }));
     assert!(
         r.is_err(),
         "removing one branch's cleanup while the sibling keeps its drop must flag"
     );
     // Positive pin: the intact schedule is accepted (real escapes).
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "main");
-    run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
+    run_path_checks(&tirs, pool, &flow, &own, &sc, false);
 }
 
 /// Negative pin: destruction scheduled before a branch AND
@@ -688,7 +699,8 @@ fn path_coverage_flags_branch_cleanup_removed() {
 #[test]
 fn path_double_destruction_flags_before_branch_and_at_join() {
     let src = "fn main():\n\tmut s = \"a\" + \"b\"\n\tif s.len() > 0:\n\t\ts = \"c\" + \"d\"\n";
-    let (tirs, pool, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     // The reassign's value is the binding's last write; its free is the
     // one to clone. Find the Assign step's value inst, then its free.
     let tir = tirs
@@ -725,7 +737,7 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
         span: last_use.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+        run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -739,15 +751,16 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
 #[test]
 fn path_double_destruction_flags_release_and_return_transfer() {
     let src = "fn identity(move s: str) -> str:\n\tprint(\"before\")\n\treturn s\n";
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "identity");
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "identity");
+    let pool = context.pool();
     let tir = tirs
         .iter()
         .find(|t| pool.str(t.name) == "identity")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, &pool);
+    let places = cv::TargetPlaces::build(tir, &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, &pool);
+    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
     let transfer = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
@@ -765,7 +778,7 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .get_mut(&place)
         .expect("transfer place exists")
         .push(release);
-    let table = cv::generation_table(tir, &flow, &pool, &index, &sc);
+    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
     let mut summary = cv::ValidationSummary::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cv::validate_no_path_double_destruction(
@@ -791,22 +804,23 @@ fn path_double_destruction_flags_release_and_return_transfer() {
 #[test]
 fn path_double_destruction_checks_same_block_reentry() {
     let src = "fn main():\n\tmut i = 0\n\ts = \"a\" + \"b\"\n\twhile i < 2:\n\t\tprint(s)\n\t\ti = i + 1\n\tprint(s)\n";
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     let tir = tirs
         .iter()
         .find(|t| pool.str(t.name) == "main")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, &pool);
+    let places = cv::TargetPlaces::build(tir, &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, &pool);
+    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
     let template = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::Destroy)
         .map(|(place, event)| (place, *event))
         .expect("the allocated string has a scheduled release");
-    let table = cv::generation_table(tir, &flow, &pool, &index, &sc);
+    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
     let roots = cv::place_roots(tir, &flow, &own, &sc, &reassign_orders_for(tir, &flow, &sc));
     let reachable = cv::reachable_blocks(&flow);
     let (place, template) = template;
@@ -884,7 +898,8 @@ fn path_double_destruction_checks_same_block_reentry() {
 #[test]
 fn path_coverage_flags_return_path_drop_removed() {
     let src = "fn main():\n\ts = \"a\"\n\tif true:\n\t\treturn\n\tprint(s)\n";
-    let (tirs, pool, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, flow, own, mut sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     // The epilogue free is the drop anchored on the return (a terminator
     // payload — the anchor is not a stepped instruction). The
     // fall-through last-use free's anchor IS a step — keep it.
@@ -900,15 +915,16 @@ fn path_coverage_flags_return_path_drop_removed() {
         "exactly the epilogue drop is removed"
     );
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&tirs, &pool, &flow, &own, &sc, true);
+        run_path_checks(&tirs, pool, &flow, &own, &sc, true);
     }));
     assert!(
         r.is_err(),
         "removing the return-path drop while the epilogue observation remains must flag"
     );
     // Positive pin: the intact schedule (both paths covered) passes.
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "main");
-    run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
+    run_path_checks(&tirs, pool, &flow, &own, &sc, false);
 }
 
 /// Positive pin: sibling-arm one-drop-per-arm and conditional events on
@@ -916,8 +932,9 @@ fn path_coverage_flags_return_path_drop_removed() {
 #[test]
 fn path_checks_accept_sibling_arm_drops() {
     let src = "fn main():\n\ts = \"a\"\n\tif true:\n\t\tprint(s)\n\telse:\n\t\tprint(s)\n";
-    let (tirs, pool, _main, flow, own, sc) = path_check_harness(src, "main");
-    run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
+    run_path_checks(&tirs, pool, &flow, &own, &sc, false);
 }
 
 /// Positive pin: an injected same-target double-anchor is not flagged
@@ -975,7 +992,7 @@ fn path_coverage_choose_false_path_cleanup_removed() {
     let src = "fn choose(flag: bool) -> str:\n\ts = \"hello\"\n\tif flag:\n\t\treturn s\n\tprint(s)\n\treturn \"fallback\"\n";
     // Intact schedule: accepted (both paths discharged).
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "choose");
-    run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     // Hand corruption: drop every step-anchored free (the false-path
     // last-use cleanup; the return transfers are payload-anchored and
     // stay). The false path now leaks — PROVEN INVALID.
@@ -991,7 +1008,7 @@ fn path_coverage_choose_false_path_cleanup_removed() {
         "the corruption must remove the false-path cleanup"
     );
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1036,7 +1053,7 @@ fn view_protection_flags_release_before_view_use() {
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1053,10 +1070,11 @@ fn view_protection_flags_release_before_view_use() {
 #[test]
 fn view_protection_non_exact_release_counts_not_proved() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
-    let (tirs, pool, _main, mut flow, own, sc) = path_check_harness(src, "main");
+    let (tirs, context, _main, mut flow, own, sc) = path_check_harness(src, "main");
+    let pool = context.pool();
     // The intact compound-condition schedule resolves exactly and
     // passes with every check proved.
-    let summary = run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert_eq!(
         summary.views_not_proved, 0,
         "the intact compound-condition schedule proves its view checks: {summary:?}"
@@ -1070,7 +1088,7 @@ fn view_protection_non_exact_release_counts_not_proved() {
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
     // The corrupted schedule must NOT panic; the non-exact release is
     // counted as NOT PROVED (the only honest verdict for an estimate).
-    let summary = run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert!(
         summary.views_not_proved > 0,
         "a non-exact release position must yield NOT PROVED accounting: {summary:?}"
@@ -1080,7 +1098,8 @@ fn view_protection_non_exact_release_counts_not_proved() {
 #[test]
 fn unresolved_cleanup_position_is_reported_as_invalid() {
     let source = "fn main():\n\ts = \"cleanup position\"\n\tprint(s)\n";
-    let (tirs, pool, _main, flow, own, mut sidecar) = path_check_harness(source, "main");
+    let (tirs, context, _main, flow, own, mut sidecar) = path_check_harness(source, "main");
+    let pool = context.pool();
     let drop = sidecar
         .drops
         .first_mut()
@@ -1092,7 +1111,7 @@ fn unresolved_cleanup_position_is_reported_as_invalid() {
     let summary = cv::validate_cleanup(
         &tirs[0],
         &flow,
-        &pool,
+        pool,
         &own,
         &sidecar,
         &reassign_orders_for(&tirs[0], &flow, &sidecar),
@@ -1120,7 +1139,7 @@ fn displacement_release_removed_while_write_stays() {
     let src = "fn main():\n\tmut s = \"a\" + \"x\"\n\ts = \"b\" + \"y\"\n\tprint(s)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
     // Intact: accepted (the displacement release exists).
-    run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     // Corruption: remove the displacement release (keep the write).
     let mut sc = sc;
     let before = sc.free_on_reassign.iter().flatten().count();
@@ -1129,7 +1148,7 @@ fn displacement_release_removed_while_write_stays() {
         *slot = None;
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1144,7 +1163,7 @@ fn displacement_release_removed_while_write_stays() {
 fn displacement_release_before_overwrite_accepted() {
     let src = "fn main():\n\tmut s = \"a\" + \"x\"\n\tprint(s)\n\ts = \"b\" + \"y\"\n\tprint(s)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
 }
 
 /// Promotion pin: a promotion buffer's release removed (all anchors of the
@@ -1157,7 +1176,7 @@ fn promo_release_removed_flags() {
     let src = "fn f(p: str):\n\tv = p[0:8]\n\tprint(v)\n\nfn main():\n\tf(\"0123456789012345678901234567890123456789\")\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "f");
     // Intact: accepted.
-    run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     // Corruption: remove EVERY release of the base (the normal anchor
     // and the return-epilogue copies) — the alloc leaks.
     let mut sc = sc;
@@ -1171,7 +1190,7 @@ fn promo_release_removed_flags() {
     );
     sc.promotion_frees.clear();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1188,7 +1207,7 @@ fn promo_release_removed_flags() {
 fn promo_branch_conditional_releases_accepted() {
     let src = "fn f(p: str, c: bool):\n\tv = p[0:8]\n\tif c:\n\t\tprint(v)\n\telse:\n\t\tprint(v)\n\nfn main():\n\tf(\"0123456789012345678901234567890123456789\", true)\n\tf(\"0123456789012345678901234567890123456789\", false)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "f");
-    run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
 }
 
 // ─── View-backed coverage (the exemption is gone) ────────────────────────
@@ -1202,7 +1221,7 @@ fn promo_branch_conditional_releases_accepted() {
 fn view_base_coverage_accepts_intact_branch_cleanup() {
     let src = "fn f(c: bool):\n\tmut s = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tprint(v)\n\tif c:\n\t\ts = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\nfn main():\n\tf(true)\n\tf(false)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "f");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the intact view-touched schedule proves out: {summary:?}"
@@ -1226,7 +1245,7 @@ fn view_base_coverage_flags_arm_displacement_removed() {
         *slot = None;
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1250,7 +1269,7 @@ fn view_base_coverage_flags_sibling_dead_drop_removed() {
         "the corruption must remove the fall-through dead drop"
     );
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(
         r.is_err(),
@@ -1264,7 +1283,7 @@ fn view_base_coverage_flags_sibling_dead_drop_removed() {
 fn view_base_coverage_accepts_nested_views() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tw = s[0:4]\n\tv = w[1:3]\n\tprint(v)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the nested-view schedule proves out: {summary:?}"
@@ -1278,7 +1297,7 @@ fn view_base_coverage_accepts_nested_views() {
 fn view_base_coverage_accepts_shadowed_reassigned_owner() {
     let src = "fn main():\n\tcond = \"ab\".len() > 0\n\tmut x = \"0123456789012345678901234567890123456789\"\n\tv = x[0:2]\n\tprint(v)\n\tif cond:\n\t\tmut x = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\t\tx = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n\tprint(x)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the shadowed/reassigned schedule proves out: {summary:?}"
@@ -1294,7 +1313,7 @@ fn view_base_coverage_accepts_shadowed_reassigned_owner() {
 fn view_base_coverage_accepts_loop_deferred_cleanup() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the loop-deferred schedule proves out: {summary:?}"
@@ -1308,7 +1327,7 @@ fn view_base_coverage_accepts_loop_deferred_cleanup() {
 fn view_base_coverage_accepts_valid_transfer() {
     let src = "fn f() -> str:\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tprint(v)\n\treturn s\n\nfn main():\n\tprint(f())\n\tprint(\"\\n\")\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "f");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the transfer schedule proves out: {summary:?}"
@@ -1322,7 +1341,7 @@ fn view_base_coverage_accepts_valid_transfer() {
 fn view_base_coverage_accepts_independent_promotion_buffers() {
     let src = "fn f(a: str, b: str, c: bool):\n\tif c:\n\t\tv = a[0:8]\n\t\tprint(v)\n\telse:\n\t\tw = b[8:16]\n\t\tprint(w)\n\nfn main():\n\tf(\"0123456789012345678901234567890123456789aaaa\", \"0123456789012345678901234567890123456789bbbb\", true)\n\tf(\"0123456789012345678901234567890123456789aaaa\", \"0123456789012345678901234567890123456789bbbb\", false)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "f");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the independent promotion buffers prove out: {summary:?}"
@@ -1397,7 +1416,7 @@ fn view_protection_flags_release_before_next_iteration_use() {
     });
     // The view-protection walk itself proves the UAF direction.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_view_protection_only(&_t, &_p, &flow, &own, &sc);
+        run_view_protection_only(&_t, _p.pool(), &flow, &own, &sc);
     }));
     let err = r.expect_err("the release must reach the next iteration's use");
     let msg = panic_message(&err);
@@ -1408,7 +1427,7 @@ fn view_protection_flags_release_before_next_iteration_use() {
     // And the full pipeline rejects the schedule too (the clone also
     // double-fires with the original at the exit).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+        run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     }));
     assert!(r.is_err(), "the corrupted schedule must be rejected");
 }
@@ -1438,7 +1457,7 @@ fn view_protection_flags_release_at_continue_before_next_use() {
         span: base_free.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_view_protection_only(&_t, &_p, &flow, &own, &sc);
+        run_view_protection_only(&_t, _p.pool(), &flow, &own, &sc);
     }));
     let err = r.expect_err("the continue-path release must reach the next iteration's use");
     let msg = panic_message(&err);
@@ -1468,7 +1487,7 @@ fn panic_message(err: &Box<dyn std::any::Any + Send>) -> String {
 fn view_protection_accepts_per_iteration_reinitialization() {
     let src = "fn main():\n\tmut i = 0\n\twhile i < 3 and true:\n\t\tt = \"0123456789012345678901234567890123456789\" + int_to_str(i)\n\t\tv = t[0:2]\n\t\tprint(v)\n\t\ti += 1\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the per-iteration reinitialization proves out: {summary:?}"
@@ -1481,7 +1500,7 @@ fn view_protection_accepts_per_iteration_reinitialization() {
 fn view_protection_accepts_nested_loops() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tmut j = 0\n\t\twhile j < 2 or false:\n\t\t\tprint(v)\n\t\t\tj += 1\n\t\ti += 1\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the nested-loop schedule proves out: {summary:?}"
@@ -1495,7 +1514,7 @@ fn view_protection_accepts_nested_loops() {
 fn view_protection_accepts_zero_iteration_path() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\ti += 1\n\tprint(v)\n";
     let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "main");
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.proof_complete(),
         "the zero-iteration schedule proves out: {summary:?}"
@@ -1515,9 +1534,10 @@ fn promo_non_exact_release_counts_not_proved() {
     // view's last use is inside the loop; the freeze machinery defers
     // the free to the loop exit).
     let src = "fn scan(s: str):\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n\nfn main():\n\tscan(\"0123456789012345678901234567890123456789\")\n";
-    let (tirs, pool, _m, mut flow, own, sc) = path_check_harness(src, "scan");
+    let (tirs, context, _m, mut flow, own, sc) = path_check_harness(src, "scan");
+    let pool = context.pool();
     // Intact: the loop-deferred promo schedule proves out.
-    let summary = run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert!(
         summary.promo_pairings > 0,
         "fixture must schedule promotion pairings"
@@ -1537,7 +1557,7 @@ fn promo_non_exact_release_counts_not_proved() {
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
     // No check may assert from an estimated position — and the pairing
     // must be accounted as NOT PROVED.
-    let summary = run_path_checks(&tirs, &pool, &flow, &own, &sc, false);
+    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert!(
         summary.promo_pairings_not_proved > 0,
         "a non-exact promo release must yield NOT PROVED accounting: {summary:?}"
@@ -1568,7 +1588,7 @@ fn unreachable_events_create_no_false_obligations() {
         binding: None,
         span: parked.span,
     });
-    let summary = run_path_checks(&_t, &_p, &flow, &own, &sc, false);
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
     assert!(
         summary.events_unreachable >= 1,
         "the parked release is unreachable and must be counted: {summary:?}"
@@ -1610,7 +1630,8 @@ fn validator_corpus_satisfies_proof_completeness() {
     ];
     let mut totals = cv::ValidationSummary::default();
     for (n, src) in fixtures.iter().enumerate() {
-        let (_diags, sidecar, _tirs, _pool) = check_src_full(src);
+        let (_diags, sidecar, _tirs, context) = check_src_full(src);
+        let pool = context.pool();
         for f in &sidecar.functions {
             let v = f
                 .validation
@@ -1618,7 +1639,7 @@ fn validator_corpus_satisfies_proof_completeness() {
             assert!(
                 v.proof_complete(),
                 "corpus fixture {n} body {:?} must prove complete: {v:?}",
-                _pool.str(f.name)
+                pool.str(f.name)
             );
             totals.positions += v.positions;
             totals.pairs_examined += v.pairs_examined;
@@ -1655,14 +1676,15 @@ fn validator_corpus_satisfies_proof_completeness() {
 fn skipped_validation_does_not_prove_completeness() {
     assert!(!cv::ValidationSummary::default().proof_complete());
     let src = "fn main():\n\tprint(1)\n";
-    let (_, mut sidecar, tirs, pool) = check_src_full(src);
+    let (_, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     let sc = take_function_sidecar(&mut sidecar, 0);
-    let flow = build_flow(&tirs[0], &pool);
+    let flow = build_flow(&tirs[0], pool);
     let own = cv::take_test_ownership(tirs[0].name).expect("ownership recorded");
     let summary = cv::validate_cleanup(
         &tirs[0],
         &flow,
-        &pool,
+        pool,
         &own,
         &sc,
         &reassign_orders_for(&tirs[0], &flow, &sc),

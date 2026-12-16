@@ -16,7 +16,7 @@ fn direct_catch_widened_span_preserves_source() {
     assert!(parse_diags.is_empty());
     let mut sink = DiagSink::new();
     let uir = astgen::generate(&program, &mut pool, &mut sink);
-    let _tirs = sema::analyze(
+    let _tirs = sema::analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,

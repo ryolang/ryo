@@ -12,7 +12,8 @@ fn main():
 	s = "c" + "d"
 	s = "e" + "f"
 "#;
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -25,7 +26,7 @@ fn main():
         .expect("main TIR");
     let tir = &tirs[main];
     let sc = take_function_sidecar(&mut sidecar, main);
-    let flow = build_flow(tir, &pool);
+    let flow = build_flow(tir, pool);
     let reseats: Vec<TirRef> = sc
         .assign_binding
         .iter()
@@ -80,7 +81,8 @@ fn run(flag: bool):
 		s = "cccccccccccccccccccccccccccccccccccccccc" + "d"
 	print("end")
 "#;
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -158,7 +160,8 @@ fn main():
 		i += 1
 	print("done")
 "#;
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -238,7 +241,8 @@ fn shadowed_binding_reassign_does_not_suppress_outer_owner_free() {
     // buffer then leaked on every run (the `if false:` reassign-Free
     // never fires to release it).
     let src = "fn main():\n\tmut x = \"outer_a\"\n\tif false:\n\t\tx = \"outer_b\"\n\tprint(x)\n\tif true:\n\t\tmut x = \"s0\"\n\t\tx = \"s1\"\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -279,7 +283,8 @@ fn sibling_scope_bindings_do_not_share_reassign_sets() {
     // their own `x`. An arm's reassign must not count toward the other
     // arm's binding suppression set.
     let src = "fn main():\n\tif true:\n\t\tmut x = \"a1\"\n\t\tx = \"a2\"\n\telse:\n\t\tmut x = \"b1\"\n\t\tx = \"b2\"\n\tprint(1)\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -347,7 +352,8 @@ fn f(n: int) -> str:
 fn main():
 	print(f(3))
 "#;
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()

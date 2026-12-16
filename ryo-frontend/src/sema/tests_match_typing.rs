@@ -17,8 +17,9 @@ fn value_join_emits_typed_match_with_arm_bindings() {
     // `int` (the joined arm type) and arm 0 carries its payload binding
     // on the wire: (field 0, `v`, int) in declaration-order index form.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tx = match o:\n\t\tOpt.Some(v): v\n\t\tOpt.None: 0\n";
-    let (tirs, pool) = run(src).expect("typed match compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("typed match compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert!(matches!(main.inst(m).tag, TirTag::Match));
     assert_eq!(main.inst(m).ty, pool.int());
@@ -52,8 +53,9 @@ fn never_joins_freely_and_statement_arm_bodies_wire_as_stmts() {
     // The statement-arm body rides the wire as a stmt list (the Return
     // inst), not an expr operand.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn f(o: Opt) -> int:\n\tx = match o:\n\t\tOpt.Some(v): return v\n\t\tOpt.None: 0\n\treturn x\n";
-    let (tirs, pool) = run(src).expect("never-arm join compiles");
-    let f = tir_named(&tirs, &pool, "f");
+    let (tirs, context) = run(src).expect("never-arm join compiles");
+    let pool = context.pool();
+    let f = tir_named(&tirs, pool, "f");
     let m = match_in_var_init(f, 0);
     assert_eq!(f.inst(m).ty, pool.int());
     let view = f.match_view(m);
@@ -77,8 +79,9 @@ fn all_never_match_types_as_never() {
     // void function whose body is that match satisfies return-flow
     // analysis through the ExprStmt-never rule.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn f(o: Opt) -> int:\n\tmatch o:\n\t\tOpt.Some(v):\n\t\t\treturn v\n\t\tOpt.None:\n\t\t\treturn 0\n";
-    let (tirs, pool) = run(src).expect("all-never match compiles");
-    let f = tir_named(&tirs, &pool, "f");
+    let (tirs, context) = run(src).expect("all-never match compiles");
+    let pool = context.pool();
+    let f = tir_named(&tirs, pool, "f");
     let m = match_stmt_operand(f, 0);
     assert_eq!(f.inst(m).ty, pool.never(), "all-never match is never");
 }
@@ -90,7 +93,8 @@ fn panic_expr_arm_joins_as_diverging_no_e0017() {
     // still types as int from the value arm) — not the E0017
     // value-position rejection a never-typed expression usually gets.
     let src = "fn main():\n\tx = match true:\n\t\ttrue: 1\n\t\tfalse: panic(\"no\")\n\tprint(x)\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -98,7 +102,7 @@ fn panic_expr_arm_joins_as_diverging_no_e0017() {
         "no E0017 for the panic arm: {diags:?}"
     );
     assert_eq!(diags.len(), 0, "the mixed value/diverging match is clean");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 0);
     assert_eq!(
         main.inst(m).ty,
@@ -121,7 +125,8 @@ fn all_diverging_panic_and_return_arms_type_never() {
     // Reviewer-round pair: `panic(...)` (expr arm) and `return` (statement arm)
     // in one match — both diverge, the join is `never`, no E0017.
     let src = "fn f(b: bool) -> int:\n\tmatch b:\n\t\ttrue: panic(\"a\")\n\t\tfalse: return 7\n\nfn main():\n\tprint(f(false))\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
@@ -129,7 +134,7 @@ fn all_diverging_panic_and_return_arms_type_never() {
         "no E0017 for the panic arm: {diags:?}"
     );
     assert_eq!(diags.len(), 0, "the all-diverging match is clean");
-    let f = tir_named(&tirs, &pool, "f");
+    let f = tir_named(&tirs, pool, "f");
     let m = match_stmt_operand(f, 0);
     assert_eq!(f.inst(m).ty, pool.never(), "all-diverging match is never");
 }
@@ -141,7 +146,8 @@ fn view_result_is_rejected_with_e0137() {
     // type and the deferral, and the match recovers error-typed (so
     // codegen's eval_inst_view can never see a Match).
     let src = "fn main():\n\ts = \"hello\"\n\tv = match true:\n\t\ttrue: s[0:2]\n\t\tfalse: s[2:4]\n\tprint(v)\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     let diag = diags
         .iter()
         .find(|d| d.code == DiagCode::MatchViewResult)
@@ -154,7 +160,7 @@ fn view_result_is_rejected_with_e0137() {
         );
     }
     assert_eq!(diags.len(), 1, "exactly one error: {diags:?}");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert!(
         matches!(main.inst(m).tag, TirTag::Unreachable),
@@ -185,7 +191,8 @@ fn arm_type_mismatch_is_e0134_naming_both_types() {
     // offending arm's body, and the errored match recovers with the
     // error-typed sentinel.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tx = match o:\n\t\tOpt.Some(v): v\n\t\tOpt.None: \"s\"\n";
-    let (tirs, diags, pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     let diag = diags
         .iter()
         .find(|d| d.code == DiagCode::ArmTypeMismatch)
@@ -206,7 +213,7 @@ fn arm_type_mismatch_is_e0134_naming_both_types() {
     assert_eq!(diags.len(), 1, "exactly one error: {diags:?}");
     // Recovery shape: an errored match is the Unreachable sentinel with
     // the error type — never a partially-typed Match.
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert!(
         matches!(main.inst(m).tag, TirTag::Unreachable),
@@ -298,14 +305,16 @@ fn all_void_match_allows_fallthrough_and_types_void() {
     // arm): no E0135, and the match types as void. Both arm shapes —
     // the single-line void call and a block arm that falls through.
     let src = "fn main():\n\tmatch \"a\":\n\t\t_: print(\"x\")\n";
-    let (tirs, pool) = run(src).expect("void match compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("void match compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 0);
     assert_eq!(main.inst(m).ty, pool.void(), "void arms join to void");
 
     let src = "fn main():\n\tmatch \"a\":\n\t\t_:\n\t\t\tprint(\"x\")\n";
-    let (tirs, pool) = run(src).expect("fallthrough void match compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("fallthrough void match compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 0);
     assert_eq!(
         main.inst(m).ty,
@@ -345,11 +354,12 @@ fn owned_scrutinee_binds_non_copy_field_and_emits_owner_token() {
     // bind — exactly one FieldAccess owner token immediately before the
     // Match, keyed on the binding (never evaluated by codegen).
     let src = "enum Opt:\n\tSome(value: str)\n\tNone\n\nfn main():\n\to = Opt.Some{value=\"hi\"}\n\tmatch o:\n\t\tOpt.Some(v): print(v)\n\t\tOpt.None: print(\"none\")\n";
-    let (tirs, pool) = run(src).expect("owned scrutinee binds by move");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("owned scrutinee binds by move");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 1);
     assert_eq!(main.inst(m).ty, pool.void());
-    let owners = main.match_by_move_owner_refs(m, &pool);
+    let owners = main.match_by_move_owner_refs(m, pool);
     assert_eq!(owners.len(), 1, "one owner token for the str binding");
     let token = owners[0];
     assert_eq!(token.index(), m.index() - 1, "token immediately precedes");
@@ -379,12 +389,13 @@ fn copy_bindings_skip_owner_tokens() {
     // Copy-typed payload binds copy out of the scrutinee — no owner
     // tokens at all, even on a borrowed scrutinee.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tx = match &o:\n\t\tOpt.Some(v): v\n\t\tOpt.None: 0\n";
-    let (tirs, pool) = run(src).expect("Copy payload on a borrow is fine");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("Copy payload on a borrow is fine");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert_eq!(main.inst(m).ty, pool.int());
     assert!(
-        main.match_by_move_owner_refs(m, &pool).is_empty(),
+        main.match_by_move_owner_refs(m, pool).is_empty(),
         "Copy bindings emit no owner tokens"
     );
 }
@@ -394,8 +405,9 @@ fn wildcard_arm_on_borrow_suppresses_no_binds() {
     // `Some(_):` on a borrowed scrutinee binds nothing — no E0133, and
     // no owner tokens or bindings on the wire.
     let src = "enum Opt:\n\tSome(value: str)\n\tNone\n\nfn main():\n\to = Opt.Some{value=\"hi\"}\n\tmatch &o:\n\t\tOpt.Some(_): print(\"some\")\n\t\tOpt.None: print(\"none\")\n";
-    let (tirs, pool) = run(src).expect("wildcard arm on a borrow is fine");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("wildcard arm on a borrow is fine");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 1);
     assert_eq!(main.inst(m).ty, pool.void());
     assert_eq!(main.match_view(m).arm(0).binding_count(), 0);
@@ -494,8 +506,9 @@ fn arm_bindings_do_not_leak_past_the_match() {
 #[test]
 fn same_binding_name_in_different_arms_is_allowed() {
     let src = "enum Two:\n\tA(v: int)\n\tB(v: int)\n\nfn main():\n\tt = Two.A{v=1}\n\tx = match t:\n\t\tTwo.A(v): v\n\t\tTwo.B(v): v * 2\n";
-    let (tirs, pool) = run(src).expect("per-arm scopes never collide");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("per-arm scopes never collide");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     let v = pool.find_str("v").expect("`v` interned");
@@ -547,10 +560,11 @@ fn owner_tokens_follow_arm_then_binding_order() {
     // before the Match in arm order, then binding order within each arm
     // — the exact layout `match_by_move_owner_refs` recovers.
     let src = "enum E:\n\tPair(a: str, b: str)\n\tSolo(s: str)\n\nfn main():\n\te = E.Pair{a=\"a\", b=\"b\"}\n\tx = match e:\n\t\tE.Pair(a, b): 0\n\t\tE.Solo(s): 1\n";
-    let (tirs, pool) = run(src).expect("multi-bind match compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("multi-bind match compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
-    let owners = main.match_by_move_owner_refs(m, &pool);
+    let owners = main.match_by_move_owner_refs(m, pool);
     assert_eq!(owners.len(), 3, "one token per by-move binding");
     for (i, token) in owners.iter().enumerate() {
         assert_eq!(
@@ -592,8 +606,9 @@ fn literal_discriminants_round_trip_folded_values() {
     // folded forms; the wildcard arm is the catch-all encoding.
     let src =
         "fn main():\n\tn = 5\n\tx = match n:\n\t\t0: \"zero\"\n\t\t-1: \"neg\"\n\t\t_: \"other\"\n";
-    let (tirs, pool) = run(src).expect("literal arms type");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("literal arms type");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert_eq!(main.inst(m).ty, pool.str_());
     let view = main.match_view(m);
@@ -602,16 +617,18 @@ fn literal_discriminants_round_trip_folded_values() {
     assert_eq!(view.arm(2).discriminant, Discriminant::Wildcard);
 
     let src = "fn main():\n\tb = true\n\tx = match b:\n\t\ttrue: 1\n\t\tfalse: 0\n";
-    let (tirs, pool) = run(src).expect("bool arms type");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("bool arms type");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     assert_eq!(view.arm(0).discriminant, Discriminant::Bool(true));
     assert_eq!(view.arm(1).discriminant, Discriminant::Bool(false));
 
     let src = "fn main():\n\ts = \"a\"\n\tx = match s:\n\t\t\"quit\": 1\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("str arms type");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("str arms type");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     let quit = pool.find_str("quit").expect("`quit` interned");
@@ -626,8 +643,9 @@ fn anon_arm_encodes_placeholder_wildcard_discriminant() {
     // A clean M12 anon match necessarily has a real `_:` arm (E0129
     // otherwise).
     let src = "fn main():\n\tp = {x=1, y=2}\n\tx = match p:\n\t\t{x=px, y=_}: px\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("anon-arm match compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("anon-arm match compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert_eq!(main.inst(m).ty, pool.int());
     let view = main.match_view(m);
@@ -674,12 +692,13 @@ fn nested_matches_keep_their_owner_tokens_separate() {
     // own tokens — the inner emission is fully inside the outer arm's
     // body region.
     let src = "enum Opt:\n\tSome(value: str)\n\tNone\n\nfn main():\n\ta = Opt.Some{value=\"a\"}\n\tb = Opt.Some{value=\"b\"}\n\tmatch a:\n\t\tOpt.Some(v):\n\t\t\ty = match b:\n\t\t\t\tOpt.Some(w): w\n\t\t\t\tOpt.None: \"\"\n\t\t\tprint(y)\n\t\t\tprint(v)\n\t\tOpt.None:\n\t\t\tprint(\"none\")\n";
-    let (tirs, pool) = run(src).expect("nested matches compile");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("nested matches compile");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let outer = match_stmt_operand(main, 2);
     let view = main.match_view(outer);
     assert_eq!(view.len(), 2);
-    let outer_owners = main.match_by_move_owner_refs(outer, &pool);
+    let outer_owners = main.match_by_move_owner_refs(outer, pool);
     assert_eq!(outer_owners.len(), 1, "outer match: one by-move bind (v)");
     assert_eq!(
         outer_owners[0].index(),
@@ -694,7 +713,7 @@ fn nested_matches_keep_their_owner_tokens_separate() {
         "the arm's first stmt binds the inner match, got {:?}",
         main.inst(inner).tag
     );
-    let inner_owners = main.match_by_move_owner_refs(inner, &pool);
+    let inner_owners = main.match_by_move_owner_refs(inner, pool);
     assert_eq!(inner_owners.len(), 1, "inner match: one by-move bind (w)");
     assert_eq!(
         inner_owners[0].index(),
@@ -712,8 +731,9 @@ fn diverging_inner_match_makes_the_statement_arm_never() {
     // diverges: the arm is `never`, no E0135, and an all-never outer
     // match types as never.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn f(o: Opt) -> int:\n\tmatch o:\n\t\tOpt.Some(v):\n\t\t\tmatch v:\n\t\t\t\t0: return 0\n\t\t\t\t_: return 1\n\t\tOpt.None:\n\t\t\treturn 2\n";
-    let (tirs, pool) = run(src).expect("diverging inner match compiles");
-    let f = tir_named(&tirs, &pool, "f");
+    let (tirs, context) = run(src).expect("diverging inner match compiles");
+    let pool = context.pool();
+    let f = tir_named(&tirs, pool, "f");
     let outer = match_stmt_operand(f, 0);
     assert_eq!(
         f.inst(outer).ty,

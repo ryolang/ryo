@@ -12,8 +12,9 @@ fn variant_construct_all_three_shapes_type_checks() {
     // (a) unit (via bare `Color.Red` reinterpretation), tuple, and
     // named-field constructions all produce typed EnumLit instructions.
     let src = "enum Color:\n\tRed\n\tGreen\n\nenum Result:\n\tSuccess(int)\n\tError(message: str)\n\nenum Shape:\n\tCircle(float)\n\tRectangle(width: float, height: float)\n\nfn main():\n\tc = Color.Red\n\tr = Result.Success(5)\n\ts = Shape.Circle(5.0)\n\tt = Shape.Rectangle{width=1.0, height=2.0}\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let expect = [("c", 0usize), ("r", 1), ("s", 1), ("t", 2)];
     for (i, (name, argc)) in expect.iter().enumerate() {
         let decl = main.var_decl_view(stmt_at(main, i));
@@ -40,8 +41,9 @@ fn unit_variant_access_is_typed_enum_lit() {
     // unbound uppercase-led object ident as an enum type and the member
     // as a unit variant, lowering to a zero-arg EnumLit.
     let src = "enum Color:\n\tRed\n\tGreen\n\nfn main():\n\tc = Color.Red\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let decl = main.var_decl_view(stmt_at(main, 0));
     let view = main.enum_lit_view(decl.initializer);
     assert!(matches!(pool.kind(view.ty), TypeKind::Enum));
@@ -257,8 +259,9 @@ fn derived_enum_equality_lowers_to_enum_eq_and_ne() {
     // (d) `==` / `!=` on a `#[derive(Eq)]` enum lower to EnumEq/EnumNe
     // with bool results, mirroring the StructEq/StructNe gate.
     let src = "#[derive(Eq)] enum R:\n\tS(int)\n\tE(str)\n\nfn main():\n\ta = R.S(1)\n\tb = R.S(2)\n\tc = a == b\n\td = R.E(\"x\")\n\te = R.E(\"y\")\n\tf = d != e\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let eq = main
         .instructions
         .iter()
@@ -299,8 +302,9 @@ fn print_enum_rewrites_to_debug_repr() {
     // enum value and rewrites to print(DebugRepr(arg)) at the TIR
     // level, exactly like the struct/scalar path.
     let src = "enum Color:\n\tRed\n\tGreen\n\nfn main():\n\tprint(Color.Red)\n";
-    let (tirs, pool) = run(src).expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         main.instructions.iter().any(|i| i.tag == TirTag::DebugRepr),
         "print(enum) must lower to a DebugRepr inst"
@@ -549,8 +553,9 @@ fn unknown_field_on_tuple_variant_hints_the_paren_form() {
 #[test]
 fn sema_resolves_variant_and_error_field_identities() {
     let src = "enum Shape:\n\tRectangle(width: float, height: float)\nerror Named(code: int, message: str)\nerrors IoError:\n\tInvalid(code: int, message: str)\nfn main():\n\trect = Shape.Rectangle{height=2.0, width=1.0}\n\tnominal = Named(message=\"bad\", code=1)\n\tqualified = IoError.Invalid(message=\"bad\", code=1)\n";
-    let (tirs, pool) = run(src).expect("named fields should resolve in Sema");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("named fields should resolve in Sema");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
 
     for (index, expected_ty) in ["Shape", "Named", "IoError.Invalid"]
         .into_iter()
@@ -584,7 +589,8 @@ fn sema_resolves_variant_and_error_field_identities() {
 #[test]
 fn unknown_named_argument_preserves_expression_diagnostics() {
     let src = "enum Shape:\n\tRectangle(width: float, height: float)\nfn main():\n\trect = Shape.Rectangle{widht=missing, height=2.0}\n";
-    let (tirs, diags, _pool) = run_with_errors(src);
+    let (tirs, diags, context) = run_with_errors(src);
+    let pool = context.pool();
     assert_eq!(count_code(&diags, DiagCode::UnknownField), 1, "{diags:?}");
     assert_eq!(
         count_code(&diags, DiagCode::UndefinedVariable),
@@ -598,7 +604,7 @@ fn unknown_named_argument_preserves_expression_diagnostics() {
     );
     assert_eq!(diags.len(), 2, "{diags:?}");
 
-    let main = tir_named(&tirs, &_pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let decl = main.var_decl_view(stmt_at(main, 0));
     let fields: Vec<_> = main.enum_lit_view(decl.initializer).fields().collect();
     let width = fields
@@ -682,7 +688,7 @@ fn mixed_variant_fields_analyze_recovery_arguments_once() {
     }
     let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
     let mut context = CompilationContext::new();
-    let _ = analyze(
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -703,10 +709,11 @@ fn mixed_variant_fields_analyze_recovery_arguments_once() {
 #[test]
 fn sema_defines_forward_and_cross_kind_nominals() {
     let src = "struct Holder:\n\tvalue: LaterEnum\n\nenum LaterEnum:\n\tEmpty\n\nerror LaterError(holder: Holder, encoding: Utf8Error)\n\nfn recurse(n: int) -> LaterEnum:\n\tif n == 0:\n\t\treturn LaterEnum.Empty\n\treturn recurse(n - 1)\n\nfn main():\n\tvalue = LaterError(holder=Holder{value=recurse(1)}, encoding=Utf8Error(\"bad\"))\n";
-    let (tirs, pool) = run(src).expect("forward nominal shells and explicit recursion resolve");
-    let recurse = tir_named(&tirs, &pool, "recurse");
+    let (tirs, context) = run(src).expect("forward nominal shells and explicit recursion resolve");
+    let pool = context.pool();
+    let recurse = tir_named(&tirs, pool, "recurse");
     assert_eq!(pool.display(recurse.return_type).to_string(), "LaterEnum");
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let value = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(pool.display(main.inst(value).ty).to_string(), "LaterError");
     assert!(

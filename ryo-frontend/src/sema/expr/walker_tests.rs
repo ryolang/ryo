@@ -685,7 +685,6 @@ fn run_with_expr_limit(src: &str, limit: u32) -> Result<RunOk, Vec<Diag>> {
 type Differential = (
     Vec<Tir>,
     Vec<Diag>,
-    InternPool,
     ryo_core::compilation::CompilationContext,
 );
 
@@ -697,7 +696,8 @@ fn run_differential_with_expr_limit(src: &str, limit: u32) -> Differential {
     with_expr_limit(limit, || run_differential(src))
 }
 
-fn snapshot((tirs, diags, pool, context): Differential) -> String {
+fn snapshot((tirs, diags, context): Differential) -> String {
+    let pool = context.pool();
     tirs.iter()
         .map(|tir| {
             let registered = context
@@ -728,7 +728,7 @@ fn snapshot((tirs, diags, pool, context): Differential) -> String {
                     );
                 } else {
                     assert!(
-                        ryo_core::builtins::is_runtime_callee(call.name, &pool),
+                        ryo_core::builtins::is_runtime_callee(call.name, pool),
                         "declaration-free call must name a registered runtime callee"
                     );
                 }
@@ -882,11 +882,12 @@ fn nested_call_chain_analyzes_without_overflow() {
 
 #[test]
 fn over_depth_expression_recovers_with_error_typed_unreachable() {
-    let (tirs, diags, pool) = run_with_errors(&DeepExpr::nested_calls(255));
+    let (tirs, diags, context) = run_with_errors(&DeepExpr::nested_calls(255));
+    let pool = context.pool();
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, DiagCode::NestingLimitExceeded);
 
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let recovery = main.instructions[1..]
         .iter()
         .find(|inst| matches!(inst.tag, TirTag::Unreachable))
@@ -1013,7 +1014,8 @@ fn main():
         ),
     );
     for limit in [0, 1, 64] {
-        let (tirs, pool) = run_with_expr_limit(&src, limit).expect("direct catch analyzes");
+        let (tirs, context) = run_with_expr_limit(&src, limit).expect("direct catch analyzes");
+        let pool = context.pool();
         let main = tirs
             .iter()
             .find(|tir| pool.str(tir.name) == "main")
@@ -1376,12 +1378,12 @@ fn non_simple_match_arm_statement_diagnostics_match_at_every_depth_limit() {
 #[test]
 fn statement_arm_dead_store_warnings_match_at_every_depth_limit() {
     let src = "fn main():\n\tmatch 1:\n\t\t1:\n\t\t\tfor i in range(0, 1):\n\t\t\t\tprint(0)\n\t\t_:\n\t\t\tprint(0)\n";
-    let (tirs, diags, pool, context) = run_differential(src);
+    let (tirs, diags, context) = run_differential(src);
     assert!(!tirs.is_empty(), "warning analysis must retain TIR");
     assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
     assert_eq!(diags[0].severity, ryo_core::diag::Severity::Warning);
     assert_eq!(diags[0].code, ryo_core::diag::DiagCode::DeadStore);
-    let baseline = snapshot((tirs, diags, pool, context));
+    let baseline = snapshot((tirs, diags, context));
     for limit in [0, 1, 64] {
         assert_eq!(
             snapshot(run_differential_with_expr_limit(src, limit)),
@@ -1500,7 +1502,7 @@ fn Make(value: {value: A!int}) -> int:
 fn main():
 	print(Make({value=1}))
 "#;
-    let (_tirs, diags, _pool, _context) = run_differential(src);
+    let (_tirs, diags, _context) = run_differential(src);
     assert!(diags.is_empty(), "{diags:?}");
     let baseline = snapshot(run_differential(src));
     for limit in [0, 1, 64] {
@@ -1515,7 +1517,7 @@ fn main():
 #[test]
 fn uppercase_method_receiver_precedes_arguments_at_every_depth_limit() {
     let src = "fn main():\n\tprint(Missing.Method(also_missing))\n";
-    let (_tirs, diags, _pool, _context) = run_differential(src);
+    let (_tirs, diags, _context) = run_differential(src);
     assert_eq!(diags.len(), 2, "{diags:?}");
     assert!(diags[0].message.contains("undefined variable: 'Missing'"));
     assert!(

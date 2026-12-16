@@ -1,7 +1,6 @@
 use crate::output::write_stdout;
 use ryo_backend::{codegen, linker, runtime_lib};
 use ryo_core::errors::CompilerError;
-use ryo_core::types::InternPool;
 use std::fs;
 use std::path::{Path, PathBuf};
 use target_lexicon::Triple;
@@ -39,22 +38,23 @@ pub fn build_file(
     show_inferred_errors: bool,
 ) -> Result<(), CompilerError> {
     let (mut context, source_id) = compilation_from_source(file, read_source_file(file)?)?;
-    let source = context.sources().get(source_id)?;
-    let mut pool = InternPool::new();
+    let parsed = {
+        let (source, pool) = context.source_and_pool_mut(source_id)?;
+        ryo_frontend::parse::parse_source(source, pool)
+    };
     let want = EmitSet::from_args(emit);
-    let (program, parse_diags) = match ryo_frontend::parse::parse_source(source, &mut pool) {
+    let (program, parse_diags) = match parsed {
         Ok(v) => v,
         Err(diags) => return Err(fail_with_diags(diags, context.sources())),
     };
 
     if want.ast {
-        display_ast(&program, &pool)?;
+        display_ast(&program, context.pool())?;
         write_stdout(format_args!("\n"))?;
     }
 
     let (uir, analyzed) = lower_and_analyze(
         &program,
-        &mut pool,
         &mut context,
         source_id,
         file,
@@ -62,22 +62,22 @@ pub fn build_file(
         show_inferred_errors,
     )?;
     let backend = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition(&context, context.pool())
         .map_err(CompilerError::CodegenError)?;
     let tirs = backend.tirs();
     let flows = backend.flows();
     let sidecar = backend.cleanup();
 
     if want.uir {
-        display_uir(&uir, &pool)?;
+        display_uir(&uir, backend.pool())?;
         write_stdout(format_args!("\n"))?;
     }
     if want.tir {
-        display_tir(tirs, &pool)?;
+        display_tir(tirs, backend.pool())?;
         write_stdout(format_args!("\n"))?;
     }
     if want.flow {
-        display_flow(tirs, flows, sidecar, &pool)?;
+        display_flow(tirs, flows, sidecar, backend.pool())?;
     }
 
     // Object emission needs only the analyzed bodies and type pool.
@@ -97,7 +97,7 @@ pub fn build_file(
 
     // Cranelift's compiled module no longer reads frontend artifacts.
     drop(backend);
-    drop((analyzed, pool, context));
+    drop((analyzed, context));
     let obj_bytes = codegen.finish().map_err(CompilerError::CodegenError)?;
 
     fs::write(&obj_filename, obj_bytes).map_err(CompilerError::from)?;
