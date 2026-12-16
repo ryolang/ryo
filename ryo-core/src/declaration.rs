@@ -981,14 +981,21 @@ mod tests {
         }
     }
 
+    fn register_declarations(
+        context: &mut CompilationContext,
+        uir: &Uir,
+        pool: &InternPool,
+    ) -> Result<crate::compilation::DeclarationRegistration, DeclarationError> {
+        let (_owned_pool, mut declarations) = context.semantic_parts();
+        declarations.register_declarations(uir, pool)
+    }
+
     fn register_functions(
         context: &mut CompilationContext,
         uir: &Uir,
         pool: &InternPool,
     ) -> Result<Vec<DeclId>, DeclarationError> {
-        context
-            .register_declarations(uir, pool)
-            .map(|registration| registration.ids.functions)
+        register_declarations(context, uir, pool).map(|registration| registration.ids.functions)
     }
 
     trait FunctionRegistration {
@@ -1538,7 +1545,7 @@ mod tests {
         let mut pool = InternPool::new();
         let uir = nominal_uir(&mut pool, source, true);
 
-        let ids = context.register_declarations(&uir, &pool).unwrap();
+        let ids = register_declarations(&mut context, &uir, &pool).unwrap();
 
         let all = [
             ids.functions[0],
@@ -1592,12 +1599,12 @@ mod tests {
         let first_uir = nominal_uir(&mut pool, SourceId::NONE, false);
         let second_uir = nominal_uir(&mut pool, SourceId::NONE, false);
 
-        let first = context.register_declarations(&first_uir, &pool).unwrap();
-        let second = context.register_declarations(&second_uir, &pool).unwrap();
+        let first = register_declarations(&mut context, &first_uir, &pool).unwrap();
+        let second = register_declarations(&mut context, &second_uir, &pool).unwrap();
 
         assert_ne!(first.structs[0], second.structs[0]);
         assert_eq!(
-            context.register_declarations(&first_uir, &pool).unwrap(),
+            register_declarations(&mut context, &first_uir, &pool).unwrap(),
             first
         );
     }
@@ -1608,9 +1615,7 @@ mod tests {
         let source = context.register_source(PathBuf::from("main.ryo"), "nominal".into());
         let mut first_pool = InternPool::new();
         let first_uir = nominal_uir(&mut first_pool, source, true);
-        let first = context
-            .register_declarations(&first_uir, &first_pool)
-            .unwrap();
+        let first = register_declarations(&mut context, &first_uir, &first_pool).unwrap();
         let mut second_pool = InternPool::new();
         second_pool.intern_str("padding");
         let second_uir = nominal_uir(&mut second_pool, source, true);
@@ -1619,9 +1624,7 @@ mod tests {
             second_uir.struct_decls[0].name
         );
 
-        let second = context
-            .register_declarations(&second_uir, &second_pool)
-            .unwrap();
+        let second = register_declarations(&mut context, &second_uir, &second_pool).unwrap();
 
         assert_eq!(first, second);
     }
@@ -1632,7 +1635,7 @@ mod tests {
         let old_source = context.register_source(PathBuf::from("main.ryo"), "old".into());
         let mut pool = InternPool::new();
         let original_uir = nominal_uir(&mut pool, old_source, true);
-        let original = context.register_declarations(&original_uir, &pool).unwrap();
+        let original = register_declarations(&mut context, &original_uir, &pool).unwrap();
         let new_source = context.replace_source(old_source, "new".into()).unwrap();
         let mut conflicting = nominal_uir(&mut pool, new_source, true);
         conflicting.error_decls[0].span.source = old_source;
@@ -1648,7 +1651,7 @@ mod tests {
             context.declarations().by_registration_key.len(),
         );
 
-        let result = context.register_declarations(&conflicting, &pool);
+        let result = register_declarations(&mut context, &conflicting, &pool);
 
         assert!(matches!(
             result,
@@ -1676,7 +1679,7 @@ mod tests {
             name: pool.intern_str("int"),
             is_view: false,
         };
-        let registered = context.register_declarations(&conflicting, &pool).unwrap();
+        let registered = register_declarations(&mut context, &conflicting, &pool).unwrap();
         assert_eq!(registered.functions[0], next_unused);
         assert_eq!(registered.errors[0], original.errors[0]);
         assert_eq!(context.declarations().len(), table_shape.0 + 4);
@@ -1688,14 +1691,14 @@ mod tests {
         let source = context.register_source(PathBuf::from("main.ryo"), "family".into());
         let mut pool = InternPool::new();
         let uir = nominal_uir(&mut pool, source, false);
-        context.register_declarations(&uir, &pool).unwrap();
-        context.register_declarations(&uir, &pool).unwrap();
+        register_declarations(&mut context, &uir, &pool).unwrap();
+        register_declarations(&mut context, &uir, &pool).unwrap();
         let mut mutated = uir.clone();
         mutated.error_families[0].member_names[0] = pool.intern_str("Other");
         mutated.error_families[0].members[0] = pool.intern_str("Family.Other");
         mutated.error_decls[0].name = pool.intern_str("Family.Other");
 
-        let result = context.register_declarations(&mutated, &pool);
+        let result = register_declarations(&mut context, &mutated, &pool);
 
         assert!(matches!(
             result,
@@ -1821,12 +1824,12 @@ mod tests {
         let original = uir.struct_decls[0].fields[0].type_expr;
         uir.struct_decls[0].fields[0].type_expr = TypeExprId::from_raw(999);
 
-        let result = context.register_declarations(&uir, &pool);
+        let result = register_declarations(&mut context, &uir, &pool);
 
         assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
         assert!(context.declarations().is_empty());
         uir.struct_decls[0].fields[0].type_expr = original;
-        let ids = context.register_declarations(&uir, &pool).unwrap();
+        let ids = register_declarations(&mut context, &uir, &pool).unwrap();
         assert_eq!(ids.functions[0].index(), 0);
         assert_eq!(ids.structs[0].index(), 1);
     }
@@ -1857,7 +1860,7 @@ mod tests {
         uir.func_bodies[0].span.source = source;
         uir.struct_decls[0].span.source = source;
 
-        let result = context.register_declarations(&uir, &pool);
+        let result = register_declarations(&mut context, &uir, &pool);
 
         assert!(matches!(result, Err(DeclarationError::InvalidUir(_))));
         assert!(context.declarations().is_empty());
@@ -1876,7 +1879,7 @@ mod tests {
         second.source_index = 0;
         uir.struct_decls.push(second);
 
-        let ids = context.register_declarations(&uir, &pool).unwrap();
+        let ids = register_declarations(&mut context, &uir, &pool).unwrap();
 
         assert_eq!(
             context.declarations().name(ids.structs[0]).unwrap(),
@@ -1895,11 +1898,11 @@ mod tests {
         let source = context.register_source(PathBuf::from("main.ryo"), "family".into());
         let mut pool = InternPool::new();
         let uir = nominal_uir(&mut pool, source, false);
-        context.register_declarations(&uir, &pool).unwrap();
+        register_declarations(&mut context, &uir, &pool).unwrap();
         let mut mutated = uir.clone();
         mutated.error_families[0].member_names[0] = pool.intern_str("ailed");
 
-        let result = context.register_declarations(&mutated, &pool);
+        let result = register_declarations(&mut context, &mutated, &pool);
 
         assert!(matches!(
             result,
@@ -1918,7 +1921,7 @@ mod tests {
             .push(StringId::from_raw(999));
         uir.error_families[0].members.push(StringId::from_raw(999));
 
-        let result = context.register_declarations(&uir, &pool);
+        let result = register_declarations(&mut context, &uir, &pool);
 
         assert!(matches!(result, Err(DeclarationError::InvalidName { .. })));
         assert!(context.declarations().is_empty());
@@ -1964,7 +1967,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            let result = context.register_declarations(&uir, &pool);
+            let result = register_declarations(&mut context, &uir, &pool);
             let expected_index = usize::from(case == 6);
             let expected_kind = if matches!(case, 0 | 1 | 2 | 6) {
                 DeclarationKind::Error
