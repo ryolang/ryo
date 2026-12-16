@@ -627,18 +627,7 @@ impl<'a> Walk<'a> {
                 if let TirData::UnOp(operand) = inst.data
                     && needs_tracking(self.tir.inst(operand).ty, self.pool)
                 {
-                    let borrow_arg = self.pool.compatible(inst.ty, self.tir.inst(operand).ty)
-                        && self.flow.parent_of(r).is_some_and(|parent| {
-                            if self.tir.inst(parent).tag != TirTag::Call {
-                                return false;
-                            }
-                            let call = self.tir.call_view(parent);
-                            call.args.iter().enumerate().any(|(index, arg)| {
-                                arg == r
-                                    && call.modes.get(index).unwrap_or(ParamMode::Borrow)
-                                        == ParamMode::Borrow
-                            })
-                        });
+                    let borrow_arg = self.borrow_only_union_coercion(r, operand);
                     let span = self.tir.span(operand);
                     if borrow_arg {
                         check_use_moved(self.tir, self.pool, own, sink, operand, span);
@@ -1200,6 +1189,25 @@ impl<'a> Walk<'a> {
         // binding's CURRENT `FatLocals`).
     }
 
+    fn borrow_only_union_coercion(&self, r: TirRef, operand: TirRef) -> bool {
+        if !self
+            .pool
+            .compatible(self.tir.inst(r).ty, self.tir.inst(operand).ty)
+        {
+            return false;
+        }
+        self.flow.parent_of(r).is_some_and(|parent| {
+            if self.tir.inst(parent).tag != TirTag::Call {
+                return false;
+            }
+            let call = self.tir.call_view(parent);
+            call.callee.is_some()
+                && call.args.iter().enumerate().any(|(index, arg)| {
+                    arg == r && call.modes.get(index) == Some(ParamMode::Borrow)
+                })
+        })
+    }
+
     /// The owner an argument contributes to Rule-7 partition and aliasing
     /// checks. For a borrow-mode `ViewAsOwner` re-borrow, this is the
     /// projection's root owner when one exists. A borrow-mode union coercion
@@ -1212,7 +1220,11 @@ impl<'a> Walk<'a> {
             let TirData::UnOp(operand) = self.tir.inst(arg).data else {
                 unreachable!("ErrorUnionCoerce must carry an operand")
             };
-            own.underlying_owner(operand)
+            if self.borrow_only_union_coercion(arg, operand) {
+                own.underlying_owner(operand)
+            } else {
+                own.underlying_owner(arg)
+            }
         } else {
             own.underlying_owner(arg)
         }

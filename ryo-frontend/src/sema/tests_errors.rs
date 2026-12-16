@@ -307,18 +307,27 @@ fn ordinary_calls_reject_named_arguments() {
 
 #[test]
 fn rejected_return_assert_recovers_with_unreachable() {
-    let (tirs, diags, pool) = run_with_errors("fn main():\n\treturn assert(true, \"ok\")\n");
-    assert_eq!(count_code(&diags, DiagCode::TypeMismatch), 1, "{diags:?}");
-    let main = tir_named(&tirs, &pool, "main");
-    let root = stmt_at(main, 0);
-    let TirData::UnOp(operand) = main.inst(root).data else {
-        panic!("return must have an operand")
-    };
-    assert_eq!(main.inst(operand).tag, TirTag::Unreachable);
-    assert_eq!(main.inst(operand).ty, pool.error_type());
-    crate::pipeline::BuiltProgram::build(tirs, &pool)
-        .analysis_ready(&pool)
-        .expect("rejected return expressions must leave inspectable artifacts");
+    for (name, src) in [
+        ("main", "fn main():\n\treturn assert(true, \"ok\")\n"),
+        (
+            "check",
+            "error E\nfn check() -> E!int:\n\treturn assert(true, \"ok\")\n",
+        ),
+    ] {
+        let (tirs, diags, pool) = run_with_errors(src);
+        assert_eq!(count_code(&diags, DiagCode::TypeMismatch), 1, "{diags:?}");
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        let main = tir_named(&tirs, &pool, name);
+        let root = stmt_at(main, 0);
+        let TirData::UnOp(operand) = main.inst(root).data else {
+            panic!("return must have an operand")
+        };
+        assert_eq!(main.inst(operand).tag, TirTag::Unreachable);
+        assert_eq!(main.inst(operand).ty, pool.error_type());
+        crate::pipeline::BuiltProgram::build(tirs, &pool)
+            .analysis_ready(&pool)
+            .expect("rejected return expressions must leave inspectable artifacts");
+    }
 }
 
 #[test]
@@ -368,47 +377,57 @@ fn coerced_borrow_and_move_share_source_owner() {
         let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
             .analyze(&pool, &mut sink)
             .expect("ownership analysis should complete");
-        for flow in analyzed.flows() {
-            for (index, inst) in main_tir.instructions.iter().enumerate().skip(1) {
-                if inst.tag != TirTag::ErrorUnionCoerce {
+        let flow = analyzed
+            .tirs()
+            .iter()
+            .zip(analyzed.flows())
+            .find(|(tir, _)| tir.decl == main_tir.decl)
+            .map(|(_, flow)| flow)
+            .expect("main Flow");
+        for (index, inst) in main_tir.instructions.iter().enumerate().skip(1) {
+            if inst.tag != TirTag::ErrorUnionCoerce {
+                continue;
+            }
+            let r = ryo_core::tir::TirRef::from_raw(index as u32);
+            let Some(parent) = flow.parent_of(r) else {
+                continue;
+            };
+            if main_tir.inst(parent).tag != TirTag::Call {
+                continue;
+            }
+            let call = main_tir.call_view(parent);
+            for (arg_index, arg) in call.args.iter().enumerate() {
+                if arg != r {
                     continue;
                 }
-                let r = ryo_core::tir::TirRef::from_raw(index as u32);
-                let Some(parent) = flow.parent_of(r) else {
-                    continue;
+                let mode = call
+                    .modes
+                    .get(arg_index)
+                    .unwrap_or(ryo_core::tir::ParamMode::Borrow);
+                let TirData::UnOp(operand) = inst.data else {
+                    unreachable!()
                 };
-                if main_tir.inst(parent).tag != TirTag::Call {
-                    continue;
-                }
-                let call = main_tir.call_view(parent);
-                for (arg_index, arg) in call.args.iter().enumerate() {
-                    if arg != r {
-                        continue;
-                    }
-                    let mode = call
-                        .modes
-                        .get(arg_index)
-                        .unwrap_or(ryo_core::tir::ParamMode::Borrow);
-                    let TirData::UnOp(operand) = inst.data else {
-                        unreachable!()
-                    };
-                    if mode == ryo_core::tir::ParamMode::Borrow {
-                        assert!(
-                            pool.compatible(inst.ty, main_tir.instructions[operand.index()].ty),
-                            "borrow argument has incompatible coercion: {} to {}",
-                            pool.display(main_tir.instructions[operand.index()].ty),
-                            pool.display(inst.ty)
-                        );
-                    }
+                if mode == ryo_core::tir::ParamMode::Borrow {
+                    assert!(
+                        pool.compatible(inst.ty, main_tir.instructions[operand.index()].ty),
+                        "borrow argument has incompatible coercion: {} to {}",
+                        pool.display(main_tir.instructions[operand.index()].ty),
+                        pool.display(inst.ty)
+                    );
                 }
             }
         }
+        let has_errors = sink.has_errors();
         let diags = sink.into_diags();
-        assert_eq!(
-            count_code(&diags, DiagCode::MoveWhileBorrowedInCall),
-            expected,
-            "{diags:?}"
-        );
+        if expected == 0 {
+            assert!(!has_errors, "{diags:?}");
+        } else {
+            assert_eq!(
+                count_code(&diags, DiagCode::MoveWhileBorrowedInCall),
+                expected,
+                "{diags:?}"
+            );
+        }
     }
 }
 

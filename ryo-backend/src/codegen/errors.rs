@@ -183,11 +183,8 @@ fn borrow_mode_argument<M: Module>(ctx: &FunctionContext<'_, M>, r: TirRef) -> b
         let call = ctx.tir.call_view(parent);
         call.args.iter().enumerate().any(|(index, arg)| {
             arg == r
-                && call
-                    .modes
-                    .get(index)
-                    .unwrap_or(ryo_core::tir::ParamMode::Borrow)
-                    == ryo_core::tir::ParamMode::Borrow
+                && call.callee.is_some()
+                && call.modes.get(index) == Some(ryo_core::tir::ParamMode::Borrow)
         })
     })
 }

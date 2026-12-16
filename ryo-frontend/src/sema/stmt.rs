@@ -188,6 +188,12 @@ fn analyze_stmt_with_context_inner(
             if super::errors::is_error_union(sema, fcx.return_type) {
                 val_tir =
                     super::errors::coerce_to_error_union(sema, fcx, val_tir, fcx.return_type, span);
+                if !sema
+                    .pool
+                    .compatible(fcx.builder.ty_of(val_tir), fcx.return_type)
+                {
+                    val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
+                }
             } else if fcx.return_type == sema.pool.void() {
                 if !sema.pool.is_error(actual) {
                     sema.sink.emit(Diag::error(

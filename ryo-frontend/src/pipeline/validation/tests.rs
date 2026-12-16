@@ -130,7 +130,7 @@ fn accepts_if_statement_in_void_match_arm() {
         pool.void(),
         &[TypedMatchArm {
             span,
-            discriminant: Discriminant::Bool(true),
+            discriminant: Discriminant::Wildcard,
             bindings: &[],
             guards: &[],
             body: TypedMatchBody::Expr(assertion),
