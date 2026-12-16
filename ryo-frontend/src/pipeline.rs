@@ -33,8 +33,7 @@ pub struct CleanupProgram {
 /// Validated artifacts and the inputs they must retain through backend emission.
 ///
 /// ```compile_fail
-/// use ryo_core::compilation::CompilationContext;
-/// use ryo_core::source::SourceId;
+/// use ryo_core::{compilation::CompilationContext, source::SourceId};
 /// use ryo_frontend::pipeline::CleanupProgram;
 ///
 /// fn replace_before_emission(program: &CleanupProgram, context: &mut CompilationContext) {
@@ -42,7 +41,11 @@ pub struct CleanupProgram {
 ///     context.replace_source(SourceId::NONE, String::new());
 ///     let _ = ready.tirs();
 /// }
-///
+/// ```
+/// The pool cannot be mutated either:
+/// ```compile_fail
+/// use ryo_core::compilation::CompilationContext;
+/// use ryo_frontend::pipeline::CleanupProgram;
 /// fn mutate_pool_before_emission(program: &CleanupProgram, context: &mut CompilationContext) {
 ///     let ready = program.require_backend_transition(context).unwrap();
 ///     context.pool_mut().intern_str("blocked");

@@ -146,7 +146,7 @@ See `docs/dev/architectural_fixes/pipeline_alignment.md` for what remains of the
 | `ryo-core/src/flow/cleanup.rs` | Resolve releases to declaring Flow places or displaced produced values |
 | `ryo-core/src/ownership.rs` | Ownership sidecars, transfer records, promotion lifetimes, and validation outcomes |
 | `ryo-core/src/types.rs` | `InternPool` for types and strings; `TypeId` / `StringId` newtypes |
-| `ryo-core/src/compilation.rs` | Compilation context: owns the source database, declaration table, intern pool, their shared process-unique identity, and scoped phase borrows |
+| `ryo-core/src/compilation.rs` | Compilation context: owns the source database and declaration table with their shared process-unique context identity, an intern pool with separate producer identity, and scoped phase borrows |
 | `ryo-core/src/declaration.rs` | Compilation-owned `DeclId` allocation, declaration metadata, idempotent registration, and handle validation |
 | `ryo-core/src/source.rs` | Immutable source revisions, `SourceId` handles, current/stale lookup, and source/span validation |
 | `ryo-core/src/span.rs` | Byte offsets with explicit source identity or a source-less sentinel; derived spans preserve provenance |
