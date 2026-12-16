@@ -808,6 +808,29 @@ Symbolic types and explicit effect/cleanup boundaries must remain possible durin
 Step 6 validates existing runtime calls. Step 12 extends that boundary to general FFI
 and optional native modules. Feature sequencing remains owned by the roadmap.
 
+### Current issue dependencies
+
+The remaining structural work uses small PRs in this dependency order:
+
+1. Complete I-284 by giving `CompilationContext` ownership of semantic-type storage.
+2. Address I-299's representation boundaries: partition compilation inputs, key immutable
+   artifacts by `DeclId`, and separate signature/type registration from read-mostly body
+   analysis. Parallel execution is a later consumer of these boundaries, not a requirement
+   of the migration.
+3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
+4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
+   where the executable representation makes them unnecessary.
+5. Unify builtin specifications and shared call checking in I-296 before ownership separation;
+   the same catalog feeds typed runtime identities in I-289.
+6. Separate ownership and cleanup in I-287, including conditional moves and replacements in I-294.
+7. Separate semantic types from target layout and ABI in I-293 and I-289.
+8. Carry an explicit entry `DeclId` under I-295 and add core-owned backend fixtures and
+   structured backend diagnostics under I-302 during backend migration.
+9. Introduce execution and task contexts in I-290 and I-201.
+
+I-300 belongs to the future symbolic-analysis phase. I-301 follows verified self-contained
+Flow. I-303 remains deferred performance work rather than a prerequisite for these contracts.
+
 Do not remove an unsupported-feature diagnostic until its protected operation works.
 A payload result must receive a controlled diagnostic until transfer and destruction are correct.
 Representation changes do not authorize new view escapes or partial moves.
