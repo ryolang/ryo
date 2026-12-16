@@ -62,7 +62,7 @@ pub fn build_file(
         show_inferred_errors,
     )?;
     let backend = analyzed
-        .require_backend_transition(&context, context.pool())
+        .require_backend_transition(&context)
         .map_err(CompilerError::CodegenError)?;
     let tirs = backend.tirs();
     let flows = backend.flows();

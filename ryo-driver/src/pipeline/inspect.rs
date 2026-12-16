@@ -143,7 +143,7 @@ pub fn ir_command(file: &Path, emit: &[EmitKind]) -> Result<(), CompilerError> {
             return finalize_diags(sink.into_diags(), context.sources());
         }
         let backend = analyzed
-            .require_backend_transition(&context, context.pool())
+            .require_backend_transition(&context)
             .map_err(CompilerError::CodegenError)?;
         generate_and_display_ir(
             backend.tirs(),

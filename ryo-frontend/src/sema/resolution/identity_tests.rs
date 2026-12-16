@@ -641,7 +641,7 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current artifacts should publish");
 
     let mut replay_sink = DiagSink::new();
@@ -676,7 +676,7 @@ fn historical_nominal_replay_does_not_replace_current_layout() {
         Some(current_carrier)
     );
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("historical replay must not invalidate current artifacts");
 }
 
@@ -718,7 +718,7 @@ fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current artifacts should publish before the edit");
 
     let missing_payload_source = context
@@ -744,7 +744,7 @@ fn failed_rebuild_leaves_saved_nominal_artifact_unpublishable() {
     );
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("failed rebuild must not leave the old artifact publishable");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -965,7 +965,7 @@ fn stale_function_source_blocks_nominal_mutation() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current artifacts should publish");
     context
         .replace_source(function_source, "retired".into())
@@ -987,7 +987,7 @@ fn stale_function_source_blocks_nominal_mutation() {
     assert!(second_sink.has_errors());
     assert_eq!(pool.nominal_type(first_ids.structs[1]), Some(old_carrier));
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("rejected stale input must not invalidate the saved artifact");
 }
 
