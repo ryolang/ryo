@@ -36,6 +36,9 @@ pub enum BodyMapError {
     InvalidTypeExprRef {
         raw: u32,
     },
+    InvalidTypeExprName {
+        raw: u32,
+    },
     InvalidTypeExprRange {
         id: super::TypeExprId,
         offset: u32,
@@ -95,6 +98,9 @@ impl std::fmt::Display for BodyMapError {
             ),
             Self::InvalidTypeExprRef { raw } => {
                 write!(f, "invalid type-expression handle {raw}")
+            }
+            Self::InvalidTypeExprName { raw } => {
+                write!(f, "invalid type-expression name handle {raw}")
             }
             Self::InvalidTypeExprRange { id, offset, len } => write!(
                 f,
@@ -242,6 +248,27 @@ fn checked_type_field_list(
 }
 
 impl Uir {
+    pub(crate) fn require_valid_type_expr_names(
+        &self,
+        pool: &crate::types::InternPool,
+    ) -> Result<(), BodyMapError> {
+        let require_name = |name: super::StringId| {
+            if (name.raw() as usize) >= pool.string_count() || !pool.string_is_utf8(name) {
+                return Err(BodyMapError::InvalidTypeExprName { raw: name.raw() });
+            }
+            Ok(())
+        };
+        for expr in &self.type_exprs {
+            if let UirTypeExprKind::Name { name, .. } = expr.kind {
+                require_name(name)?;
+            }
+        }
+        for &(name, _) in &self.type_field_lists {
+            require_name(name)?;
+        }
+        Ok(())
+    }
+
     fn validate_type_exprs(&self) -> Result<(), BodyMapError> {
         for body in &self.func_bodies {
             for param in &body.params {

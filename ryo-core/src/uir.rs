@@ -91,6 +91,10 @@ impl ExtraValue for InstRef {
         Self::from_raw(raw)
     }
 
+    fn try_from_extra(raw: u32) -> Option<Self> {
+        NonZeroU32::new(raw).map(Self)
+    }
+
     fn to_extra(self) -> u32 {
         self.raw()
     }

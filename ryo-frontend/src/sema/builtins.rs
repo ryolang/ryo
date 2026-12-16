@@ -6,9 +6,12 @@ use ryo_core::tir::{ParamMode, TirData, TirRef, TirTag};
 use ryo_core::types::{StringId, TypeId, TypeKind, ViewKind};
 use ryo_core::uir::{CallView, ExtraList, InstData, InstRef, InstTag, Span};
 
-pub(crate) fn utf8_error_union(sema: &mut Sema<'_>) -> TypeId {
+pub(crate) fn utf8_error_union(sema: &mut Sema<'_>) -> Option<TypeId> {
     let error = super::resolution::utf8_error(sema);
-    sema.pool.error_union(error, sema.pool.str_())
+    if sema.pool.is_error(error) {
+        return None;
+    }
+    Some(sema.pool.error_union(error, sema.pool.str_()))
 }
 
 /// Front-end validation for builtin calls.

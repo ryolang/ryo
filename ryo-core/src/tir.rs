@@ -82,6 +82,10 @@ impl ExtraValue for TirRef {
         Self::from_raw(raw)
     }
 
+    fn try_from_extra(raw: u32) -> Option<Self> {
+        NonZeroU32::new(raw).map(Self)
+    }
+
     fn to_extra(self) -> u32 {
         self.raw()
     }
@@ -411,6 +415,10 @@ impl ExtraValue for ParamMode {
         })
     }
 
+    fn try_from_extra(raw: u32) -> Option<Self> {
+        Self::from_u32(raw)
+    }
+
     fn to_extra(self) -> u32 {
         self.to_u32()
     }
@@ -588,12 +596,10 @@ impl Tir {
                     self.bindings.require(self.for_range_view(r).id)?;
                 }
                 TirTag::Destructure => {
-                    for id in self
-                        .destructure_view(r)
-                        .fields
-                        .iter()
-                        .filter_map(|f| f.bind)
-                    {
+                    let view = self.try_destructure_view(r).ok_or_else(|| {
+                        format!("malformed destructure payload at instruction {index}")
+                    })?;
+                    for id in view.fields.iter().filter_map(|f| f.bind) {
                         self.bindings.require(id)?;
                     }
                 }

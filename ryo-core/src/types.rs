@@ -35,6 +35,7 @@
 //! newtype keeps every other payoff and we can revisit if the
 //! exhaustiveness loss bites later.
 
+use crate::declaration::DeclId;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
@@ -210,10 +211,10 @@ pub enum TypeKind {
     /// declared name. Fields and layout read back via
     /// [`InternPool::struct_view`].
     AnonStruct,
-    /// Nominal struct (M9). Identity is the declared name; layout and
+    /// Nominal struct (M9). Identity is its declaration ID; layout and
     /// fields are read back via [`InternPool::struct_view`].
     Struct,
-    /// Nominal enum (M11). Identity is the declared name; variants and
+    /// Nominal enum (M11). Identity is its declaration ID; variants and
     /// layout are read back via [`InternPool::enum_view`].
     Enum,
     /// Nominal single-variant error with an enum-shaped runtime layout.
@@ -489,21 +490,18 @@ pub struct InternPool {
     /// hash are computed by reading the matching byte range out of
     /// `string_bytes`.
     string_dedup: HashTable<StringId>,
+    /// Lazily computed content hash and UTF-8 validity for each `StringId`.
+    string_metadata: Vec<std::sync::OnceLock<(u64, bool)>>,
 
-    /// Nominal dedup for structs (M9): struct identity is the declared
-    /// name, so re-declaring the same name returns the same `TypeId`.
-    /// Unlike `type_dedup` this is a plain map — the key is the
-    /// `StringId` handle itself, no arena probing needed.
-    struct_names: std::collections::HashMap<StringId, TypeId>,
+    /// Nominal structs, enums, declared errors, and family aliases keyed by declaration identity.
+    nominal_types: std::collections::HashMap<DeclId, TypeId>,
+    /// Declaration provenance retained for every nominal type revision, indexed by `TypeId`.
+    nominal_declarations: Vec<Option<DeclId>>,
 
-    /// Nominal dedup for enums (M11); same identity rule as
-    /// `struct_names`. Cross-kind collisions are rejected upstream.
-    enum_names: std::collections::HashMap<StringId, TypeId>,
-
-    /// Declared errors are nominal; structural sets and unions have
-    /// independent canonical dedup domains.
-    error_names: std::collections::HashMap<StringId, TypeId>,
-    error_sets: std::collections::HashMap<Vec<TypeId>, TypeId>,
+    /// Error-set interning keys include immutable family dependency snapshots.
+    error_sets: std::collections::HashMap<errors::ErrorSetKey, TypeId>,
+    /// Named family snapshots retained for anonymous and composite sets.
+    error_set_families: std::collections::HashMap<TypeId, Vec<errors::ErrorFamilyDependency>>,
     error_unions: std::collections::HashMap<(TypeId, TypeId), TypeId>,
     inferred_error_unions: std::collections::HashMap<TypeId, TypeId>,
 
@@ -596,10 +594,45 @@ fn str_hash(
     hash_bytes(hasher, str_bytes(strings, string_bytes, candidate))
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPATIBLE_PAIR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_compatible_pair_visits() {
+    COMPATIBLE_PAIR_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn compatible_pair_visits() -> usize {
+    COMPATIBLE_PAIR_VISITS.with(|visits| visits.get())
+}
+
 impl InternPool {
     /// Identity of the interned type and layout context.
     pub fn identity(&self) -> crate::artifact::ArtifactId {
         self.identity
+    }
+
+    pub fn nominal_type(&self, decl: DeclId) -> Option<TypeId> {
+        self.nominal_types.get(&decl).copied()
+    }
+
+    fn record_nominal_declaration(&mut self, ty: TypeId, decl: DeclId) {
+        let index = ty.raw() as usize;
+        if self.nominal_declarations.len() <= index {
+            self.nominal_declarations.resize(index + 1, None);
+        }
+        self.nominal_declarations[index] = Some(decl);
+    }
+
+    /// Reverse nominal lookup, including historical layout revisions.
+    pub fn nominal_declaration(&self, ty: TypeId) -> Option<DeclId> {
+        self.nominal_declarations
+            .get(ty.raw() as usize)
+            .copied()
+            .flatten()
     }
 
     pub fn new() -> Self {
@@ -611,10 +644,11 @@ impl InternPool {
             string_bytes: Vec::new(),
             strings: Vec::new(),
             string_dedup: HashTable::new(),
-            struct_names: std::collections::HashMap::new(),
-            enum_names: std::collections::HashMap::new(),
-            error_names: std::collections::HashMap::new(),
+            string_metadata: Vec::new(),
+            nominal_types: std::collections::HashMap::new(),
+            nominal_declarations: Vec::new(),
             error_sets: std::collections::HashMap::new(),
+            error_set_families: std::collections::HashMap::new(),
             error_unions: std::collections::HashMap::new(),
             inferred_error_unions: std::collections::HashMap::new(),
             enum_fields: Vec::new(),
@@ -681,9 +715,9 @@ impl InternPool {
 
     // ----- Type accessors -----
 
-    pub fn kind(&self, id: TypeId) -> TypeKind {
-        let item = self.items[id.0 as usize];
-        match item.tag {
+    pub fn checked_kind(&self, id: TypeId) -> Option<TypeKind> {
+        let item = self.items.get(id.0 as usize)?;
+        Some(match item.tag {
             Tag::Void => TypeKind::Void,
             Tag::Bool => TypeKind::Bool,
             Tag::Int => TypeKind::Int,
@@ -707,7 +741,11 @@ impl InternPool {
             Tag::ErrorSet => TypeKind::ErrorSet,
             Tag::ErrorUnion => TypeKind::ErrorUnion,
             Tag::InferredErrorUnion => TypeKind::InferredErrorUnion,
-        }
+        })
+    }
+
+    pub fn kind(&self, id: TypeId) -> TypeKind {
+        self.checked_kind(id).expect("type ID out of range")
     }
 
     pub const fn void(&self) -> TypeId {
@@ -853,10 +891,61 @@ impl InternPool {
         }
     }
 
-    /// Compatibility predicate that absorbs the `Error` sentinel.
+    /// Compatibility predicate that absorbs the `Error` sentinel and compares
+    /// error sets and unions by their resolved members.
     /// Used anywhere sema would otherwise emit a type-mismatch.
     pub fn compatible(&self, a: TypeId, b: TypeId) -> bool {
-        a == b || self.is_error(a) || self.is_error(b) || self.is_never(a) || self.is_never(b)
+        if a == b || self.is_error(a) || self.is_error(b) || self.is_never(a) || self.is_never(b) {
+            return true;
+        }
+        let mut pending = vec![(a, b)];
+        let mut visited = std::collections::HashSet::new();
+        while let Some((a, b)) = pending.pop() {
+            if !visited.insert((a, b)) {
+                continue;
+            }
+            #[cfg(test)]
+            COMPATIBLE_PAIR_VISITS.with(|visits| visits.set(visits.get() + 1));
+            if a == b
+                || self.is_error(a)
+                || self.is_error(b)
+                || self.is_never(a)
+                || self.is_never(b)
+            {
+                continue;
+            }
+            match (self.kind(a), self.kind(b)) {
+                (
+                    TypeKind::DeclaredError | TypeKind::ErrorSet,
+                    TypeKind::DeclaredError | TypeKind::ErrorSet,
+                ) => {
+                    if self.error_set_view(a).members != self.error_set_view(b).members {
+                        return false;
+                    }
+                }
+                (TypeKind::ErrorUnion, TypeKind::ErrorUnion) => {
+                    let a = self.error_union_view(a);
+                    let b = self.error_union_view(b);
+                    pending.push((a.error_set, b.error_set));
+                    pending.push((a.success, b.success));
+                }
+                (TypeKind::AnonStruct, TypeKind::AnonStruct) => {
+                    let a = self.struct_view(a);
+                    let b = self.struct_view(b);
+                    if a.fields.len() != b.fields.len()
+                        || a.fields
+                            .iter()
+                            .zip(&b.fields)
+                            .any(|(a, b)| a.name != b.name)
+                    {
+                        return false;
+                    }
+                    pending.extend(a.fields.iter().zip(&b.fields).map(|(a, b)| (a.ty, b.ty)));
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Intern an anonymous struct type (M10): a structural grouping
@@ -943,15 +1032,18 @@ impl InternPool {
 
     // ----- Structs (M9) -----
 
-    /// Reserve the identity of a struct by name. Deduped: declaring
-    /// the same name twice returns the same `TypeId`.
+    /// Reserve a struct identity. Redeclaration reuses the current `TypeId`, including the latest layout revision, without allocating a new one.
     ///
     /// The item is pushed with `data == u32::MAX` (declared, not yet
     /// defined) so that self-references and cycles can be *detected*
     /// by the producer before layout is computed. `define_struct`
     /// fills the payload once all field types are fully defined.
-    pub fn declare_struct(&mut self, name: StringId) -> TypeId {
-        if let Some(&id) = self.struct_names.get(&name) {
+    pub fn declare_struct(&mut self, decl: DeclId, _name: StringId) -> TypeId {
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::Struct),
+                "nominal declaration kind changed"
+            );
             return id;
         }
         let id = TypeId(
@@ -962,7 +1054,8 @@ impl InternPool {
             tag: Tag::Struct,
             data: u32::MAX,
         });
-        self.struct_names.insert(name, id);
+        self.record_nominal_declaration(id, decl);
+        self.nominal_types.insert(decl, id);
         id
     }
 
@@ -977,32 +1070,95 @@ impl InternPool {
         )
     }
 
-    /// Fill a declared struct's payload: field list, computed layout
-    /// (offsets, size, align), the inferred Copy flag, and the M9.1
-    /// attribute flags.
+    pub fn is_defined_nominal(&self, id: TypeId) -> bool {
+        match self.items.get(id.0 as usize) {
+            Some(Item {
+                tag: Tag::Struct | Tag::Enum | Tag::DeclaredError,
+                data,
+            }) => *data != u32::MAX,
+            Some(Item {
+                tag: Tag::ErrorSet,
+                data,
+            }) => *data != u32::MAX && self.nominal_declaration(id).is_some(),
+            _ => false,
+        }
+    }
+
+    fn fresh_nominal_type(&mut self, id: TypeId) -> TypeId {
+        let item = self.items[id.0 as usize];
+        let decl = self
+            .nominal_declaration(id)
+            .expect("nominal layout revision requires the declaration's current type");
+        assert_eq!(
+            self.nominal_type(decl),
+            Some(id),
+            "nominal layout revision requires the declaration's current type"
+        );
+        let fresh = TypeId(
+            u32::try_from(self.items.len())
+                .expect("type pool overflow: more than u32::MAX types interned"),
+        );
+        self.items.push(Item {
+            tag: item.tag,
+            data: u32::MAX,
+        });
+        self.record_nominal_declaration(fresh, decl);
+        fresh
+    }
+
+    fn publish_nominal_type(&mut self, id: TypeId) {
+        let decl = self
+            .nominal_declaration(id)
+            .expect("nominal layout publication requires a declaration");
+        debug_assert!(self.is_defined_nominal(id));
+        let previous = self.nominal_types.insert(decl, id);
+        debug_assert!(previous.is_some());
+    }
+
+    /// Install or revise a declared struct's field list, computed layout
+    /// (offsets, size, align), inferred Copy flag, and attribute flags.
+    /// Equal metadata replays to `id`; changed metadata preserves `id`
+    /// and returns a fresh current type for the same declaration.
+    /// Changed metadata requires `id` to be current. After a revision,
+    /// use the returned ID or `nominal_type` before another change;
+    /// exact replay of an older ID is still accepted.
     ///
     /// Layout is declaration order with natural alignment, computed
-    /// once here so sema, ownership, and codegen all read it from the
-    /// pool. `repr_c` in `flags` is recorded, not branched on: the
-    /// default layout computes identically. Every field type must be
-    /// fully defined before the call — the producer's DFS guarantees
-    /// that or errors first.
+    /// here so sema, ownership, and codegen all read it from the pool.
+    /// `repr_c` in `flags` is recorded, not branched on: the default
+    /// layout computes identically. Every field type must be fully
+    /// defined before the call — the producer's DFS guarantees that or
+    /// errors first.
     ///
     /// Extra block at `data`:
     /// `[name, n_fields, size, align, flags]` then per field
     /// `[field_name, field_type, offset]` (3 words each). The `flags`
     /// word packs `is_copy` (bit 0), `derive_eq` (bit 1), and
-    /// `repr_c` (bit 2) — the pre-M9.1 `is_copy` word widened in
-    /// place, so the payload gains no words.
+    /// `repr_c` (bit 2).
     pub fn define_struct(
         &mut self,
         id: TypeId,
         name: StringId,
         fields: &[(StringId, TypeId)],
         flags: StructFlags,
-    ) {
+    ) -> TypeId {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Struct));
-        debug_assert!(!self.is_defined_struct(id), "struct redefined");
+        let id = if self.is_defined_struct(id) {
+            let current = self.struct_view(id);
+            if current.name == name
+                && current.flags == flags
+                && current
+                    .fields
+                    .iter()
+                    .map(|field| (field.name, field.ty))
+                    .eq(fields.iter().copied())
+            {
+                return id;
+            }
+            self.fresh_nominal_type(id)
+        } else {
+            id
+        };
         let mut offset = 0u32;
         let mut align = 1u32;
         let mut offsets = Vec::with_capacity(fields.len());
@@ -1035,6 +1191,8 @@ impl InternPool {
             self.extra.push(*field_offset);
         }
         self.items[id.0 as usize].data = data;
+        self.publish_nominal_type(id);
+        id
     }
 
     /// Read back a defined struct's payload (or an anon struct's,
@@ -1086,12 +1244,15 @@ impl InternPool {
 
     // ----- Enums (M11) -----
 
-    /// Reserve the identity of an enum by name. Deduped: declaring
-    /// the same name twice returns the same `TypeId` — two-phase,
-    /// exactly like [`InternPool::declare_struct`]: `data == u32::MAX`
-    /// until `define_enum` fills the payload.
-    pub fn declare_enum(&mut self, name: StringId) -> TypeId {
-        if let Some(&id) = self.enum_names.get(&name) {
+    /// Reserve an enum identity. Redeclaration reuses the current `TypeId`, including the latest layout revision, without allocating a new one.
+    /// The two-phase representation matches [`InternPool::declare_struct`]:
+    /// `data == u32::MAX` until `define_enum` fills the payload.
+    pub fn declare_enum(&mut self, decl: DeclId, _name: StringId) -> TypeId {
+        if let Some(&id) = self.nominal_types.get(&decl) {
+            assert!(
+                matches!(self.items[id.0 as usize].tag, Tag::Enum),
+                "nominal declaration kind changed"
+            );
             return id;
         }
         let id = TypeId(
@@ -1102,7 +1263,8 @@ impl InternPool {
             tag: Tag::Enum,
             data: u32::MAX,
         });
-        self.enum_names.insert(name, id);
+        self.record_nominal_declaration(id, decl);
+        self.nominal_types.insert(decl, id);
         id
     }
 
@@ -1122,18 +1284,21 @@ impl InternPool {
     /// `enum_fields` side arena, which holds the full `StructField`
     /// records so `enum_view` borrows slices, never a per-decode `Vec`.
     ///
-    /// Trusted-producer contract: panics on an undefined or
-    /// already-defined id, zero variants, or duplicate variant names
-    /// (Sema pre-validates all three).
+    /// Trusted-producer contract: panics on zero variants or duplicate
+    /// variant names (Sema pre-validates both). Equal metadata replays
+    /// to `id`; changed metadata preserves `id` and returns a fresh
+    /// current type for the same declaration. Changed metadata requires
+    /// `id` to be current; use the returned ID or `nominal_type` before
+    /// another revision. Exact replay of an older ID is accepted.
     pub fn define_enum(
         &mut self,
         id: TypeId,
         name: StringId,
         variants: &[EnumVariantDef],
         flags: StructFlags,
-    ) {
+    ) -> TypeId {
         debug_assert!(matches!(self.items[id.0 as usize].tag, Tag::Enum));
-        self.define_enum_layout(id, name, variants, flags);
+        self.define_enum_layout(id, name, variants, flags, false)
     }
 
     fn define_enum_layout(
@@ -1142,14 +1307,39 @@ impl InternPool {
         name: StringId,
         variants: &[EnumVariantDef],
         flags: StructFlags,
-    ) {
+        allow_duplicate_variants: bool,
+    ) -> TypeId {
+        assert!(!variants.is_empty(), "enum needs at least one variant");
+        if !allow_duplicate_variants {
+            let mut seen = std::collections::HashSet::with_capacity(variants.len());
+            for v in variants {
+                assert!(seen.insert(v.name), "duplicate variant name");
+            }
+        }
+        let id = if self.is_defined_nominal(id) {
+            let current = self.enum_view(id);
+            let current_flags = StructFlags::unpack(current.pool.extra[current.start + 4]).1;
+            if current.name() == name
+                && current_flags == flags
+                && current.len() == variants.len()
+                && current.variants().zip(variants).all(|(current, variant)| {
+                    current.name == variant.name
+                        && current.kind == variant.kind
+                        && current
+                            .fields
+                            .iter()
+                            .map(|field| (field.name, field.ty))
+                            .eq(variant.fields.iter().copied())
+                })
+            {
+                return id;
+            }
+            self.fresh_nominal_type(id)
+        } else {
+            id
+        };
         let item = self.items[id.0 as usize];
         assert!(item.data == u32::MAX, "enum layout already defined");
-        assert!(!variants.is_empty(), "enum needs at least one variant");
-        let mut seen = std::collections::HashSet::with_capacity(variants.len());
-        for v in variants {
-            assert!(seen.insert(v.name), "duplicate variant name");
-        }
 
         // Pass 1: per-variant payload layout (struct rules) plus the enum-wide accumulation.
         let mut end = ENUM_TAG_SIZE; // end of the largest payload
@@ -1214,6 +1404,10 @@ impl InternPool {
             }
         }
         self.items[id.0 as usize].data = data;
+        if matches!(item.tag, Tag::Enum | Tag::DeclaredError) {
+            self.publish_nominal_type(id);
+        }
+        id
     }
 
     /// Read back a defined enum-shaped payload. Same trusted-producer
@@ -1282,6 +1476,32 @@ impl InternPool {
         self.strings.len()
     }
 
+    pub(crate) fn string_hash(&self, id: StringId) -> u64 {
+        self.string_metadata[id.0 as usize]
+            .get_or_init(|| {
+                let mut hasher = crate::artifact::StampHasher::default();
+                hasher.write(self.bytes_payload(id));
+                (
+                    hasher.finish(),
+                    std::str::from_utf8(self.bytes_payload(id)).is_ok(),
+                )
+            })
+            .0
+    }
+
+    pub(crate) fn string_is_utf8(&self, id: StringId) -> bool {
+        self.string_metadata[id.0 as usize]
+            .get_or_init(|| {
+                let mut hasher = crate::artifact::StampHasher::default();
+                hasher.write(self.bytes_payload(id));
+                (
+                    hasher.finish(),
+                    std::str::from_utf8(self.bytes_payload(id)).is_ok(),
+                )
+            })
+            .1
+    }
+
     /// Look up an already-interned string without inserting.
     ///
     /// Returns `None` if `s` has never been passed to `intern_str`.
@@ -1330,6 +1550,7 @@ impl InternPool {
                 .expect("string table overflow: more than u32::MAX strings interned"),
         );
         self.strings.push((offset, len));
+        self.string_metadata.push(std::sync::OnceLock::new());
 
         let strings = &self.strings;
         let string_bytes = &self.string_bytes;
@@ -1491,7 +1712,7 @@ impl fmt::Display for DisplayType<'_> {
 }
 
 mod errors;
-pub use errors::{ErrorSetView, ErrorUnionView};
+pub use errors::{ErrorFamilyDependency, ErrorSetView, ErrorUnionView};
 
 #[cfg(test)]
 mod tests;

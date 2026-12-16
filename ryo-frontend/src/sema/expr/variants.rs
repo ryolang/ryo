@@ -220,7 +220,8 @@ fn analyze_resolved_enum(
             context.child(),
         );
         let vty = fcx.builder.ty_of(value);
-        if !skip && !sema.pool.compatible(vty, field.ty) {
+        let mismatched = !sema.pool.compatible(vty, field.ty);
+        if !skip && mismatched {
             let message = if kind == VariantKind::Tuple {
                 format!(
                     "positional argument {} of variant '{}' of enum '{}': expected '{}', found '{}'",
@@ -243,7 +244,11 @@ fn analyze_resolved_enum(
             sema.sink
                 .emit(Diag::error(fspan, DiagCode::TypeMismatch, message));
         }
-        by_index[fidx as usize] = Some(value);
+        by_index[fidx as usize] = Some(if mismatched {
+            fcx.builder.unreachable(sema.pool.error_type(), fspan)
+        } else {
+            value
+        });
     }
 
     let missing: Vec<String> = fields

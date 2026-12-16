@@ -243,6 +243,19 @@ fn param_mode_from_u32_is_strict() {
 }
 
 #[test]
+fn fallible_call_decoder_rejects_invalid_modes() {
+    fn call_with_mode(mode: u32) -> bool {
+        let (context, index) = crate::declaration::DeclId::BUILTIN.raw_parts();
+        call_extra::try_decode(&[context, index, 7, 1, 1, mode]).is_some()
+    }
+
+    assert!(!call_with_mode(3));
+    for mode in [0, 1, 2] {
+        assert!(call_with_mode(mode), "mode {mode} must be accepted");
+    }
+}
+
+#[test]
 #[should_panic(expected = "call_extra mode word 99")]
 fn call_view_panics_on_corrupt_mode_word() {
     let mut pool = InternPool::new();
@@ -638,6 +651,15 @@ fn struct_lit_wire_fixture() {
     let (tir, r) = shell_with(&[3, 0], TirTag::StructLit, 2);
     let v = tir.struct_lit_view(r);
     assert_eq!(v.fields().count(), 0);
+}
+
+#[test]
+fn checked_struct_decoder_requires_canonical_field_order() {
+    assert!(struct_lit_extra::try_decode(&[3, 0]).is_some());
+    assert!(struct_lit_extra::try_decode(&[3, 1, 0, 31]).is_some());
+    assert!(struct_lit_extra::try_decode(&[3, 2, 0, 31, 1, 32]).is_some());
+    assert!(struct_lit_extra::try_decode(&[3, 2, 1, 32, 0, 31]).is_none());
+    assert!(struct_lit_extra::try_decode(&[3, 2, 0, 31, 0, 32]).is_none());
 }
 
 #[test]
@@ -1211,7 +1233,7 @@ fn destructure_round_trips_and_owner_tokens() {
 fn enum_lit_round_trips_through_extra() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1247,7 +1269,7 @@ fn enum_lit_round_trips_through_extra() {
 fn enum_lit_positional_flag_round_trips() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1264,7 +1286,7 @@ fn enum_lit_positional_flag_round_trips() {
 fn enum_lit_unit_variant_round_trips_empty_args() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
     let lit = b.enum_lit(enum_ty, 0, false, &[], sp());
@@ -1281,7 +1303,7 @@ fn enum_lit_unit_variant_round_trips_empty_args() {
 fn walk_operands_visits_enum_lit_fields_and_enum_eq_ne_operands() {
     let mut pool = InternPool::new();
     let shape = pool.intern_str("Shape");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     let float_ty = pool.float();
 
     let mut b = TirBuilder::new(shape, vec![], pool.void(), sp());
@@ -1520,7 +1542,7 @@ fn enum_lit_dump_lists_variant_and_fields() {
     let int_ty = pool.int();
     let shape = pool.intern_str("Shape");
     let pair = pool.intern_str("Pair");
-    let enum_ty = pool.declare_enum(shape);
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(0), shape);
     pool.define_enum(
         enum_ty,
         shape,
@@ -1588,4 +1610,90 @@ fn require_bindings_rejects_mismatched_param_and_decl_kinds() {
         .require_bindings()
         .expect_err("var_decl pointing at temporary binding kind must fail");
     assert!(err.contains("local declaration binding"), "{err}");
+}
+
+#[test]
+fn fallible_literal_views_reject_invalid_references_and_tags() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let field = pool.intern_str("value");
+    let struct_ty = pool.anon_struct(&[(field, pool.int())]);
+    let mut builder = TirBuilder::new(main, vec![], struct_ty, sp());
+    let value = builder.int_const(1, pool.int(), sp());
+    let literal = builder.struct_lit(struct_ty, &[(0, value)], sp());
+    let mut tir = builder.finish(&[literal]);
+
+    assert!(tir.try_enum_lit_view(literal).is_none());
+    assert!(tir.try_struct_lit_view(TirRef::param(0)).is_none());
+    let range = match tir.inst(literal).data {
+        TirData::Extra(range) => range,
+        _ => unreachable!(),
+    };
+    tir.extra[range.offset as usize + 3] = 0;
+    assert!(tir.try_struct_lit_view(literal).is_none());
+
+    let enum_name = pool.intern_str("Choice");
+    let enum_ty = pool.declare_enum(crate::declaration::DeclId::synthetic(40), enum_name);
+    let variant_name = pool.intern_str("A");
+    pool.define_enum(
+        enum_ty,
+        enum_name,
+        &[EnumVariantDef {
+            name: variant_name,
+            kind: VariantKind::Tuple,
+            fields: vec![(field, pool.int())],
+        }],
+        StructFlags::default(),
+    );
+    let mut builder = TirBuilder::new(main, vec![], enum_ty, sp());
+    let value = builder.int_const(1, pool.int(), sp());
+    let literal = builder.enum_lit(enum_ty, 0, false, &[(0, value)], sp());
+    let mut tir = builder.finish(&[literal]);
+    let range = match tir.inst(literal).data {
+        TirData::Extra(range) => range,
+        _ => unreachable!(),
+    };
+    tir.extra[range.offset as usize + 5] = 0;
+    assert!(tir.try_enum_lit_view(literal).is_none());
+}
+
+#[test]
+fn require_bindings_rejects_malformed_destructure_plan() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let first = pool.intern_str("first");
+    let second = pool.intern_str("second");
+    let third = pool.intern_str("third");
+    let struct_ty = pool.anon_struct(&[(first, int), (second, int), (third, int)]);
+    let span = Span::EMPTY;
+    let mut builder = TirBuilder::new(main, vec![], pool.void(), span);
+    let first_value = builder.int_const(1, int, span);
+    let second_value = builder.int_const(2, int, span);
+    let third_value = builder.int_const(3, int, span);
+    let rhs = builder.struct_lit(
+        struct_ty,
+        &[(0, first_value), (1, second_value), (2, third_value)],
+        span,
+    );
+    let plan = builder.destructure(
+        rhs,
+        &[
+            (0, None, int),
+            (1, None, int),
+            (2, Some(BindingId::from_index(99)), int),
+        ],
+        span,
+    );
+    let mut tir = builder.finish(&[plan]);
+    let TirData::Extra(range) = tir.instructions[plan.index()].data else {
+        unreachable!()
+    };
+    tir.extra[range.offset as usize + 8] = 0;
+
+    let error = tir
+        .require_bindings()
+        .expect_err("malformed plan must fail");
+    assert!(error.contains("destructure"), "{error}");
+    assert!(error.contains(&plan.raw().to_string()), "{error}");
 }

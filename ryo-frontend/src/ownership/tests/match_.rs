@@ -579,7 +579,7 @@ fn moving_payload_field_out_of_enum_rejected() {
     let void = pool.void();
     let main = pool.intern_str("main");
     let opt_name = pool.intern_str("Opt");
-    let opt_ty = pool.declare_enum(opt_name);
+    let opt_ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(0), opt_name);
     let some = pool.intern_str("Some");
     let empty = pool.intern_str("Empty");
     let f0 = pool.intern_str("0");

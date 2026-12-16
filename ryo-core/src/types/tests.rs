@@ -1,6 +1,12 @@
 use super::*;
 
 #[test]
+fn intern_pool_supports_read_only_shared_references() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<InternPool>();
+}
+
+#[test]
 fn float_primitive_has_stable_id() {
     let pool = InternPool::new();
     // Stability contract: `float` is at slot 4, `error` at 5.
@@ -398,7 +404,7 @@ fn struct_declare_define_round_trip() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Point");
     let (x, y) = (pool.intern_str("x"), pool.intern_str("y"));
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     assert!(!pool.is_defined_struct(id));
     pool.define_struct(
         id,
@@ -424,7 +430,7 @@ fn struct_layout_mixed_alignment_and_copy_inference() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Person");
     let (n, a) = (pool.intern_str("name"), pool.intern_str("age"));
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(
         id,
         name,
@@ -456,7 +462,7 @@ fn named_struct_zero_alignment_field_does_not_panic() {
     let name = pool.intern_str("Holder");
     let field = pool.intern_str("errors");
     let empty_errors = pool.error_set(&[]);
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(id, name, &[(field, empty_errors)], StructFlags::default());
     let view = pool.struct_view(id);
     assert_eq!(view.fields[0].offset, 0);
@@ -474,7 +480,7 @@ fn struct_flags_round_trip() {
         pool.intern_str("b"),
         pool.intern_str("c"),
     );
-    let id = pool.declare_struct(name);
+    let id = pool.declare_struct(DeclId::synthetic(0), name);
     pool.define_struct(
         id,
         name,
@@ -494,12 +500,12 @@ fn struct_flags_round_trip() {
 }
 
 #[test]
-fn struct_names_dedup_and_nested_layout() {
+fn struct_declarations_dedup_and_nested_layout() {
     let mut pool = InternPool::new();
     let p = pool.intern_str("Point");
     let (x, y) = (pool.intern_str("x"), pool.intern_str("y"));
-    let a = pool.declare_struct(p);
-    assert_eq!(a, pool.declare_struct(p)); // same name, same TypeId
+    let a = pool.declare_struct(DeclId::synthetic(0), p);
+    assert_eq!(a, pool.declare_struct(DeclId::synthetic(0), p)); // same declaration, same TypeId
     pool.define_struct(
         a,
         p,
@@ -508,7 +514,7 @@ fn struct_names_dedup_and_nested_layout() {
     );
     let line = pool.intern_str("Line");
     let (s, e) = (pool.intern_str("start"), pool.intern_str("end"));
-    let b = pool.declare_struct(line);
+    let b = pool.declare_struct(DeclId::synthetic(1), line);
     pool.define_struct(b, line, &[(s, a), (e, a)], StructFlags::default());
     let view = pool.struct_view(b);
     assert_eq!(view.fields[1].offset, 16);
@@ -553,8 +559,8 @@ fn enum_unit_variants_layout_copy_nominal_and_eq_flag() {
     let red = pool.intern_str("Red");
     let green = pool.intern_str("Green");
     let blue = pool.intern_str("Blue");
-    let id = pool.declare_enum(color);
-    assert_eq!(id, pool.declare_enum(color)); // nominal dedup
+    let id = pool.declare_enum(DeclId::synthetic(0), color);
+    assert_eq!(id, pool.declare_enum(DeclId::synthetic(0), color)); // declaration dedup
     let r = unit_variant(red);
     let g = unit_variant(green);
     let b = unit_variant(blue);
@@ -564,7 +570,7 @@ fn enum_unit_variants_layout_copy_nominal_and_eq_flag() {
     assert_eq!(pool.display(id).to_string(), "Color");
     // Same variant shape under a different name: nominal identity.
     let shade = pool.intern_str("Shade");
-    let other = pool.declare_enum(shade);
+    let other = pool.declare_enum(DeclId::synthetic(1), shade);
     pool.define_enum(other, shade, &[r], EQ_FLAGS);
     assert_ne!(id, other);
     assert!(pool.enum_view(other).is_eq());
@@ -579,7 +585,7 @@ fn enum_mixed_payload_layout_offsets() {
     let (success, error) = (pool.intern_str("Success"), pool.intern_str("Error"));
     let f0 = pool.intern_str("0");
     let (int, str_) = (pool.int(), pool.str_());
-    let id = pool.declare_enum(result);
+    let id = pool.declare_enum(DeclId::synthetic(0), result);
     let s = tuple_variant(success, vec![(f0, int)]);
     let e = tuple_variant(error, vec![(f0, str_)]);
     pool.define_enum(id, result, &[s, e], StructFlags::default());
@@ -601,7 +607,7 @@ fn enum_view_iterates_variants_offsets_and_tuple_index_names() {
     let (w, h) = (pool.intern_str("w"), pool.intern_str("h"));
     let (n0, n1) = (pool.intern_str("0"), pool.intern_str("1"));
     let (int, str_, float) = (pool.int(), pool.str_(), pool.float());
-    let id = pool.declare_enum(shape);
+    let id = pool.declare_enum(DeclId::synthetic(0), shape);
     let rv = named_variant(rect, vec![(w, float), (h, float)]);
     let pv = tuple_variant(pair, vec![(n0, int), (n1, str_)]);
     pool.define_enum(id, shape, &[rv, pv], StructFlags::default());
@@ -621,6 +627,281 @@ fn enum_view_iterates_variants_offsets_and_tuple_index_names() {
 fn enum_define_with_zero_variants_panics() {
     let mut pool = InternPool::new();
     let name = pool.intern_str("Empty");
-    let id = pool.declare_enum(name);
+    let id = pool.declare_enum(DeclId::synthetic(0), name);
     pool.define_enum(id, name, &[], StructFlags::default());
+}
+
+use crate::declaration::DeclId;
+
+#[test]
+fn nominal_constructors_use_declaration_identity() {
+    let mut pool = InternPool::new();
+    let point = pool.intern_str("Point");
+    let first = pool.declare_struct(DeclId::synthetic(0), point);
+    let second = pool.declare_struct(DeclId::synthetic(1), point);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_struct(DeclId::synthetic(0), point), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(1)), Some(second));
+
+    let color = pool.intern_str("Color");
+    let first = pool.declare_enum(DeclId::synthetic(2), color);
+    let second = pool.declare_enum(DeclId::synthetic(3), color);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_enum(DeclId::synthetic(2), color), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(3)), Some(second));
+
+    let failure = pool.intern_str("Failure");
+    let first = pool.declare_error(DeclId::synthetic(4), failure);
+    let second = pool.declare_error(DeclId::synthetic(5), failure);
+    assert_ne!(first, second);
+    assert_eq!(pool.declare_error(DeclId::synthetic(4), failure), first);
+    assert_eq!(pool.nominal_type(DeclId::synthetic(5)), Some(second));
+}
+
+#[test]
+fn struct_layout_replay_and_revision_preserve_old_types() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Payload");
+    let value = pool.intern_str("value");
+    let id = pool.declare_struct(decl, name);
+    let first = pool.define_struct(id, name, &[(value, pool.int())], StructFlags::default());
+
+    let replay = pool.define_struct(id, name, &[(value, pool.int())], StructFlags::default());
+    assert_eq!(replay, first);
+    assert_eq!(pool.nominal_type(decl), Some(first));
+
+    let flags = StructFlags {
+        derive_eq: true,
+        repr_c: true,
+    };
+    let revised = pool.define_struct(id, name, &[(value, pool.str_())], flags);
+
+    assert_ne!(revised, first);
+    assert_eq!(pool.declare_struct(decl, name), revised);
+    assert_eq!(pool.nominal_declaration(first), Some(decl));
+    assert_eq!(pool.nominal_declaration(revised), Some(decl));
+    assert_eq!(pool.struct_view(first).fields[0].ty, pool.int());
+    assert!(!pool.struct_view(first).is_eq());
+    assert!(!pool.struct_view(first).is_repr_c());
+    assert_eq!(pool.struct_view(revised).fields[0].ty, pool.str_());
+    assert!(pool.struct_view(revised).is_eq());
+    assert!(pool.struct_view(revised).is_repr_c());
+}
+
+#[test]
+fn enum_layout_replay_and_revision_preserve_old_types() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Result");
+    let variant = pool.intern_str("Success");
+    let field = pool.intern_str("0");
+    let id = pool.declare_enum(decl, name);
+    let unit = unit_variant(variant);
+    let first = pool.define_enum(id, name, &[unit], StructFlags::default());
+
+    let replay = pool.define_enum(id, name, &[unit_variant(variant)], StructFlags::default());
+    assert_eq!(replay, first);
+
+    let payload = tuple_variant(variant, vec![(field, pool.str_())]);
+    let revised = pool.define_enum(id, name, &[payload], EQ_FLAGS);
+
+    assert_ne!(revised, first);
+    assert_eq!(pool.nominal_type(decl), Some(revised));
+    assert_eq!(
+        pool.enum_view(first).variants().next().unwrap().kind,
+        VariantKind::Unit
+    );
+    assert!(!pool.enum_view(first).is_eq());
+    let revised_variant = pool.enum_view(revised).variants().next().unwrap();
+    assert_eq!(revised_variant.kind, VariantKind::Tuple);
+    assert_eq!(revised_variant.fields[0].ty, pool.str_());
+    assert!(pool.enum_view(revised).is_eq());
+}
+
+#[test]
+fn error_layout_replay_and_revision_produce_fresh_unions() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Failure");
+    let field = pool.intern_str("message");
+    let id = pool.declare_error(decl, name);
+    let payload = EnumVariantDef {
+        name,
+        kind: VariantKind::Named,
+        fields: vec![(field, pool.int())],
+    };
+    let first = pool.define_error(id, payload.clone());
+    let old_union = pool.error_union(first, pool.void());
+
+    let replay = pool.define_error(id, payload);
+    assert_eq!(replay, first);
+    assert_eq!(pool.error_union(replay, pool.void()), old_union);
+
+    let revised = pool.define_error(
+        id,
+        EnumVariantDef {
+            name,
+            kind: VariantKind::Named,
+            fields: vec![(field, pool.str_())],
+        },
+    );
+    let new_union = pool.error_union(revised, pool.void());
+
+    assert_ne!(revised, first);
+    assert_ne!(new_union, old_union);
+    assert_eq!(pool.nominal_type(decl), Some(revised));
+    assert_eq!(
+        pool.enum_view(first).variants().next().unwrap().fields[0].ty,
+        pool.int()
+    );
+    assert_eq!(
+        pool.enum_view(revised).variants().next().unwrap().fields[0].ty,
+        pool.str_()
+    );
+    assert_eq!(pool.error_union_view(old_union).error_set, first);
+    assert_eq!(pool.error_union_view(new_union).error_set, revised);
+}
+
+#[test]
+fn failed_struct_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Payload");
+    let field = pool.intern_str("value");
+    let first = pool.declare_struct(decl, name);
+    pool.define_struct(first, name, &[(field, pool.int())], StructFlags::default());
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_struct(first, name, &[(field, undefined)], StructFlags::default());
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_struct(first, name, &[(field, pool.int())], StructFlags::default()),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_enum_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Choice");
+    let variant = pool.intern_str("Value");
+    let first = pool.declare_enum(decl, name);
+    pool.define_enum(
+        first,
+        name,
+        &[unit_variant(variant)],
+        StructFlags::default(),
+    );
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let field = pool.intern_str("0");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_enum(
+            first,
+            name,
+            &[tuple_variant(variant, vec![(field, undefined)])],
+            StructFlags::default(),
+        );
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_enum(
+            first,
+            name,
+            &[unit_variant(variant)],
+            StructFlags::default()
+        ),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_error_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let decl = DeclId::synthetic(0);
+    let name = pool.intern_str("Failure");
+    let field = pool.intern_str("value");
+    let first = pool.declare_error(decl, name);
+    pool.define_error(
+        first,
+        EnumVariantDef {
+            name,
+            kind: VariantKind::Tuple,
+            fields: vec![(field, pool.int())],
+        },
+    );
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_struct(DeclId::synthetic(1), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Tuple,
+                fields: vec![(field, undefined)],
+            },
+        );
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(decl), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(
+        pool.define_error(
+            first,
+            EnumVariantDef {
+                name,
+                kind: VariantKind::Tuple,
+                fields: vec![(field, pool.int())],
+            }
+        ),
+        first
+    );
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+fn failed_family_revision_keeps_completed_type_current() {
+    let mut pool = InternPool::new();
+    let family = DeclId::synthetic(0);
+    let member_name = pool.intern_str("Member");
+    let member = pool.declare_error(DeclId::synthetic(1), member_name);
+    pool.define_error(member, unit_variant(member_name));
+    let first = pool.error_family(family, &[member]);
+    let undefined_name = pool.intern_str("Undefined");
+    let undefined = pool.declare_error(DeclId::synthetic(2), undefined_name);
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.error_family(family, &[undefined]);
+    }));
+
+    assert!(failed.is_err());
+    assert_eq!(pool.nominal_type(family), Some(first));
+    let allocated = pool.items.len();
+    assert_eq!(pool.error_family(family, &[member]), first);
+    assert_eq!(pool.items.len(), allocated);
+}
+
+#[test]
+#[should_panic]
+fn nominal_declaration_cannot_change_kind() {
+    let mut pool = InternPool::new();
+    let name = pool.intern_str("Same");
+    let _ = pool.declare_struct(DeclId::synthetic(0), name);
+    let _ = pool.declare_enum(DeclId::synthetic(0), name);
 }

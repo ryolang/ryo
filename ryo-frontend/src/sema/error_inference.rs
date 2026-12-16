@@ -1,12 +1,13 @@
 use super::{DeclId, DeclState, FuncCtx, Sema};
 use ryo_core::diag::{Diag, DiagCode};
 use ryo_core::tir::{TirRef, TirTag};
-use ryo_core::types::{TypeId, TypeKind};
+use ryo_core::types::{ErrorFamilyDependency, TypeId, TypeKind};
 use ryo_core::uir::{InstTag, Span};
 
 #[derive(Default)]
 pub(super) struct InferenceState {
     pub members: Vec<TypeId>,
+    pub family_dependencies: Vec<ErrorFamilyDependency>,
     pub dependencies: Vec<DeclId>,
     pub final_union: Option<TypeId>,
     pub deferred: Vec<TirRef>,
@@ -30,6 +31,58 @@ pub(super) fn record_members(sema: &mut Sema<'_>, decl: DeclId, members: &[TypeI
             state.members.push(member);
         }
     }
+}
+
+fn record_family_dependencies(
+    sema: &mut Sema<'_>,
+    decl: DeclId,
+    dependencies: &[ErrorFamilyDependency],
+) {
+    let index = sema.body_index(decl);
+    for dependency in dependencies {
+        let family_name = sema.pool.display(dependency.revision).to_string();
+        let state = &mut sema.inference[index];
+        if let Some(current) = state
+            .family_dependencies
+            .iter_mut()
+            .find(|current| current.declaration == dependency.declaration)
+        {
+            if current.revision != dependency.revision {
+                sema.sink.emit(Diag::error(
+                    sema.uir.func_bodies[index].span,
+                    DiagCode::InternalError,
+                    format!(
+                        "inference received conflicting revisions of error family '{}'",
+                        family_name
+                    ),
+                ));
+                sema.decl_state[index] = DeclState::Failed;
+                continue;
+            }
+            *current = dependency.clone();
+        } else {
+            state.family_dependencies.push(dependency.clone());
+        }
+    }
+}
+
+pub(super) fn record_error_set(sema: &mut Sema<'_>, decl: DeclId, error_set: TypeId) {
+    let members = sema.pool.error_set_view(error_set).members;
+    record_members(sema, decl, &members);
+    let mut families = sema.pool.error_family_dependencies(error_set).to_vec();
+    if matches!(sema.pool.kind(error_set), TypeKind::ErrorSet)
+        && let Some(declaration) = sema.pool.nominal_declaration(error_set)
+        && !families
+            .iter()
+            .any(|dependency| dependency.declaration == declaration)
+    {
+        families.push(ErrorFamilyDependency {
+            declaration,
+            revision: error_set,
+            members,
+        });
+    }
+    record_family_dependencies(sema, decl, &families);
 }
 
 pub(super) fn record_dependency(sema: &mut Sema<'_>, caller: DeclId, callee: DeclId) {
@@ -78,6 +131,9 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
 
 pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> TypeId {
     let index = sema.body_index(decl);
+    if sema.decl_state[index] == DeclState::Failed {
+        return sema.pool.error_type();
+    }
     let dependencies = sema.inference[index].dependencies.clone();
     for dependency in dependencies {
         let dependency_index = sema.body_index(dependency);
@@ -87,6 +143,11 @@ pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> T
         ));
         let members = sema.inference[dependency_index].members.clone();
         record_members(sema, decl, &members);
+        let families = sema.inference[dependency_index].family_dependencies.clone();
+        record_family_dependencies(sema, decl, &families);
+    }
+    if sema.decl_state[index] == DeclState::Failed {
+        return sema.pool.error_type();
     }
 
     let success = sema
@@ -94,7 +155,8 @@ pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> T
         .error_union_view(sema.signatures[&decl].return_type)
         .success;
     let members = sema.inference[index].members.clone();
-    let error_set = sema.pool.error_set(&members);
+    let families = sema.inference[index].family_dependencies.clone();
+    let error_set = sema.pool.error_set_with_dependencies(&members, families);
     let final_union = sema.pool.error_union(error_set, success);
     sema.inference[index].final_union = Some(final_union);
 
@@ -125,7 +187,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
         (component.len() > 1 || self_cycle)
             && component
                 .iter()
-                .any(|&decl| is_inferred(sema, sema.declaration_ids[decl]))
+                .any(|&decl| is_inferred(sema, sema.declaration_ids.functions[decl]))
     });
     components.sort_by_key(|component| component[0]);
 
@@ -133,7 +195,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
         let inferred = component
             .iter()
             .copied()
-            .find(|&decl| is_inferred(sema, sema.declaration_ids[decl]))
+            .find(|&decl| is_inferred(sema, sema.declaration_ids.functions[decl]))
             .expect("cyclic component has an inferred member");
         let names = component
             .iter()
@@ -148,7 +210,7 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
             ),
         ));
         for decl in component {
-            if is_inferred(sema, sema.declaration_ids[decl]) {
+            if is_inferred(sema, sema.declaration_ids.functions[decl]) {
                 sema.decl_state[decl] = DeclState::Failed;
             }
         }
@@ -165,7 +227,7 @@ pub(super) fn inferred_dependencies(sema: &Sema<'_>, graph: &[Vec<u32>]) -> Vec<
                 .copied()
                 .filter(|&callee| {
                     callee as usize != caller
-                        && is_inferred(sema, sema.declaration_ids[callee as usize])
+                        && is_inferred(sema, sema.declaration_ids.functions[callee as usize])
                 })
                 .collect();
             dependencies.sort_unstable();

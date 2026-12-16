@@ -370,7 +370,7 @@ pub(super) fn analyze_resolved_error_construct(
                     members
                         .iter()
                         .map(|&decl| {
-                            let qualified = sema.pool.str(decl);
+                            let qualified = sema.pool.str(sema.declaration_name(decl));
                             format!("'{}'", &qualified[prefix.len()..])
                         })
                         .collect::<Vec<_>>()
@@ -398,7 +398,7 @@ pub(super) fn analyze_resolved_error_construct(
                     .error_family_member_decls
                     .get(&root)
                     .and_then(|members| members.first())
-                    .map(|&name| sema.pool.str(name))
+                    .map(|&decl| sema.pool.str(sema.declaration_name(decl)))
                     .unwrap_or("Family.Member")
                     .to_string();
                 sema.sink.emit(Diag::error(
@@ -415,9 +415,11 @@ pub(super) fn analyze_resolved_error_construct(
                     .error_family_member_decls
                     .iter()
                     .filter(|(_, members)| {
-                        members
-                            .iter()
-                            .any(|&decl| sema.pool.str(decl).ends_with(&suffix))
+                        members.iter().any(|&decl| {
+                            sema.pool
+                                .str(sema.declaration_name(decl))
+                                .ends_with(&suffix)
+                        })
                     })
                     .map(|(&family, _)| family)
                     .collect();
@@ -544,7 +546,8 @@ pub(super) fn analyze_resolved_error_construct(
             continue;
         }
         let actual = fcx.builder.ty_of(value);
-        if !skip && !sema.pool.compatible(actual, field.ty) {
+        let mismatched = !sema.pool.compatible(actual, field.ty);
+        if !skip && mismatched {
             sema.sink.emit(Diag::error(
                 sema.uir.span(value_ref),
                 DiagCode::TypeMismatch,
@@ -557,7 +560,12 @@ pub(super) fn analyze_resolved_error_construct(
                 ),
             ));
         }
-        by_index[index] = Some(value);
+        by_index[index] = Some(if mismatched {
+            fcx.builder
+                .unreachable(sema.pool.error_type(), sema.uir.span(value_ref))
+        } else {
+            value
+        });
     }
 
     let missing: Vec<_> = fields
@@ -612,25 +620,30 @@ pub(super) fn coerce_to_error_union(
         target_inferred || members.iter().all(|member| target_members.contains(member))
     };
 
-    let (source_members, allowed) = match sema.pool.kind(actual) {
+    let allowed = match sema.pool.kind(actual) {
         TypeKind::DeclaredError | TypeKind::ErrorSet => {
             let members = sema.pool.error_set_view(actual).members;
-            let allowed = subset(&members);
-            (Some(members), allowed)
+            subset(&members)
         }
         TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
             let source = sema.pool.error_union_view(actual);
             let success_matches = sema.pool.compatible(source.success, target_view.success);
             let members = sema.pool.error_set_view(source.error_set).members;
-            let allowed = success_matches && subset(&members);
-            (Some(members), allowed)
+            success_matches && subset(&members)
         }
-        _ => (None, sema.pool.compatible(actual, target_view.success)),
+        _ => sema.pool.compatible(actual, target_view.success),
     };
     if allowed {
         if target_inferred {
-            if let Some(members) = &source_members {
-                super::error_inference::record_members(sema, fcx.decl, members);
+            match sema.pool.kind(actual) {
+                TypeKind::DeclaredError | TypeKind::ErrorSet => {
+                    super::error_inference::record_error_set(sema, fcx.decl, actual);
+                }
+                TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
+                    let error_set = sema.pool.error_union_view(actual).error_set;
+                    super::error_inference::record_error_set(sema, fcx.decl, error_set);
+                }
+                _ => {}
             }
             super::error_inference::note_dependency(sema, fcx, operand);
         }

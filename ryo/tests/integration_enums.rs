@@ -253,3 +253,12 @@ fn enum_forward_and_cross_kind_references_jit() {
         "Holder{item=Envelope.Sealed{body=Letter.Written{page=Page{words=\"hello\"}}}}\n",
     );
 }
+
+#[test]
+fn nested_enum_payload_followed_by_str_copies_active_fields_jit() {
+    assert_ryo_output(
+        "nested_enum_str",
+        "enum Inner:\n\tText(str)\n\tEmpty\nenum Outer:\n\tWrapped(inner: Inner, tail: str)\n\tEmpty\nfn main():\n\tpayload = int_to_str(7) + \"heap_012345678901234567890123456789\"\n\ttail = int_to_str(8) + \"tail\"\n\tvalue = Outer.Wrapped{inner=Inner.Text(payload), tail=tail}\n\tprint(value)\n\tprint(\"\\n\")\n",
+        "Outer.Wrapped{inner=Inner.Text(\"7heap_012345678901234567890123456789\"), tail=\"8tail\"}\n",
+    );
+}

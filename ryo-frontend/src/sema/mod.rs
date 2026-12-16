@@ -44,7 +44,7 @@
 //! stage.
 
 use ryo_core::compilation::CompilationContext;
-use ryo_core::declaration::{DeclId, DeclarationError};
+use ryo_core::declaration::{DeclId, DeclarationError, DeclarationIds};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::tir::{
     BindingId, BindingInfo, BindingKind, BindingTable, ParamMode, ScopeId, Tir, TirBuilder,
@@ -412,7 +412,8 @@ pub struct Sema<'a> {
     file_path: &'a Path,
     /// Resolution status, parallel to `uir.func_bodies`.
     decl_state: Vec<DeclState>,
-    declaration_ids: Vec<DeclId>,
+    declaration_ids: DeclarationIds,
+    body_slots: HashMap<DeclId, usize>,
     registration_error: Option<DeclarationError>,
     body_map: Option<UirBodyMap>,
     /// Function name → decl id. Built once at the top of `run` and
@@ -440,9 +441,11 @@ pub struct Sema<'a> {
     /// and match resolution.
     pub(crate) error_types: HashMap<StringId, TypeId>,
     error_families: HashMap<StringId, Vec<TypeId>>,
+    error_family_types: HashMap<StringId, TypeId>,
+    failed_error_families: HashSet<StringId>,
     error_family_members: HashMap<StringId, Vec<StringId>>,
     error_family_owners: HashMap<StringId, Vec<StringId>>,
-    error_family_member_decls: HashMap<StringId, Vec<StringId>>,
+    error_family_member_decls: HashMap<StringId, Vec<DeclId>>,
     defined_layouts: HashSet<TypeId>,
     /// Interned ids for the names compared on hot paths (builtin
     /// dispatch, materialize intercepts, reserved names). Built once
@@ -512,7 +515,13 @@ impl<'a> Sema<'a> {
                 inferred: Vec::new(),
             };
         }
-        resolution::declare_and_define(&mut sema);
+        if !resolution::declare_and_define(&mut sema) {
+            return SemaReport {
+                tirs: Vec::new(),
+                warnings: Vec::new(),
+                inferred: Vec::new(),
+            };
+        }
         sema.resolve_signatures();
         sema.drive();
         let inferred = sema.inferred_signatures();
@@ -535,34 +544,31 @@ impl<'a> Sema<'a> {
         context: &'a mut CompilationContext,
     ) -> Self {
         let n = uir.func_bodies.len();
-        let body_map = match uir.compute_body_map() {
-            Ok(map) => Some(map),
-            Err(error) => {
-                sink.emit(Diag::error(
-                    Span::EMPTY,
-                    DiagCode::InternalError,
-                    format!("invalid UIR: {error}"),
-                ));
-                None
-            }
-        };
-        let (declaration_ids, registration_error) = if body_map.is_some() {
-            match context.register_functions(uir, pool) {
-                Ok(ids) => (ids, None),
-                Err(error) => {
-                    sink.emit(Diag::error(
-                        Span::EMPTY,
-                        DiagCode::InternalError,
-                        format!("declaration registration failed: {error}"),
-                    ));
-                    (Vec::new(), Some(error))
+        let (body_map, declaration_ids, registration_error) =
+            if let Some(error) = resolution::check_nominal_sources(uir, context, sink) {
+                (None, DeclarationIds::default(), Some(error))
+            } else {
+                match context.register_declarations(uir, pool) {
+                    Ok(registration) => (Some(registration.body_map), registration.ids, None),
+                    Err(error) => {
+                        let message = if matches!(error, DeclarationError::InvalidUir(_)) {
+                            error.to_string()
+                        } else {
+                            format!("declaration registration failed: {error}")
+                        };
+                        sink.emit(Diag::error(Span::EMPTY, DiagCode::InternalError, message));
+                        (None, DeclarationIds::default(), Some(error))
+                    }
                 }
-            }
-        } else {
-            (Vec::new(), None)
-        };
+            };
+        let body_slots = declaration_ids
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, &decl)| (decl, index))
+            .collect();
         let mut name_to_decl = HashMap::with_capacity(n);
-        for (body, &decl) in uir.func_bodies.iter().zip(&declaration_ids) {
+        for (body, &decl) in uir.func_bodies.iter().zip(&declaration_ids.functions) {
             // First definition wins on duplicates: calls bind to the
             // first declaration and the duplicate still gets analyzed
             // (so its own errors surface), but the redefinition itself
@@ -604,6 +610,7 @@ impl<'a> Sema<'a> {
             file_path,
             decl_state: vec![DeclState::Unresolved; n],
             declaration_ids,
+            body_slots,
             registration_error,
             name_to_decl,
             signatures: HashMap::with_capacity(n),
@@ -615,6 +622,8 @@ impl<'a> Sema<'a> {
             enum_types: HashMap::new(),
             error_types: HashMap::new(),
             error_families: HashMap::new(),
+            error_family_types: HashMap::new(),
+            failed_error_families: HashSet::new(),
             error_family_members: HashMap::new(),
             error_family_owners: HashMap::new(),
             error_family_member_decls: HashMap::new(),
@@ -651,7 +660,7 @@ impl<'a> Sema<'a> {
                 .collect();
             let return_type =
                 return_expr.map_or(self.pool.void(), |id| self.resolve_type_expr(id, true));
-            let decl = self.declaration_ids[index];
+            let decl = self.declaration_ids.functions[index];
             self.signatures.insert(
                 decl,
                 FunctionSig {
@@ -665,12 +674,13 @@ impl<'a> Sema<'a> {
     fn drive(&mut self) {
         let has_inferred = self
             .declaration_ids
+            .functions
             .iter()
             .copied()
             .any(|decl| error_inference::is_inferred(self, decl));
         if !has_inferred {
             for index in 0..self.uir.func_bodies.len() {
-                let decl = self.declaration_ids[index];
+                let decl = self.declaration_ids.functions[index];
                 self.resolve_decl(decl);
             }
             return;
@@ -689,7 +699,7 @@ impl<'a> Sema<'a> {
             .collect();
         let mut scheduler = scheduler::DeclarationScheduler::new(&dependencies, &failed);
         while let Some(body) = scheduler.next() {
-            let decl = self.declaration_ids[body as usize];
+            let decl = self.declaration_ids.functions[body as usize];
             self.resolve_decl(decl);
             scheduler.complete(body);
         }
@@ -743,22 +753,18 @@ impl<'a> Sema<'a> {
     /// Return the current-UIR body slot for a declaration registered by this Sema.
     #[inline]
     fn body_index(&self, decl: DeclId) -> usize {
-        let index = decl.index();
-        if self.declaration_ids.get(index) == Some(&decl) {
-            index
-        } else {
-            self.body_index_fallback(decl)
-        }
+        self.body_slots[&decl]
     }
 
-    #[cold]
-    #[inline(never)]
-    fn body_index_fallback(&self, decl: DeclId) -> usize {
-        self.context
+    fn declaration_name(&self, decl: DeclId) -> StringId {
+        let name = self
+            .context
             .declarations()
-            .get(decl)
-            .expect("Sema declaration must be registered")
-            .uir_index
+            .name(decl)
+            .expect("declaration must be registered");
+        self.pool
+            .find_str(name)
+            .expect("declaration name must be interned in the producer pool")
     }
 
     /// Ensure a callee's analysis state is consistent with its use
@@ -817,11 +823,17 @@ impl<'a> Sema<'a> {
         let signature = self.signatures[&decl].clone();
         let tir = analyze_function(self, decl, body, &signature);
 
-        self.results[index] = Some(tir);
-        if error_inference::is_inferred(self, decl) {
-            error_inference::finalize_inferred_function(self, decl);
+        if self.decl_state[index] != DeclState::Failed {
+            self.results[index] = Some(tir);
+            if error_inference::is_inferred(self, decl) {
+                error_inference::finalize_inferred_function(self, decl);
+            }
         }
-        self.decl_state[index] = DeclState::Resolved;
+        if self.decl_state[index] == DeclState::Failed {
+            self.results[index] = None;
+        } else {
+            self.decl_state[index] = DeclState::Resolved;
+        }
         #[cfg(test)]
         TEST_ACTIVE_BODY.with(|active| active.set(None));
     }
@@ -1070,6 +1082,8 @@ impl FuncCtx {
 
 #[cfg(test)]
 mod declaration_identity_tests;
+#[cfg(test)]
+mod nominal_identity_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

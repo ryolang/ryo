@@ -213,21 +213,36 @@ fn abi_callee(name: &str) -> Option<&'static BuiltinFunction> {
     ABI_CALLEES.iter().find(|b| b.name == name)
 }
 
-/// Return whether `name_id` is an executable runtime target.
+/// Fixed argument count for an executable runtime target.
 /// The caller must supply a handle from `pool`; validated IR establishes that pairing through
 /// its layout identity.
-pub fn is_runtime_callee(name_id: StringId, pool: &InternPool) -> bool {
+pub fn runtime_callee_arity(name_id: StringId, pool: &InternPool) -> Option<usize> {
     if name_id.raw() as usize >= pool.string_count() {
-        return false;
+        return None;
     }
-    let name = pool.bytes_payload(name_id);
-    if name == b"assert" || name == b"panic" {
-        return false;
+    match pool.bytes_payload(name_id) {
+        b"process_argc" | b"io_read_line" => Some(0),
+        b"str_push" | b"bytes_push" | b"__ryo_panic" => Some(2),
+        b"print"
+        | b"process_exit"
+        | b"io_eprint"
+        | b"process_argv"
+        | b"process_env"
+        | b"int_to_str"
+        | b"float_to_str"
+        | b"bool_to_str"
+        | b"__ryo_str_from_view"
+        | b"__ryo_bytes_repr"
+        | b"__ryo_bytes_from_view"
+        | b"__ryo_bytes_to_str"
+        | b"__ryo_str_to_bytes" => Some(1),
+        _ => None,
     }
-    BUILTINS
-        .iter()
-        .chain(ABI_CALLEES.iter())
-        .any(|builtin| builtin.name.as_bytes() == name)
+}
+
+/// Return whether `name_id` is an executable runtime target.
+pub fn is_runtime_callee(name_id: StringId, pool: &InternPool) -> bool {
+    runtime_callee_arity(name_id, pool).is_some()
 }
 
 /// True if callee `name` passes parameter `idx` via the borrowed-scalar

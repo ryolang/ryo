@@ -17,6 +17,11 @@ use ryo_core::uir::{
 };
 use std::collections::HashMap;
 
+mod diagnostics;
+mod join;
+
+use diagnostics::emit_non_exhaustive;
+
 #[derive(Clone, Copy)]
 pub(crate) enum MatchMode {
     Source,
@@ -134,6 +139,8 @@ pub(super) fn analyze_catch(
 mod plan;
 pub(crate) use plan::*;
 
+#[cfg(test)]
+mod identity_tests;
 fn analyze_match_impl(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
@@ -435,22 +442,12 @@ pub(crate) fn finish_typed_match(
     let catch = !matches!(mode, MatchMode::Source);
     let void = sema.pool.void();
     // ---- Join ----
-    let candidate = arms_out.iter().find_map(|arm| match arm.class {
+    let mut candidate = arms_out.iter().find_map(|arm| match arm.class {
         ArmClass::Value(ty) => Some(ty),
         _ => None,
     });
     if let Some(expected) = candidate {
-        let mut offenders: Vec<(Span, TypeId)> = Vec::new();
-        for arm in &arms_out {
-            let bad = match arm.class {
-                ArmClass::Value(ty) if ty != expected => Some(ty),
-                ArmClass::VoidExpr => Some(void),
-                _ => None,
-            };
-            if let Some(ty) = bad {
-                offenders.push((arm.span, ty));
-            }
-        }
+        let offenders = join::join_arm_types(sema, &mut candidate, &arms_out, void);
         if !offenders.is_empty() {
             let (primary, first_ty) = offenders[0];
             let mut diag = with_struct_shape_notes(
@@ -943,108 +940,6 @@ fn warn_unreachable(sema: &mut Sema<'_>, arm: &MatchArmAnalysis, reason: &str) {
     ));
 }
 
-/// E0129: coverage is incomplete and no `_:` arm exists. The message
-/// lists the missing variants by name in declaration order (bool: the
-/// missing `true`/`false`; int/str/anon: the kind name); the help note
-/// teaches the wildcard arm. Anchored on the match expression; enum
-/// scrutinees get a secondary underline on the scrutinee.
-fn emit_non_exhaustive(
-    sema: &mut Sema<'_>,
-    scrutinee_ty: ryo_core::types::TypeId,
-    coverage: &Coverage,
-    match_span: Span,
-    scrutinee_span: Span,
-) {
-    let mut diag = match coverage {
-        Coverage::Enum { bits, total } => {
-            let error_pattern = matches!(
-                sema.pool.kind(scrutinee_ty),
-                TypeKind::DeclaredError | TypeKind::ErrorSet
-            );
-            let variant_names: Vec<StringId> = if error_pattern {
-                sema.pool
-                    .error_set_view(scrutinee_ty)
-                    .members
-                    .into_iter()
-                    .map(|member| sema.pool.enum_view(member).name())
-                    .collect()
-            } else {
-                sema.pool
-                    .enum_view(scrutinee_ty)
-                    .variants()
-                    .map(|variant| variant.name)
-                    .collect()
-            };
-            let names: Vec<String> = bits
-                .missing(*total)
-                .into_iter()
-                .map(|i| format!("'{}'", sema.pool.str(variant_names[i])))
-                .collect();
-            let (noun, verb) = if names.len() == 1 {
-                ("variant", "is")
-            } else {
-                ("variants", "are")
-            };
-            let note = if error_pattern {
-                format!(
-                    "the scrutinee is error set '{}' here",
-                    sema.pool.display(scrutinee_ty)
-                )
-            } else {
-                let ename = sema.pool.str(sema.pool.enum_view(scrutinee_ty).name());
-                format!("the scrutinee is enum '{ename}' here")
-            };
-            Diag::error(
-                match_span,
-                DiagCode::NonExhaustiveMatch,
-                format!(
-                    "non-exhaustive match — {noun} {} {verb} not covered",
-                    names.join(", "),
-                ),
-            )
-            .with_note(Some(scrutinee_span), note)
-        }
-        Coverage::Bool(seen) => {
-            let mut names = Vec::new();
-            if seen & 1 == 0 {
-                names.push("'true'");
-            }
-            if seen & 2 == 0 {
-                names.push("'false'");
-            }
-            let verb = if names.len() == 1 { "is" } else { "are" };
-            Diag::error(
-                match_span,
-                DiagCode::NonExhaustiveMatch,
-                format!(
-                    "non-exhaustive match — {} {verb} not covered",
-                    names.join(", ")
-                ),
-            )
-        }
-        Coverage::Int(_) => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            "non-exhaustive match on 'int' — literal arms cannot cover every integer value",
-        ),
-        Coverage::Str(_) => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            "non-exhaustive match on 'str' — literal arms cannot cover every string value",
-        ),
-        Coverage::Struct => Diag::error(
-            match_span,
-            DiagCode::NonExhaustiveMatch,
-            format!(
-                "non-exhaustive match on '{}' — struct patterns cannot cover every value",
-                sema.pool.display(scrutinee_ty),
-            ),
-        ),
-    };
-    diag = diag.with_help("add a `_:` arm");
-    sema.sink.emit(diag);
-}
-
 /// Source-faithful rendering of an arm's pattern for W0005's message.
 /// The quoted text is reconstructed from the resolved wire shape; the
 /// carried span provides the diagnostic underline.
@@ -1268,6 +1163,7 @@ fn resolve_variant(
             scrutinee_kind,
             TypeKind::ErrorUnion | TypeKind::InferredErrorUnion
         );
+    let mut resolved_error = None;
     if scrutinee_kind != TypeKind::Enum && !error_pattern && !union_pattern {
         sema.sink.emit(Diag::error(
             analysis.span,
@@ -1291,7 +1187,10 @@ fn resolve_variant(
                         .error_set_view(scrutinee_ty)
                         .members
                         .contains(&error_ty)
-                        && sema.pool.enum_view(error_ty).name() == variant => {}
+                        && sema.pool.enum_view(error_ty).name() == variant =>
+                {
+                    resolved_error = Some(error_ty);
+                }
                 Some(_) => {
                     sema.sink.emit(Diag::error(
                         analysis.span,
@@ -1357,18 +1256,19 @@ fn resolve_variant(
         }
     }
 
-    let (ename, variants) = if error_pattern || (union_pattern && family_pattern) {
+    if (error_pattern || (union_pattern && family_pattern)) && resolved_error.is_none() {
+        resolved_error = super::resolution::error_type(sema, variant);
+    }
+    let (ename, variants, error_members) = if error_pattern || (union_pattern && family_pattern) {
         let error_set = if union_pattern {
             sema.pool.error_union_view(scrutinee_ty).error_set
         } else {
             scrutinee_ty
         };
-        let variants = sema
-            .pool
-            .error_set_view(error_set)
-            .members
-            .into_iter()
-            .map(|member| {
+        let members = sema.pool.error_set_view(error_set).members;
+        let variants = members
+            .iter()
+            .map(|&member| {
                 let view = sema.pool.enum_view(member);
                 let variant = view
                     .variants()
@@ -1377,7 +1277,7 @@ fn resolve_variant(
                 (view.name(), variant.kind, variant.fields.to_vec())
             })
             .collect::<Vec<_>>();
-        (None, variants)
+        (None, variants, Some(members))
     } else {
         let view = sema.pool.enum_view(scrutinee_ty);
         (
@@ -1385,9 +1285,14 @@ fn resolve_variant(
             view.variants()
                 .map(|v| (v.name, v.kind, v.fields.to_vec()))
                 .collect::<Vec<_>>(),
+            None,
         )
     };
-    let Some(vidx) = variants.iter().position(|&(n, _, _)| n == variant) else {
+    let vidx = match (resolved_error, error_members.as_deref()) {
+        (Some(expected), Some(members)) => members.iter().position(|&member| member == expected),
+        _ => variants.iter().position(|&(n, _, _)| n == variant),
+    };
+    let Some(vidx) = vidx else {
         let effective_ty = if union_pattern {
             sema.pool.error_union_view(scrutinee_ty).error_set
         } else {
@@ -1457,7 +1362,7 @@ fn emit_unknown_variant(
                 .error_family_member_decls
                 .get(&variant)
                 .and_then(|members| members.first())
-                .map(|&name| sema.pool.str(name))
+                .map(|&decl| sema.pool.str(sema.declaration_name(decl)))
                 .unwrap_or("Family.Member")
                 .to_string();
             sema.sink.emit(Diag::error(
@@ -1476,9 +1381,11 @@ fn emit_unknown_variant(
             .error_family_member_decls
             .iter()
             .filter(|(_, members)| {
-                members
-                    .iter()
-                    .any(|&decl| sema.pool.str(decl).ends_with(&suffix))
+                members.iter().any(|&decl| {
+                    sema.pool
+                        .str(sema.declaration_name(decl))
+                        .ends_with(&suffix)
+                })
             })
             .map(|(&family, _)| family)
             .collect();

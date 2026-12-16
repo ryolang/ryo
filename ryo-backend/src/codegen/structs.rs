@@ -26,6 +26,37 @@ use super::{
     cranelift_type_for, ranges,
 };
 
+enum AggregateCopyTask {
+    Struct {
+        dst: Value,
+        src: Value,
+        ty: TypeId,
+        deep: bool,
+    },
+    Enum {
+        dst: Value,
+        src: Value,
+        ty: TypeId,
+        deep: bool,
+    },
+    Variant {
+        dst: Value,
+        src: Value,
+        block: Block,
+        merge: Block,
+        fields: Vec<StructField>,
+        deep: bool,
+    },
+    FinishVariant {
+        block: Block,
+        merge: Block,
+    },
+    FinishEnum {
+        merge: Block,
+        otherwise: Block,
+    },
+}
+
 impl<M: Module> Codegen<M> {
     /// Stack slot for a struct value of type `ty`, sized and aligned
     /// from the pool's layout (`StackSlotData`'s align is log2).
@@ -347,7 +378,7 @@ impl<M: Module> Codegen<M> {
         })
     }
 
-    fn emit_fat_deep_copy(
+    pub(crate) fn emit_fat_deep_copy(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,
         field_addr: Value,
@@ -374,10 +405,8 @@ impl<M: Module> Codegen<M> {
 
     /// Field-wise struct copy (M9): NEVER a byte-wise block copy —
     /// reading uninitialized padding fails the ASan/Valgrind suites.
-    /// Sizes and offsets are compile-time constants, so this unrolls
-    /// statically into one `emit_field_copy` per field. Enum payload
-    /// copies (M11) reuse `emit_field_copy` with their pool-absolute
-    /// field offsets.
+    /// Sizes and offsets are compile-time constants. The shared aggregate
+    /// work list schedules each field and nested variant without recursion.
     pub(crate) fn emit_struct_copy(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,
@@ -406,38 +435,168 @@ impl<M: Module> Codegen<M> {
         ty: TypeId,
         deep: bool,
     ) -> Result<(), String> {
-        let view = ctx.pool.struct_view(ty);
-        for field in &view.fields {
-            Self::emit_field_copy_impl(builder, ctx, dst, src, field, deep)?;
+        Self::emit_aggregate_copy(builder, ctx, dst, src, ty, deep, false)
+    }
+
+    pub(super) fn emit_aggregate_copy(
+        builder: &mut FunctionBuilder,
+        ctx: &mut FunctionContext<'_, M>,
+        dst: Value,
+        src: Value,
+        ty: TypeId,
+        deep: bool,
+        is_enum: bool,
+    ) -> Result<(), String> {
+        let mut pending = vec![if is_enum {
+            AggregateCopyTask::Enum { dst, src, ty, deep }
+        } else {
+            AggregateCopyTask::Struct { dst, src, ty, deep }
+        }];
+        while let Some(task) = pending.pop() {
+            match task {
+                AggregateCopyTask::Struct { dst, src, ty, deep } => {
+                    let view = ctx.pool.struct_view(ty);
+                    for field in view.fields.iter().rev() {
+                        Self::schedule_aggregate_field(
+                            builder,
+                            ctx,
+                            &mut pending,
+                            dst,
+                            src,
+                            field,
+                            deep,
+                        )?;
+                    }
+                }
+                AggregateCopyTask::Enum { dst, src, ty, deep } => {
+                    if ctx.pool.enum_view(ty).is_empty() {
+                        continue;
+                    }
+                    let tag = builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), src, 0);
+                    builder.ins().store(MemFlagsData::trusted(), tag, dst, 0);
+                    let variants: Vec<_> = ctx.pool.enum_view(ty).variants().collect();
+                    let merge = builder.create_block();
+                    let active: Vec<bool> = variants
+                        .iter()
+                        .map(|variant| !variant.fields.is_empty())
+                        .collect();
+                    let (cases, otherwise) = Self::emit_tag_dispatch_select(
+                        builder,
+                        variants.len(),
+                        tag,
+                        merge,
+                        &active,
+                    );
+                    pending.push(AggregateCopyTask::FinishEnum { merge, otherwise });
+                    for (block, variant) in cases.iter().zip(&variants).rev() {
+                        pending.push(AggregateCopyTask::Variant {
+                            dst,
+                            src,
+                            block: *block,
+                            merge,
+                            fields: variant.fields.to_vec(),
+                            deep,
+                        });
+                    }
+                }
+                AggregateCopyTask::Variant {
+                    dst,
+                    src,
+                    block,
+                    merge,
+                    fields,
+                    deep,
+                } => {
+                    if block != merge {
+                        builder.seal_block(block);
+                        builder.switch_to_block(block);
+                    }
+                    pending.push(AggregateCopyTask::FinishVariant { block, merge });
+                    for field in fields.iter().rev() {
+                        Self::schedule_aggregate_field(
+                            builder,
+                            ctx,
+                            &mut pending,
+                            dst,
+                            src,
+                            field,
+                            deep,
+                        )?;
+                    }
+                }
+                AggregateCopyTask::FinishVariant { block, merge } => {
+                    if block != merge {
+                        builder.ins().jump(merge, &[]);
+                    }
+                }
+                AggregateCopyTask::FinishEnum { merge, otherwise } => {
+                    builder.seal_block(otherwise);
+                    builder.switch_to_block(otherwise);
+                    super::enums::invalid_tag_trap(builder);
+                    builder.seal_block(merge);
+                    builder.switch_to_block(merge);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn schedule_aggregate_field(
+        builder: &mut FunctionBuilder,
+        ctx: &mut FunctionContext<'_, M>,
+        pending: &mut Vec<AggregateCopyTask>,
+        dst: Value,
+        src: Value,
+        field: &StructField,
+        deep: bool,
+    ) -> Result<(), String> {
+        let kind = ctx.pool.kind(field.ty);
+        if matches!(
+            kind,
+            TypeKind::Struct
+                | TypeKind::AnonStruct
+                | TypeKind::Enum
+                | TypeKind::DeclaredError
+                | TypeKind::ErrorSet
+                | TypeKind::ErrorUnion
+        ) {
+            let s = if field.offset == 0 {
+                src
+            } else {
+                builder.ins().iadd_imm_s(src, i64::from(field.offset))
+            };
+            let d = if field.offset == 0 {
+                dst
+            } else {
+                builder.ins().iadd_imm_s(dst, i64::from(field.offset))
+            };
+            if matches!(kind, TypeKind::Struct | TypeKind::AnonStruct) {
+                pending.push(AggregateCopyTask::Struct {
+                    dst: d,
+                    src: s,
+                    ty: field.ty,
+                    deep,
+                });
+            } else {
+                pending.push(AggregateCopyTask::Enum {
+                    dst: d,
+                    src: s,
+                    ty: field.ty,
+                    deep,
+                });
+            }
+            return Ok(());
+        }
+        Self::emit_field_copy_impl(builder, ctx, dst, src, field, deep)
     }
 
     /// Copy one field from `src` to `dst` (struct or enum bases,
     /// addressed by the field's pool-computed offset — absolute for
     /// enum variant fields, so both callers pass the aggregate base).
-    /// str/bytes copy the fat triple; nested structs and enums recurse
-    /// field-wise (never bytes); scalars load+store.
-    pub(crate) fn emit_field_copy(
-        builder: &mut FunctionBuilder,
-        ctx: &mut FunctionContext<'_, M>,
-        dst: Value,
-        src: Value,
-        field: &StructField,
-    ) -> Result<(), String> {
-        Self::emit_field_copy_impl(builder, ctx, dst, src, field, false)
-    }
-
-    pub(crate) fn emit_field_deep_copy(
-        builder: &mut FunctionBuilder,
-        ctx: &mut FunctionContext<'_, M>,
-        dst: Value,
-        src: Value,
-        field: &StructField,
-    ) -> Result<(), String> {
-        Self::emit_field_copy_impl(builder, ctx, dst, src, field, true)
-    }
-
+    /// str/bytes copy the fat triple; nested aggregates share an explicit
+    /// work list, and scalars load+store (never bytes).
     fn emit_field_copy_impl(
         builder: &mut FunctionBuilder,
         ctx: &mut FunctionContext<'_, M>,

@@ -21,6 +21,18 @@ use super::{
 pub type EnumLitView<'a> = crate::extra::enum_lit_extra::EnumLitView<'a, TirRef>;
 
 impl Tir {
+    pub fn try_call_view(&self, r: TirRef) -> Option<CallView<'_>> {
+        let inst = self.instructions.get(r.index())?;
+        if inst.tag != TirTag::Call {
+            return None;
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return None,
+        };
+        call_extra::try_decode(self.extra.get(range.try_as_range()?)?)
+    }
+
     pub fn call_view(&self, r: TirRef) -> CallView<'_> {
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Call));
@@ -134,6 +146,18 @@ impl Tir {
         for_range_extra::decode(&self.extra[range.as_range()]).body
     }
 
+    pub fn try_struct_lit_view(&self, r: TirRef) -> Option<StructLitView<'_>> {
+        let inst = self.instructions.get(r.index())?;
+        if inst.tag != TirTag::StructLit {
+            return None;
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return None,
+        };
+        struct_lit_extra::try_decode(self.extra.get(range.try_as_range()?)?)
+    }
+
     pub fn struct_lit_view(&self, r: TirRef) -> StructLitView<'_> {
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::StructLit));
@@ -142,6 +166,28 @@ impl Tir {
             _ => unreachable!("StructLit must carry TirData::Extra"),
         };
         struct_lit_extra::decode(&self.extra[range.as_range()])
+    }
+
+    pub fn try_enum_lit_view(&self, r: TirRef) -> Option<EnumLitView<'_>> {
+        let inst = self.instructions.get(r.index())?;
+        if inst.tag != TirTag::EnumLit {
+            return None;
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return None,
+        };
+        let words = self.extra.get(range.try_as_range()?)?;
+        if words
+            .get(4..)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[1] == 0)
+        {
+            return None;
+        }
+        enum_lit_extra::try_decode(words)
     }
 
     pub fn enum_lit_view(&self, r: TirRef) -> EnumLitView<'_> {

@@ -188,6 +188,12 @@ fn analyze_stmt_with_context_inner(
             if super::errors::is_error_union(sema, fcx.return_type) {
                 val_tir =
                     super::errors::coerce_to_error_union(sema, fcx, val_tir, fcx.return_type, span);
+                if !sema
+                    .pool
+                    .compatible(fcx.builder.ty_of(val_tir), fcx.return_type)
+                {
+                    val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
+                }
             } else if fcx.return_type == sema.pool.void() {
                 if !sema.pool.is_error(actual) {
                     sema.sink.emit(Diag::error(
@@ -198,6 +204,7 @@ fn analyze_stmt_with_context_inner(
                             sema.pool.display(actual),
                         ),
                     ));
+                    val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
                 }
             } else if !sema.pool.compatible(actual, fcx.return_type) {
                 sema.sink.emit(with_struct_shape_notes(
@@ -214,6 +221,7 @@ fn analyze_stmt_with_context_inner(
                     fcx.return_type,
                     actual,
                 ));
+                val_tir = fcx.builder.unreachable(sema.pool.error_type(), span);
             }
             fcx.builder
                 .unary(TirTag::Return, sema.pool.void(), val_tir, span)
@@ -1470,7 +1478,7 @@ fn fail_destructure_registered(
     if recovery_plan.is_empty() {
         return fcx.builder.unreachable(value_ty, span);
     }
-    let recovery_value = fcx.builder.unreachable(value_ty, span);
+    let recovery_value = fcx.builder.unreachable(error_ty, span);
     for &(field_index, _, ty) in &recovery_plan {
         fcx.builder
             .field_access(recovery_value, field_index, ty, span);
