@@ -1070,3 +1070,30 @@ fn inferred_match_join_preserves_family_in_both_arm_orders() {
         .require_backend_transition_with_pool(&context, &pool)
         .expect("joined match artifacts must publish");
 }
+
+#[test]
+fn context_only_sema_rejects_uir_from_another_context() {
+    let input = "fn custom():\n\treturn\n";
+    let (uir, _source_pool, _astgen_diags) = super::tests::lower(input);
+    let mut foreign_context = CompilationContext::new();
+    let mut sink = DiagSink::new();
+
+    let tirs = analyze(
+        &uir,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut foreign_context,
+    );
+
+    assert!(tirs.is_empty());
+    assert!(foreign_context.declarations().is_empty());
+    let diags = sink.into_diags();
+    assert!(
+        diags.iter().any(|diag| {
+            diag.code == DiagCode::InternalError
+                && diag.message.contains("different type and layout context")
+        }),
+        "{diags:?}"
+    );
+}
