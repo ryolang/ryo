@@ -277,8 +277,8 @@ impl FunctionSidecar {
     /// Empty sidecar for the function named `name`, with the dense
     /// `TirRef`-indexed tables sized to the function's TIR arena
     /// length (`tir.instructions.len()`). `Default` is deliberately
-    /// not derived: a sidecar without a recorded name would defeat the
-    /// codegen alignment assert documented on [`Self::name`].
+    /// not derived: every artifact needs its compatibility name and
+    /// exact TIR arena length.
     pub fn new(name: StringId, arena_len: usize) -> Self {
         FunctionSidecar {
             content_stamp: None,

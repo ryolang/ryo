@@ -274,6 +274,34 @@ fn backend_selects_cleanup_by_declaration_after_reorder() {
 }
 
 #[test]
+fn backend_rejects_missing_cleanup_artifact_at_raw_input() {
+    let (tirs, flows, context, _sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let sidecar = ryo_core::ownership::OwnershipSidecar::default();
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("raw backend input must reject a missing declaration cleanup");
+    assert!(error.contains("missing cleanup artifact"), "{error}");
+}
+
+#[test]
+fn backend_rejects_extra_cleanup_artifact_at_raw_input() {
+    let (tirs, flows, mut context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let extra_name = context.pool_mut().intern_str("extra");
+    sidecar
+        .insert(
+            ryo_core::declaration::DeclId::synthetic(0),
+            ryo_core::ownership::FunctionSidecar::new(extra_name, 1),
+        )
+        .expect("extra cleanup insertion");
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("raw backend input must reject an unmatched cleanup artifact");
+    assert!(error.contains("cleanup artifact per body"), "{error}");
+}
+
+#[test]
 fn backend_rejects_cleanup_edited_after_publication() {
     let (tirs, flows, context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
     sidecar
