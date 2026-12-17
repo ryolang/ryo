@@ -290,7 +290,7 @@ fn inout_str_param_reassign_escapes_no_dead_store_no_free() {
         !diags.iter().any(|d| matches!(d.code, DiagCode::DeadStore)),
         "inout param reassignment must not warn dead-store — the value escapes via write-back; got {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert_eq!(
         sc.free_on_reassign[asg.index()],
         Some(TirRef::param(0)),
@@ -350,7 +350,7 @@ fn inout_str_param_reassign_inside_if_escapes() {
         !diags.iter().any(|d| matches!(d.code, DiagCode::DeadStore)),
         "inout param reassignment escapes — no dead-store warning, even branch-divergent; got {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.free_on_reassign[asg.index()].is_some(),
         "the taken arm must drop the incoming buffer; free_on_reassign = {:?}",
@@ -508,7 +508,7 @@ fn inout_call_keeps_owner_and_frees_current_buffer() {
         diags.is_empty(),
         "inout call on a str local must produce no diagnostics; got {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     let frees: Vec<_> = sc.drops.iter().filter(|fp| fp.target == lit).collect();
     assert_eq!(
         frees.len(),
@@ -609,7 +609,7 @@ fn inout_call_inside_loop_no_false_dead_store() {
         !diags.iter().any(|d| matches!(d.code, DiagCode::DeadStore)),
         "s is read after the loop — no dead-store warning may survive the loop merge; got {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert_eq!(
         sc.drops.iter().filter(|fp| fp.target == lit).count(),
         1,
@@ -650,7 +650,7 @@ fn inout_and_nested_copy_var_read_other_binding_ok() {
 
 #[test]
 fn inout_view_does_not_schedule_callee_param_free() {
-    let (diags, mut sidecar, _, _) =
+    let (diags, mut sidecar, tirs, _) =
         check_src_full("fn scan(inout s: str):\n\tv = s[0:1]\n\tprint(v)\n");
     assert!(
         !diags
@@ -658,7 +658,7 @@ fn inout_view_does_not_schedule_callee_param_free() {
             .any(|diag| diag.severity == ryo_core::diag::Severity::Error),
         "unexpected errors: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !sc.drops.iter().any(|drop| drop.target == TirRef::param(0)),
         "an inout view must not transfer caller cleanup to the callee: {:?}",
@@ -689,7 +689,10 @@ fn same_named_move_params_release_each_parameter_by_index() {
     assert_eq!(param_indices, vec![0, 1]);
     assert_eq!(tirs[0].params[0].mode, ParamMode::Move);
     assert_eq!(tirs[0].params[1].mode, ParamMode::Move);
-    let drops = &sidecar.functions[0].drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     for index in [0, 1] {
         assert_eq!(
             drops
@@ -725,7 +728,10 @@ fn same_named_move_and_inout_params_distinguish_cleanup_and_escape() {
     assert_eq!(param_indices, vec![0, 1]);
     assert_eq!(tirs[0].params[0].mode, ParamMode::Move);
     assert_eq!(tirs[0].params[1].mode, ParamMode::Inout);
-    let drops = &sidecar.functions[0].drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert_eq!(
         drops
             .iter()
@@ -756,7 +762,10 @@ fn duplicate_named_inout_params_do_not_mix_reseat_drops() {
         "diagnostics: {diags:?}"
     );
     let flow = ryo_core::flow::Flow::build(&tirs[0], pool);
-    let drops = &sidecar.functions[0].drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert_eq!(
         drops
             .iter()

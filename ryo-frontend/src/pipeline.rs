@@ -406,11 +406,25 @@ impl CleanupProgram {
         if !self.source_clean {
             return Err("backend preparation requires source without errors".into());
         }
-        for (tir, flow) in self.built.tirs.iter().zip(&self.built.flows) {
-            flow.require_layout(pool)?;
-            flow.require_bindings(tir, pool)?;
+        if self.built.tirs.len() != self.built.flows.len() {
+            return Err("backend requires one Flow and cleanup artifact per body".into());
         }
         let mut body_ids = std::collections::HashSet::with_capacity(self.built.tirs.len());
+        for (tir, flow) in self.built.tirs.iter().zip(&self.built.flows) {
+            if !body_ids.insert(tir.decl) {
+                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
+            }
+            flow.require_layout(pool)?;
+            flow.require_bindings(tir, pool)?;
+            let cleanup = self
+                .cleanup
+                .function(tir.decl)
+                .ok_or_else(|| format!("missing cleanup artifact for {:?}", tir.decl))?;
+            cleanup.require_flow(tir, flow)?;
+        }
+        if self.cleanup.len() != self.built.tirs.len() {
+            return Err("backend requires one Flow and cleanup artifact per body".into());
+        }
         let mut visited_types = std::collections::HashSet::new();
         for tir in &self.built.tirs {
             require_current_declaration(context, pool, tir.decl, tir.name)?;
@@ -424,9 +438,6 @@ impl CleanupProgram {
                     "body source revision does not match declaration {:?}",
                     tir.decl
                 ));
-            }
-            if !body_ids.insert(tir.decl) {
-                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
             }
         }
         for tir in &self.built.tirs {
@@ -1417,7 +1428,11 @@ mod tests {
         assert!(error.contains("source without errors"), "{error}");
         #[cfg(debug_assertions)]
         assert_eq!(
-            analyzed.cleanup().functions[0].validation_outcome(),
+            analyzed
+                .cleanup()
+                .function(analyzed.tirs()[0].decl)
+                .expect("main cleanup artifact")
+                .validation_outcome(),
             ryo_core::ownership::ValidationOutcome::Skipped
         );
     }
@@ -1628,25 +1643,6 @@ mod tests {
         let _ready = analyzed
             .require_backend_transition_with_pool(&context, &pool)
             .expect("declaration identity, not source spelling, disambiguates backend bodies");
-    }
-
-    #[test]
-    fn backend_rejects_duplicate_declaration_ids() {
-        let mut pool = InternPool::new();
-        let mut context = CompilationContext::new();
-        let declarations = register_declarations(&mut context, &mut pool, &["main"]);
-        let tirs = vec![
-            body_with_decl(&context, &mut pool, declarations[0]),
-            body_with_decl(&context, &mut pool, declarations[0]),
-        ];
-        let analyzed = BuiltProgram::build(tirs, &pool)
-            .analyze(&pool, &mut DiagSink::new())
-            .expect("compatible artifacts");
-
-        let error = analyzed
-            .require_backend_transition_with_pool(&context, &pool)
-            .expect_err("one declaration identity cannot have two backend bodies");
-        assert!(error.contains("duplicate backend declaration"), "{error}");
     }
 
     #[test]

@@ -683,10 +683,11 @@ impl<M: Module> Codegen<M> {
     ) -> Result<(DeclaredFunctions, String), String> {
         let checked = input::require_backend_input(tirs, flows, sidecar, pool)?;
         if !self.optional_optimizations
-            && sidecar
-                .functions
-                .iter()
-                .any(|body| body.consumed_concat_lhs.iter().any(Option::is_some))
+            && tirs.iter().any(|tir| {
+                sidecar
+                    .function(tir.decl)
+                    .is_some_and(|body| body.consumed_concat_lhs.iter().any(Option::is_some))
+            })
         {
             return Err(
                 "unoptimized backend requires cleanup without allocation-reuse transfers".into(),

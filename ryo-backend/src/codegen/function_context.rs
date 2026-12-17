@@ -309,9 +309,8 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// Ownership sidecar for the function currently being lowered.
     /// `TirRef`s are scoped per-function — each `Tir`'s arena restarts
     /// at `TirRef(1)` — so codegen must consult only the entry that
-    /// belongs to this function. `compile_function` picks
-    /// `sidecar.functions[i]`, positional with the `tirs` slice, and
-    /// threads the resulting per-function entry here. Drops are
+    /// belongs to this function. `CheckedInputs::prepare_body` selects
+    /// `sidecar.function(tir.decl)` and threads that entry here. Drops are
     /// consumed mechanically at their anchor instructions; arm-only
     /// drops are gated by block membership — their anchors are only
     /// evaluated on the arm's path — not by any branch predicate.
@@ -320,8 +319,8 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// driver: pre-created Cranelift region blocks, with empty
     /// single-predecessor Goto chains coalesced,
     /// walked in DFS order from the entry, with per-step evaluation and
-    /// terminator handlers. Positional with the sidecar entry (both
-    /// are built once per pipeline run, right after sema).
+    /// terminator handlers. The corresponding cleanup artifact is selected
+    /// by `Tir::decl`, not vector position.
     pub(super) flow: &'a ryo_core::flow::Flow,
     /// Module-level cache for compiler-generated guard messages;
     /// see `Codegen::guard_msg_data`.

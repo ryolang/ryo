@@ -73,7 +73,7 @@ fn bytes_conditional_reassign_emits_dead_drop() {
     let src = "fn main():\n\tmut b = \"AB\".to_bytes()\n\tflag = false\n\tif flag:\n\t\tb = \"CD\".to_bytes()\n";
     let (_diags, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let arm_exit = pre_terminator_drops(&sc);
     assert_eq!(
         arm_exit.len(),

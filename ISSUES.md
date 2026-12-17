@@ -996,16 +996,16 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-### I-299 — Decouple whole-program UIR, positional sidecars, and single-writer type pool for incremental and parallel compilation
+### I-299 — Decouple whole-program UIR and single-writer type pool for incremental and parallel compilation
 
 **Severity:** Correctness / Hygiene
 **Area:** core-ir
 
-**Files:** ryo-core/src/uir.rs, ryo-core/src/ownership.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs, ryo-backend/src/codegen/input.rs
+**Files:** ryo-core/src/uir.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs
 
-**Summary:** Compiler passes operate on a whole-program UIR arena, pass OwnershipSidecar.functions positionally aligned by slice index alongside TIR and Flow bodies, and hold exclusive mutable access to InternPool inside Sema expression checking. These global index-coupled structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
+**Summary:** Compiler passes operate on a whole-program UIR arena and hold exclusive mutable access to InternPool inside Sema expression checking. These global structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
 
-**Resolution:** Partition compilation inputs into per-module/per-declaration units keyed by DeclId, replace positionally aligned sidecar vectors with DeclId-keyed immutable artifacts verified at phase boundaries, and split signature/type registration from read-mostly per-body analysis with local type-query caches or concurrent interning.
+**Resolution:** Partition compilation inputs into per-module/per-declaration units keyed by DeclId, split signature/type registration from read-mostly per-body analysis with local type-query caches or concurrent interning, and introduce per-body TIR/Flow bundles where they clarify those boundaries. Parallel execution is a later consumer, not a migration requirement.
 
 ---
 

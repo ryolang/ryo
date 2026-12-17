@@ -40,7 +40,7 @@ fn inside_loop_temp_is_freed() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     assert!(
         sidecar.drops.iter().any(|fp| fp.target == lit),
@@ -116,7 +116,7 @@ fn pre_loop_owner_last_use_in_loop_freed_at_loop_exit() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     let frees: Vec<_> = sidecar
         .drops
@@ -198,7 +198,7 @@ fn pre_loop_owner_continue_before_last_use_does_not_free_on_continue() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     // The only Free for `alloc` must be anchored on `print_call`,
     // and we must NOT have any Free anchored on `cont`.
@@ -268,7 +268,7 @@ fn continue_jump_does_not_free_pre_loop_owner_uaf_guard() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sc, 0);
+    let sc = take_function_sidecar(&mut sc, tir.decl);
     // No Free for `lit` anchored on the continue jump:
     assert!(
         !sc.drops
@@ -314,7 +314,7 @@ fn continue_jump_does_not_free_pre_loop_owner_uaf_guard_reassigned() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sc, 0);
+    let sc = take_function_sidecar(&mut sc, tir.decl);
     // Under the buggy compiler, `lit1` is defensively freed on `cont`:
     let freed_on_cont = sc
         .drops
@@ -387,7 +387,7 @@ fn break_before_last_use_schedules_jump_free() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     assert!(
         sidecar
@@ -461,7 +461,7 @@ fn break_after_last_use_does_not_double_schedule() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     // Exactly one Free for `alloc`, anchored on `print_call` (the
     // last-use), not on `brk`.
@@ -549,7 +549,7 @@ fn break_in_else_arm_sibling_print_schedules_jump_free() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     // Two Frees expected: one anchored on s_var (the Var read in
     // the then-arm — collect_last_uses anchors on Var reads, not
@@ -634,7 +634,7 @@ fn continue_before_last_use_schedules_jump_free() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     assert!(
         sidecar
@@ -688,7 +688,7 @@ fn pre_loop_owner_read_only_in_loop_is_freed() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     let diags = sink.into_diags();
     assert!(
@@ -789,7 +789,7 @@ fn diverged_loop_writes_branch_gated_free_exactly_once() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sc, 0);
+    let sc = take_function_sidecar(&mut sc, tir.decl);
 
     // Precondition: the loop actually diverged — the re-walk sees
     // `consume(m)` with m already Moved and reports UAM once. If
@@ -989,8 +989,8 @@ fn loop_carried_concat_break_gets_no_jump_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "diags: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
     let tir = &tirs[0];
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
         .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
@@ -1035,8 +1035,8 @@ fn loop_carried_concat_continue_gets_no_jump_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "diags: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
     let tir = &tirs[0];
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
         .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
@@ -1104,7 +1104,7 @@ fn main():
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let mut break_ref = None;
     let mut post_break_owner = None;
@@ -1185,7 +1185,7 @@ fn main():
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let mut continue_ref = None;
     let mut post_continue_owner = None;
@@ -1246,7 +1246,7 @@ fn consume_then_rebind_in_loop_converges() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "consume-then-rebind in a loop must compile clean: {diags:?}"
     );
-    let _sc = take_function_sidecar(&mut sidecar, 1);
+    let _sc = take_function_sidecar(&mut sidecar, tirs[1].decl);
     // (The reseat emits no free_on_reassign: the consume transferred
     // the pre-rebind buffer to `take`'s move parameter, so there is
     // nothing left for the reassign to release. The load-bearing pin
@@ -1297,7 +1297,7 @@ fn match_continue_arms_free_loop_local_before_continue() {
         .filter(|&inst| tir.inst(inst).tag == ryo_core::tir::TirTag::Continue)
         .collect();
     assert_eq!(continue_insts.len(), 2, "expected both continue arms");
-    let f = take_function_sidecar(&mut sidecar, 0);
+    let f = take_function_sidecar(&mut sidecar, tir.decl);
     for inst in continue_insts {
         assert_eq!(
             f.drops
@@ -1353,7 +1353,7 @@ fn loop_body_return_converges_and_does_not_poison_post_loop_use() {
         .iter()
         .position(|t| pool.str(t.name) == "choose")
         .expect("choose's tir");
-    let sc = take_function_sidecar(&mut sidecar, choose_idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[choose_idx].decl);
     let s_init = (1..tirs[choose_idx].instructions.len() as u32)
         .map(TirRef::from_raw)
         .find(|&r| tirs[choose_idx].inst(r).tag == TirTag::StrConst)
@@ -1632,7 +1632,10 @@ fn break_releases_reassigned_inner_shadow_without_touching_outer() {
         .find(|(_, inst)| inst.tag == TirTag::Break)
         .map(|(index, _)| TirRef::from_raw(index as u32))
         .expect("break");
-    let drops = &sidecar.functions[0].drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         drops.iter().any(|drop| {
             drop.target == inner_assignment.value

@@ -88,21 +88,17 @@ pub(super) fn test_for_range(
     builder.for_range(id, start, end, body, ty, span)
 }
 
-/// Positional replacement for the old name-keyed sidecar lookup:
-/// find `name`'s index in `tirs` and take that entry.
-/// Take the sidecar entry at `index`, positional with the `tirs`
-/// slice handed to `check` — the same contract codegen relies on.
-/// (Every test below checks a single function, so `index` is 0.)
+/// Take a function's artifact through its declaration identity.
 pub(super) fn take_function_sidecar(
     sidecar: &mut OwnershipSidecar,
-    index: usize,
+    decl: ryo_core::declaration::DeclId,
 ) -> FunctionSidecar {
-    let name = sidecar.functions[index].name;
-    let arena_len = sidecar.functions[index].free_on_reassign.len();
-    std::mem::replace(
-        &mut sidecar.functions[index],
-        FunctionSidecar::new(name, arena_len),
-    )
+    let entry = sidecar
+        .function_mut(decl)
+        .expect("function cleanup artifact");
+    let name = entry.name;
+    let arena_len = entry.free_on_reassign.len();
+    std::mem::replace(entry, FunctionSidecar::new(name, arena_len))
 }
 
 /// Find payload drops that run when a match arm starts.

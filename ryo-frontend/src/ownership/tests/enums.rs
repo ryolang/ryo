@@ -27,14 +27,14 @@ fn enum_var_reassign_schedules_old_free() {
     // `free_on_reassign` must record the displacement at the Assign.
     // Mirrors `str_field_reassign_frees_old_value`.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\tmut o = Opt.Some(\"alice\")\n\to = Opt.Empty\n\tprint(o)\n";
-    let (diags, mut sidecar, _tirs, _pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, _pool) = check_src_full(src);
     assert!(
         !diags
             .iter()
             .any(|d| d.severity == ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = take_function_sidecar(&mut sidecar, 0);
+    let f = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         f.free_on_reassign.iter().any(|e| e.is_some()),
         "reassigning an enum var must schedule the old value's free; got {:?}",
@@ -58,12 +58,11 @@ fn conditional_enum_move_schedules_branch_gated_free() {
             .any(|d| d.severity == ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let main_idx = sidecar
-        .functions
+    let main_idx = tirs
         .iter()
-        .position(|f| pool.str(f.name) == "main")
-        .expect("main's sidecar entry");
-    let f = take_function_sidecar(&mut sidecar, main_idx);
+        .position(|tir| pool.str(tir.name) == "main")
+        .expect("main's typed body");
+    let f = take_function_sidecar(&mut sidecar, tirs[main_idx].decl);
     // Arm-conditional = the scrutinee owner's drop anchored inside an
     // arm's Flow IR block (block membership gates it to the arm's path).
     // Arm-body temp frees also anchor there, so the filter pins the
@@ -100,14 +99,14 @@ fn conditional_enum_reassign_schedules_fallthrough_drop() {
     // `free_on_reassign`; the NOT-taken path must free it too — via an
     // arm-gated arm-exit drop for the pre-branch owner.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn main():\n\tmut o = Opt.Some(\"alice\")\n\tc = true\n\tif c:\n\t\to = Opt.Empty\n";
-    let (diags, mut sidecar, _tirs, _pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, _pool) = check_src_full(src);
     assert!(
         !diags
             .iter()
             .any(|d| d.severity == ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = take_function_sidecar(&mut sidecar, 0);
+    let f = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let arm_exit = pre_terminator_drops(&f);
     assert_eq!(
         arm_exit.len(),
@@ -204,7 +203,7 @@ fn outer() -> (A | B)!str:
         .position(|tir| pool.str(tir.name) == "outer")
         .expect("outer TIR");
     let outer = &tirs[outer_index];
-    let sidecar = take_function_sidecar(&mut sidecar, outer_index);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[outer_index].decl);
     let refs =
         || (1..outer.instructions.len()).map(|index| ryo_core::tir::TirRef::from_raw(index as u32));
     let local_init = refs()

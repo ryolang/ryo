@@ -256,12 +256,75 @@ fn declaration_errors_use_compatibility_names() {
 }
 
 #[test]
-fn backend_rejects_duplicate_declaration_ids() {
+fn backend_selects_cleanup_by_declaration_after_reorder() {
+    let (mut tirs, mut flows, context, sidecar) = analyze(
+        "fn helper():\n\tvalue = \"heap value that requires cleanup\" + \"!\"\n\nfn main():\n\thelper()\n",
+    );
+    tirs.reverse();
+    flows.reverse();
+
+    let checked = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .expect("reordering complete bodies must not misassociate cleanup");
+    let body = checked
+        .prepare_body(0)
+        .expect("the reversed first body must remain valid");
+    let (tir, _, cleanup, _) = body.into_parts();
+    assert_eq!(cleanup.name, tir.name);
+    assert_eq!(tir.decl, tirs[0].decl);
+}
+
+#[test]
+fn backend_rejects_missing_cleanup_artifact_at_raw_input() {
+    let (tirs, flows, context, _sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let sidecar = ryo_core::ownership::OwnershipSidecar::default();
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("raw backend input must reject a missing declaration cleanup");
+    assert!(error.contains("missing cleanup artifact"), "{error}");
+}
+
+#[test]
+fn backend_rejects_extra_cleanup_artifact_at_raw_input() {
+    let (tirs, flows, mut context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let extra_name = context.pool_mut().intern_str("extra");
+    sidecar
+        .insert(
+            ryo_core::declaration::DeclId::synthetic(0),
+            ryo_core::ownership::FunctionSidecar::new(extra_name, 1),
+        )
+        .expect("extra cleanup insertion");
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("raw backend input must reject an unmatched cleanup artifact");
+    assert!(error.contains("cleanup artifact per body"), "{error}");
+}
+
+#[test]
+fn backend_rejects_cleanup_edited_after_publication() {
     let (tirs, flows, context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    sidecar
+        .function_mut(tirs[0].decl)
+        .expect("main cleanup")
+        .free_on_reassign
+        .push(None);
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("editing a sealed artifact must invalidate it after declaration lookup");
+    assert!(
+        error.contains("cleanup changed after publication"),
+        "{error}"
+    );
+}
+
+#[test]
+fn backend_rejects_duplicate_declaration_ids() {
+    let (tirs, flows, context, sidecar) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
     let tirs = vec![tirs[0].clone(), tirs[0].clone()];
     let flows = vec![flows[0].clone(), flows[0].clone()];
-    sidecar.functions = vec![sidecar.functions[0].clone(), sidecar.functions[0].clone()];
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
@@ -493,7 +556,11 @@ fn backend_rejects_unresolved_cleanup_before_emission() {
     let (tirs, flows, context, mut cleanup) =
         analyze("fn main():\n\ts = \"x\" + \"y\"\n\tprint(s)\n");
     let pool = context.pool();
-    cleanup.functions[0].drops[0].position = ryo_core::flow::DropPosition::BlockStart {
+    cleanup
+        .function_mut(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops[0]
+        .position = ryo_core::flow::DropPosition::BlockStart {
         block: ryo_core::flow::BlockId(u32::MAX),
     };
     let mut codegen = Codegen::new_jit().expect("JIT");
@@ -512,12 +579,24 @@ fn flow_inspection_uses_stable_arenas_and_resolved_storage() {
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let first = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], pool)
+        .dump(
+            &tirs[0],
+            cleanup
+                .function(tirs[0].decl)
+                .expect("function cleanup artifact"),
+            pool,
+        )
         .expect("dump");
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let second = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], pool)
+        .dump(
+            &tirs[0],
+            cleanup
+                .function(tirs[0].decl)
+                .expect("function cleanup artifact"),
+            pool,
+        )
         .expect("dump");
     assert_eq!(first, second);
     assert!(first.contains("place") && first.contains("release") && first.contains("Resolved"));
@@ -540,7 +619,10 @@ fn backend_rejects_incomplete_and_skipped_validation() {
             ..Default::default()
         },
     ] {
-        cleanup.functions[0].validation = Some(summary);
+        cleanup
+            .function_mut(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .validation = Some(summary);
         let mut codegen = Codegen::new_jit().expect("JIT");
         assert!(
             codegen
@@ -554,7 +636,10 @@ fn backend_rejects_incomplete_and_skipped_validation() {
 fn backend_rejects_validation_mutated_after_publication() {
     let (tirs, flows, context, mut cleanup) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
-    cleanup.functions[0].validation = Some(ryo_core::ownership::ValidationSummary {
+    cleanup
+        .function_mut(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .validation = Some(ryo_core::ownership::ValidationSummary {
         required_checks_ran: true,
         ..Default::default()
     });

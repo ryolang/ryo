@@ -252,7 +252,9 @@ fn require_inner_loop_exit_cleanup(
         .ok_or_else(|| "main body missing".to_string())?;
     let tir = &tirs[main];
     let flow = &flows[main];
-    let cleanup = &sidecar.functions[main];
+    let cleanup = sidecar
+        .function(tirs[main].decl)
+        .expect("main cleanup artifact");
     let plan = CleanupPlan::resolve(tir, flow, cleanup, pool)?;
     let value_name = pool.intern_str("value");
     let declarations: Vec<_> = tir
@@ -426,7 +428,9 @@ fn outer_cleanup_assertion_rejects_release_before_final_read() {
                 _ => None,
             })
             .expect("final outer read");
-        cleanup.functions[main]
+        cleanup
+            .function_mut(tirs[main].decl)
+            .unwrap()
             .drops
             .iter_mut()
             .find(|drop| drop.target == outer_initializer)
@@ -654,7 +658,9 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .expect("run body");
         let tir = &tirs[run];
         let flow = &flows[run];
-        let cleanup = &mut cleanup.functions[run];
+        let cleanup = cleanup
+            .function_mut(tirs[run].decl)
+            .expect("run cleanup artifact");
         let plan = CleanupPlan::resolve(tir, flow, cleanup, pool).expect("cleanup plan");
         let home = flow
             .steps

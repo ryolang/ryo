@@ -1,8 +1,10 @@
 mod version;
 
+use crate::declaration::DeclId;
 use crate::flow::{DropOp, DropPosition};
 use crate::tir::{Span, TirRef};
 use crate::types::StringId;
+use std::collections::HashMap;
 
 /// One scheduled promotion-buffer free. When a borrowed (non-inout)
 /// `str`/`bytes` param is used as a view base, codegen promotes the
@@ -24,40 +26,53 @@ pub struct StorageTransfer {
     pub site: TirRef,
 }
 
-/// Side-table produced by the ownership pass alongside diagnostics.
-/// Codegen consults it to decide where to emit `ryo_str_free` calls.
-/// The TIR itself is never mutated — index stability is load-bearing
-/// for `inst_values` memoisation in `codegen.rs`.
-///
-/// `TirRef`s are scoped per-function (each `Tir` arena restarts at
-/// `TirRef(1)`), so the free schedule and per-instruction maps must
-/// also be per-function — otherwise codegen processing function B
-/// could pick up entries scheduled for function A whose TirRefs
-/// happen to match B's at the same numeric index, emitting wrong/
-/// extra `ryo_str_free` calls. One entry per `Tir`, positional with
-/// the `tirs` slice handed to `ownership::check` and on to codegen;
-/// keying by body index (not function name) is what keeps future
-/// same-name functions in different scopes from silently colliding.
+/// Per-declaration ownership artifacts produced alongside diagnostics.
+/// Consumers select entries through `Tir::decl`; TIR order, not map
+/// iteration order, determines diagnostics and emission order.
 #[derive(Default, Debug, Clone)]
 pub struct OwnershipSidecar {
-    pub functions: Vec<FunctionSidecar>,
+    functions: HashMap<DeclId, FunctionSidecar>,
+}
+
+impl OwnershipSidecar {
+    pub fn insert(&mut self, decl: DeclId, cleanup: FunctionSidecar) -> Result<(), String> {
+        match self.functions.entry(decl) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                Err(format!("duplicate cleanup artifact for {:?}", entry.key()))
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(cleanup);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn function(&self, decl: DeclId) -> Option<&FunctionSidecar> {
+        self.functions.get(&decl)
+    }
+
+    pub fn function_mut(&mut self, decl: DeclId) -> Option<&mut FunctionSidecar> {
+        self.functions.get_mut(&decl)
+    }
+
+    pub fn len(&self) -> usize {
+        self.functions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+    }
 }
 
 /// Per-function ownership metadata. Owns the four TirRef-keyed maps
 /// that codegen consults during lowering. Created fresh by the
 /// ownership pass (`ryo-frontend`'s `check`, one per body, in order)
-/// and pushed onto the parent [`OwnershipSidecar`].
+/// and inserted under its declaration in the parent [`OwnershipSidecar`].
 #[derive(Debug, Clone)]
 pub struct FunctionSidecar {
     content_stamp: Option<u64>,
     flow_identity: Option<crate::artifact::ArtifactId>,
-    /// Name of the `Tir` this entry belongs to, recorded at push
-    /// time. Positional indexing alone cannot detect a `tirs` slice
-    /// that was reordered or filtered between `ownership::check` and
-    /// codegen (same length, wrong alignment): codegen
-    /// `debug_assert!`s this against `tir.name` so a misaligned entry
-    /// fails loudly in debug builds instead of silently applying one
-    /// function's frees to another.
+    /// Compatibility name for diagnostics; declaration identity keys the artifact.
     pub name: StringId,
     /// Explicit destruction operations, positioned on the Flow IR's
     /// execution paths. Codegen consumes them mechanically at the
@@ -262,8 +277,8 @@ impl FunctionSidecar {
     /// Empty sidecar for the function named `name`, with the dense
     /// `TirRef`-indexed tables sized to the function's TIR arena
     /// length (`tir.instructions.len()`). `Default` is deliberately
-    /// not derived: a sidecar without a recorded name would defeat the
-    /// codegen alignment assert documented on [`Self::name`].
+    /// not derived: every artifact needs its compatibility name and
+    /// exact TIR arena length.
     pub fn new(name: StringId, arena_len: usize) -> Self {
         FunctionSidecar {
             content_stamp: None,
@@ -279,5 +294,94 @@ impl FunctionSidecar {
             promo_allocs: Vec::new(),
             validation: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::declaration::DeclId;
+
+    #[test]
+    fn duplicate_declaration_does_not_replace_cleanup() {
+        let decl = DeclId::synthetic(0);
+        let first_name = StringId::from_raw(1);
+        let replacement_name = StringId::from_raw(2);
+        let mut sidecar = OwnershipSidecar::default();
+
+        let error = sidecar
+            .insert(decl, FunctionSidecar::new(first_name, 2))
+            .and_then(|_| sidecar.insert(decl, FunctionSidecar::new(replacement_name, 3)));
+
+        assert!(error.is_err());
+        assert_eq!(
+            sidecar.function(decl).map(|entry| entry.name),
+            Some(first_name)
+        );
+        assert_eq!(sidecar.len(), 1);
+    }
+
+    #[test]
+    fn same_named_declarations_have_independent_cleanup() {
+        let first = DeclId::synthetic(0);
+        let second = DeclId::synthetic(1);
+        let name = StringId::from_raw(1);
+        let mut sidecar = OwnershipSidecar::default();
+        sidecar
+            .insert(first, FunctionSidecar::new(name, 2))
+            .expect("keyed cleanup operation must succeed");
+        sidecar
+            .insert(second, FunctionSidecar::new(name, 3))
+            .expect("keyed cleanup operation must succeed");
+
+        assert_eq!(
+            sidecar
+                .function(first)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            2
+        );
+        assert_eq!(
+            sidecar
+                .function(second)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            3
+        );
+        assert_eq!(sidecar.len(), 2);
+    }
+
+    #[test]
+    fn same_local_index_in_different_contexts_does_not_alias() {
+        let first = DeclId::from_raw_parts(1, 0);
+        let second = DeclId::from_raw_parts(2, 0);
+        let name = StringId::from_raw(1);
+        let mut sidecar = OwnershipSidecar::default();
+        sidecar
+            .insert(first, FunctionSidecar::new(name, 2))
+            .expect("keyed cleanup operation must succeed");
+        sidecar
+            .insert(second, FunctionSidecar::new(name, 3))
+            .expect("keyed cleanup operation must succeed");
+
+        assert_eq!(
+            sidecar
+                .function(first)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            2
+        );
+        assert_eq!(
+            sidecar
+                .function(second)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            3
+        );
+        assert_eq!(sidecar.len(), 2);
     }
 }

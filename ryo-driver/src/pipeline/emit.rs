@@ -106,8 +106,24 @@ pub(super) fn display_flow(
     sidecar: &ryo_core::ownership::OwnershipSidecar,
     pool: &InternPool,
 ) -> Result<(), CompilerError> {
+    if tirs.len() != flows.len() || tirs.len() != sidecar.len() {
+        return Err(CompilerError::CodegenError(
+            "Flow display requires one Flow and cleanup artifact per body".into(),
+        ));
+    }
+    for (tir, flow) in tirs.iter().zip(flows) {
+        let cleanup = sidecar.function(tir.decl).ok_or_else(|| {
+            CompilerError::CodegenError(format!("missing cleanup artifact for {:?}", tir.decl))
+        })?;
+        cleanup
+            .require_flow(tir, flow)
+            .map_err(CompilerError::CodegenError)?;
+    }
     write_stdout(format_args!("[Flow]\n"))?;
-    for ((tir, flow), cleanup) in tirs.iter().zip(flows).zip(&sidecar.functions) {
+    for (tir, flow) in tirs.iter().zip(flows) {
+        let cleanup = sidecar.function(tir.decl).ok_or_else(|| {
+            CompilerError::CodegenError(format!("missing cleanup artifact for {:?}", tir.decl))
+        })?;
         write_stdout(format_args!(
             "{}",
             flow.dump(tir, cleanup, pool)
@@ -131,4 +147,31 @@ pub(super) fn generate_and_display_ir(
 
     write_stdout(format_args!("[Cranelift IR]\n"))?;
     write_stdout(format_args!("{}", ir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryo_core::compilation::CompilationContext;
+    use ryo_core::declaration::DeclId;
+    use ryo_core::ownership::OwnershipSidecar;
+    use ryo_core::tir::TirBuilder;
+
+    #[test]
+    fn flow_display_rejects_missing_cleanup() {
+        let mut context = CompilationContext::new();
+        let pool = context.pool_mut();
+        let span = ryo_core::span::Span::EMPTY;
+        let mut builder = TirBuilder::new(pool.intern_str("main"), vec![], pool.void(), span)
+            .with_layout_context(pool)
+            .with_decl(DeclId::synthetic(0));
+        let end = builder.return_void(pool.void(), span);
+        let tir = builder.finish(&[end]);
+        let flow = ryo_core::flow::Flow::build(&tir, pool);
+        let sidecar = OwnershipSidecar::default();
+
+        let error = display_flow(&[tir], &[flow], &sidecar, pool)
+            .expect_err("display must not silently omit a body whose cleanup is absent");
+        assert!(format!("{error:?}").contains("cleanup"));
+    }
 }

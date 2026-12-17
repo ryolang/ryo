@@ -76,7 +76,7 @@ fn unread_match_results_are_freed() {
         .filter(|&r| tirs[0].inst(r).tag == TirTag::Match)
         .collect();
     assert_eq!(matches.len(), 2);
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     for result in matches {
         assert!(
             sidecar.drops.iter().any(|drop| drop.target == result),
@@ -142,7 +142,7 @@ fn dead_predecessor_does_not_hide_live_dead_store() {
         "\t\t\tprint(\"dead\")\n",
         "\treturn 0\n",
     );
-    let (diags, mut sidecar, _, _) = check_src_full(src);
+    let (diags, mut sidecar, tirs, _) = check_src_full(src);
     assert_eq!(
         diags
             .iter()
@@ -160,7 +160,7 @@ fn dead_predecessor_does_not_hide_live_dead_store() {
         })
         .expect("dead-store diagnostic")
         .span;
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         sidecar.drops.iter().any(|drop| drop.span == dead_span),
         "sidecar: {sidecar:?}"
@@ -199,7 +199,7 @@ fn dead_read_does_not_hide_match_binding_dead_store() {
         .into_iter()
         .next()
         .expect("binding token");
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert_eq!(
         sidecar
             .drops
@@ -243,7 +243,7 @@ fn dead_move_does_not_suppress_live_dead_store_cleanup() {
             }
         })
         .expect("s initializer");
-    let sidecar = take_function_sidecar(&mut sidecar, main);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[main].decl);
     assert_eq!(
         sidecar
             .drops
@@ -280,7 +280,7 @@ fn dead_reassignment_does_not_suppress_live_dead_store_cleanup() {
             }
         })
         .expect("s initializer");
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert_eq!(
         sidecar
             .drops
@@ -345,7 +345,7 @@ fn revisit_read_uses_return_epilogue_instead_of_in_body_drop() {
         .find(|&r| tirs[0].inst(r).tag == TirTag::WhileLoop)
         .expect("loop");
     let replacement = tirs[0].assign_view(assignment).value;
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !sidecar.drops.iter().any(|drop| {
             drop.target == replacement

@@ -29,7 +29,7 @@ fn dead_store_schedules_free_after_decl() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     // W0001 fires.
     let diags = sink.into_diags();
@@ -80,7 +80,7 @@ fn match_payload_last_use_across_if_paths_frees_at_if_join() {
         .map(|i| TirRef::from_raw(i as u32))
         .find(|&r| tir.inst(r).tag == TirTag::IfStmt)
         .expect("nested if instruction");
-    let function = take_function_sidecar(&mut sidecar, 0);
+    let function = take_function_sidecar(&mut sidecar, tir.decl);
     let frees: Vec<_> = function
         .drops
         .iter()
@@ -137,7 +137,7 @@ fn ryo_panic_str_arg_excluded_via_abi_registry() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar_map, 0);
+    let sidecar = take_function_sidecar(&mut sidecar_map, tir.decl);
 
     // No scheduled Free should target __ryo_panic's StrConst arg —
     // codegen's borrowed-scalar ABI never frees it.
@@ -199,7 +199,7 @@ fn last_use_scheduled_for_unmoved_local() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(sink.is_empty(), "expected no diagnostics");
     assert_eq!(sidecar.drops.len(), 1);
     assert_eq!(sidecar.drops[0].target, lit);
@@ -249,7 +249,7 @@ fn reassignment_records_free_on_old_owner() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(sink.is_empty(), "expected no diagnostics");
 
     // Reassign frees l1 (old owner) keyed on the Assign inst.
@@ -308,7 +308,7 @@ fn concat_intermediate_freed_after_consumer() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(sink.is_empty());
 
     // Three Frees: la, lb, cat. Anchored after consumers (la/lb on
@@ -374,7 +374,7 @@ fn last_use_uses_pre_rebind_owner_not_post() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(sink.is_empty(), "expected no diagnostics");
 
     // The Free for "Alice" must come from free_on_reassign[assign],
@@ -438,7 +438,7 @@ fn unconsumed_move_param_schedules_free_at_function_end() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let virtual_ref = TirRef::param(0);
     let fp = sc
@@ -495,7 +495,7 @@ fn read_move_param_frees_after_last_read_not_last_stmt() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let frees: Vec<_> = sc
         .drops
@@ -573,7 +573,7 @@ fn param_last_read_inside_loop_frees_after_loop() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let frees: Vec<_> = sc
         .drops
@@ -631,7 +631,7 @@ fn never_read_move_param_still_freed_once_after_last_stmt() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let frees: Vec<_> = sc
         .drops
@@ -719,7 +719,7 @@ fn conditional_move_param_schedules_branch_gated_free() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let virtual_ref = TirRef::param(0);
     // We expect an arm-conditional free for the parameter in the else branch!
@@ -765,7 +765,7 @@ fn rebind_then_reassign_does_not_double_free() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     // temp_a (lit_a) is released via `free_on_reassign` (codegen lowers
     // its destructor at the Assign), so it must NOT also appear in
@@ -823,7 +823,7 @@ fn rebind_then_read_no_double_free() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sc, 0);
+    let sc = take_function_sidecar(&mut sc, tir.decl);
     let lit_frees = sc.drops.iter().filter(|fp| fp.target == lit).count();
     assert_eq!(
         lit_frees, 1,
@@ -872,7 +872,7 @@ fn rebind_in_loop_converges_no_spurious_free() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sc, 0);
+    let sc = take_function_sidecar(&mut sc, tir.decl);
     // body_lit must be scheduled exactly once (dead-store pass owns
     // it; anon-temp skips it as a named init). The dynamic
     // current_owner.values() classifier would schedule it twice
@@ -931,7 +931,7 @@ fn reassign_inside_if_still_frees_binding_at_last_use() {
         !diags.iter().any(|d| matches!(d.code, DiagCode::DeadStore)),
         "s is read after the if — no dead-store warning; got {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.free_on_reassign[asg.index()].is_some(),
         "the taken arm must drop the pre-reassign buffer; free_on_reassign = {:?}",

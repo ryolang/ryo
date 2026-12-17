@@ -18,7 +18,7 @@ fn validator_accepts_straight_line_last_use() {
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
     let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !sc.drops.is_empty(),
         "fixture must schedule at least one free"
@@ -66,7 +66,7 @@ fn validator_accepts_if_else_borrows() {
     let (diags, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
@@ -88,7 +88,7 @@ fn validator_accepts_match_by_move_arm() {
     let (diags, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !block_start_drops(&sc).is_empty(),
         "fixture must schedule at least one arm drop"
@@ -114,7 +114,7 @@ fn validator_accepts_loop_body_frees() {
     let (diags, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
     assert!(diags.is_empty(), "got {diags:?}");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
@@ -135,7 +135,7 @@ fn validator_rejects_drop_in_nonexistent_block() {
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
     let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
-    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let real = sc.drops[0];
     sc.drops.push(DropOp {
@@ -169,7 +169,7 @@ fn validator_rejects_conditional_dead_drop_outside_recorded_arms() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "clean program (warnings allowed — s is dead after); got {diags:?}"
     );
-    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let if_stmt = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
@@ -207,7 +207,7 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
         check_src_full("fn main():\n\ts = \"hello\"\n\tprint(s)\n");
     let pool = context.pool();
     assert!(diags.is_empty(), "clean program; got {diags:?}");
-    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
     // Any two distinct instructions naming one place.
@@ -291,7 +291,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
     assert_eq!(diags.len(), 1, "got {diags:?}");
     assert_eq!(diags[0].code, DiagCode::DeadStore);
     assert_eq!(diags[0].message, "value `s` is declared but never used");
-    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, tir.decl);
     let param_drop = *sc
         .drops
         .iter()
@@ -349,7 +349,7 @@ fn path_check_harness(
         .position(|t| pool.str(t.name) == name)
         .expect("fixture function exists");
     let own = cv::take_test_ownership(tirs[idx].name).expect("captured ownership");
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
     let flow = build_flow(&tirs[idx], pool);
     let main_ref = tirs[idx]
         .body_stmts()
@@ -971,7 +971,7 @@ fn path_checks_accept_by_design_double_anchor() {
     assert_eq!(diags[0].code, DiagCode::DeadStore);
     assert_eq!(diags[0].message, "value `s` is declared but never used");
     let own = cv::take_test_ownership(tir.name).expect("captured ownership");
-    let mut sc = take_function_sidecar(&mut sidecar, 0);
+    let mut sc = take_function_sidecar(&mut sidecar, tir.decl);
     let param_drop = *sc
         .drops
         .iter()
@@ -1630,9 +1630,12 @@ fn validator_corpus_satisfies_proof_completeness() {
     ];
     let mut totals = cv::ValidationSummary::default();
     for (n, src) in fixtures.iter().enumerate() {
-        let (_diags, sidecar, _tirs, context) = check_src_full(src);
+        let (_diags, sidecar, tirs, context) = check_src_full(src);
         let pool = context.pool();
-        for f in &sidecar.functions {
+        for tir in &tirs {
+            let f = sidecar
+                .function(tir.decl)
+                .expect("function cleanup artifact");
             let v = f
                 .validation
                 .expect("debug validation populates the per-body summary");
@@ -1678,7 +1681,7 @@ fn skipped_validation_does_not_prove_completeness() {
     let src = "fn main():\n\tprint(1)\n";
     let (_, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
     let own = cv::take_test_ownership(tirs[0].name).expect("ownership recorded");
     let summary = cv::validate_cleanup(

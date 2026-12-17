@@ -834,3 +834,69 @@ fn backend_transition_rejects_artifacts_from_a_foreign_pool() {
         "{error}"
     );
 }
+
+#[test]
+fn backend_rejects_duplicate_declaration_ids() {
+    let mut context = CompilationContext::new();
+    let source = context.register_source("main.ryo".into(), "source".into());
+    let decl = register_sourced_main(&mut context, source);
+    let mut analyzed = sourced_cleanup(&context, decl);
+    let duplicate_tir = analyzed.built.tirs[0].clone();
+    let duplicate_flow = analyzed.built.flows[0].clone();
+    analyzed.built.tirs.push(duplicate_tir);
+    analyzed.built.flows.push(duplicate_flow);
+
+    let error = analyzed
+        .require_backend_transition(&context)
+        .expect_err("one declaration identity cannot have two backend bodies");
+    assert!(error.contains("duplicate backend declaration"), "{error}");
+}
+
+#[test]
+fn backend_rejects_missing_cleanup_artifact() {
+    let mut context = CompilationContext::new();
+    let source = context.register_source("main.ryo".into(), "source".into());
+    let decl = register_sourced_main(&mut context, source);
+    let mut analyzed = sourced_cleanup(&context, decl);
+    analyzed.cleanup = ryo_core::ownership::OwnershipSidecar::default();
+
+    let error = analyzed
+        .require_backend_transition(&context)
+        .expect_err("every declaration requires its cleanup artifact");
+    assert!(error.contains("missing cleanup artifact"), "{error}");
+}
+
+#[test]
+fn backend_rejects_extra_cleanup_artifact() {
+    let mut context = CompilationContext::new();
+    let source = context.register_source("main.ryo".into(), "source".into());
+    let decl = register_sourced_main(&mut context, source);
+    let mut analyzed = sourced_cleanup(&context, decl);
+    let extra_name = context.pool_mut().intern_str("extra");
+    analyzed
+        .cleanup
+        .insert(
+            DeclId::synthetic(0),
+            ryo_core::ownership::FunctionSidecar::new(extra_name, 1),
+        )
+        .expect("extra cleanup insertion");
+
+    let error = analyzed
+        .require_backend_transition(&context)
+        .expect_err("an unmatched cleanup artifact must not be hidden in the batch");
+    assert!(error.contains("cleanup artifact per body"), "{error}");
+}
+
+#[test]
+fn backend_rejects_typed_body_without_matching_flow() {
+    let mut context = CompilationContext::new();
+    let source = context.register_source("main.ryo".into(), "source".into());
+    let decl = register_sourced_main(&mut context, source);
+    let mut analyzed = sourced_cleanup(&context, decl);
+    analyzed.built.flows.pop();
+
+    let error = analyzed
+        .require_backend_transition(&context)
+        .expect_err("a typed body without Flow must not skip validation");
+    assert!(error.contains("cleanup artifact per body"), "{error}");
+}

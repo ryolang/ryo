@@ -16,13 +16,16 @@ fn find_match(tir: &ryo_core::tir::Tir) -> ryo_core::tir::TirRef {
         .expect("a Match instruction exists")
 }
 
-fn main_sidecar(sidecar: &mut OwnershipSidecar, pool: &InternPool) -> FunctionSidecar {
-    let idx = sidecar
-        .functions
+fn main_sidecar(
+    sidecar: &mut OwnershipSidecar,
+    tirs: &[ryo_core::tir::Tir],
+    pool: &InternPool,
+) -> FunctionSidecar {
+    let main = tirs
         .iter()
-        .position(|f| pool.str(f.name) == "main")
-        .expect("main's sidecar entry");
-    take_function_sidecar(sidecar, idx)
+        .find(|tir| pool.str(tir.name) == "main")
+        .expect("main's typed body");
+    take_function_sidecar(sidecar, main.decl)
 }
 
 #[test]
@@ -48,7 +51,7 @@ fn moved_in_one_arm_moves_at_merge_union() {
     // arm's path (the role the old branch tags played). Arm-body temp
     // frees also anchor in arm blocks, so the filter pins the TARGET:
     // the scrutinee's owner (the EnumLit), not an arm-local temp.
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let m = find_match(&tirs[0]);
     let scrutinee_owner = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -142,7 +145,7 @@ fn copy_payload_binding_shadow_keeps_outer_owner() {
             }
         })
         .expect("outer value's initializer");
-    let f = take_function_sidecar(&mut sidecar, main_idx);
+    let f = take_function_sidecar(&mut sidecar, tirs[main_idx].decl);
     assert_eq!(
         f.drops
             .iter()
@@ -177,7 +180,7 @@ fn borrowed_param_scrutinee_registers_no_drops() {
     // lattice) even wildcard payload fields drop NOTHING: no arm-start
     // drops, no arm-conditional frees, and the scrutinee is not consumed.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn show(o: Opt):\n\tmatch o:\n\t\tSome(_):\n\t\t\tprint(\"some\")\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n\tprint(o)\n\nfn main():\n\tshow(Opt.Some(\"alice\"))\n";
-    let (diags, mut sidecar, _tirs, context) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
     let pool = context.pool();
     assert!(
         diags
@@ -185,12 +188,11 @@ fn borrowed_param_scrutinee_registers_no_drops() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "borrowed-param match must be error-free; got {diags:?}"
     );
-    let show_idx = sidecar
-        .functions
+    let show = tirs
         .iter()
-        .position(|f| pool.str(f.name) == "show")
-        .expect("show's sidecar entry");
-    let f = take_function_sidecar(&mut sidecar, show_idx);
+        .find(|tir| pool.str(tir.name) == "show")
+        .expect("show's typed body");
+    let f = take_function_sidecar(&mut sidecar, show.decl);
     assert!(
         block_start_drops(&f).is_empty(),
         "borrowed scrutinee: wildcard payload fields drop nothing; got {:?}",
@@ -221,7 +223,7 @@ fn anon_owned_partial_move_registers_arm_start_drop() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let m = find_match(&tirs[0]);
     // The arm-start drop targets the match wire's scrutinee (the
     // `var p` read); the whole-value arm-conditional Free targets the
@@ -284,7 +286,7 @@ fn wildcard_payload_field_on_owned_enum_registers_arm_start_drop() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let m = find_match(&tirs[0]);
     let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
@@ -349,7 +351,7 @@ fn no_consuming_arm_leaves_scrutinee_valid() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no-consumption match must be error-free; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     assert!(
         block_start_drops(&f).is_empty(),
         "no consuming arm → no arm-start drops; got {:?}",
@@ -397,7 +399,7 @@ fn dead_bind_in_returning_arm_single_epilogue_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let m = find_match(&tirs[0]);
     let token = ryo_core::tir::TirRef::from_raw((m.index() - 1) as u32);
     let token_frees: Vec<_> = f.drops.iter().filter(|fp| fp.target == token).collect();
@@ -441,7 +443,7 @@ fn local_before_returning_match_is_freed_once() {
             }
         })
         .expect("owned's initializer");
-    let f = take_function_sidecar(&mut sidecar, finish_idx);
+    let f = take_function_sidecar(&mut sidecar, tirs[finish_idx].decl);
     assert_eq!(
         f.drops
             .iter()
@@ -482,7 +484,7 @@ fn local_before_all_returning_match_arms_is_freed_once() {
             }
         })
         .expect("owned's initializer");
-    let f = take_function_sidecar(&mut sidecar, finish_idx);
+    let f = take_function_sidecar(&mut sidecar, tirs[finish_idx].decl);
     assert_eq!(
         f.drops
             .iter()
@@ -652,7 +654,7 @@ fn break_in_stmt_match_arm_gets_loop_exit_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let find = |tag: ryo_core::tir::TirTag| {
         (1..tirs[0].instructions.len())
@@ -698,7 +700,7 @@ fn prune_match_arms_covers_expression_arm_siblings() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -738,7 +740,7 @@ fn named_vardecl_in_stmt_match_arm_freed_exactly_once() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -773,7 +775,7 @@ fn break_in_value_position_match_arm_gets_loop_exit_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let s = pool.find_str("s").expect("`s` interned");
     let init = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
@@ -814,12 +816,11 @@ fn return_in_value_position_match_arm_gets_promo_epilogue() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f_idx = sidecar
-        .functions
+    let f_idx = tirs
         .iter()
-        .position(|f| pool.str(f.name) == "f")
-        .expect("f's sidecar entry");
-    let f = take_function_sidecar(&mut sidecar, f_idx);
+        .position(|tir| pool.str(tir.name) == "f")
+        .expect("f's typed body");
+    let f = take_function_sidecar(&mut sidecar, tirs[f_idx].decl);
     // The inner (arm) return — the one whose operand is NOT the match.
     let m = find_match(&tirs[f_idx]);
     let inner_return = (1..tirs[f_idx].instructions.len())
@@ -853,7 +854,7 @@ fn dead_bind_in_expr_arm_freed_exactly_once_in_arm() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let m = find_match(&tirs[0]);
     let flow = build_flow(&tirs[0], pool);
     let arm_blocks = match_arm_blocks(&flow, m);
@@ -897,7 +898,7 @@ fn dead_payload_in_continue_arm_is_freed_before_continue() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "no errors expected; got {diags:?}"
     );
-    let f = main_sidecar(&mut sidecar, pool);
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
     let consuming_match = (1..tirs[0].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
         .find(|&r| {
@@ -1076,7 +1077,7 @@ fn payload_yield_transfer_leaves_single_result_free() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "the transfer must compile clean: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let tir = &tirs[0];
     let matches: Vec<TirRef> = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
@@ -1127,7 +1128,7 @@ fn producer_arm_transfer_leaves_single_result_free() {
                 .any(|r| matches!(t.inst(TirRef::from_raw(r)).tag, TirTag::Match))
         })
         .expect("a function with the value match");
-    let sc = take_function_sidecar(&mut sidecar, fidx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[fidx].decl);
     let m = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
         .find(|&r| matches!(tir.inst(r).tag, TirTag::Match))
@@ -1175,7 +1176,7 @@ fn by_value_var_arm_transfer_leaves_single_result_free() {
                 .any(|r| matches!(t.inst(TirRef::from_raw(r)).tag, TirTag::Match))
         })
         .expect("a function with the value match");
-    let sc = take_function_sidecar(&mut sidecar, fidx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[fidx].decl);
     let m = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
         .find(|&r| matches!(tir.inst(r).tag, TirTag::Match))
@@ -1219,7 +1220,7 @@ fn discarded_aggregate_match_result_freed_once() {
             .all(|d| d.severity != ryo_core::diag::Severity::Error),
         "a discarded aggregate match result must compile clean: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let tir = &tirs[0];
     let m = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
@@ -1278,7 +1279,7 @@ fn main():
     );
     let flow = build_flow(tir, pool);
     let target = owner.tirref(&flow);
-    let sc = take_function_sidecar(&mut sidecar, main);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops.iter().any(|drop| drop.target == target),
         "the original shared error allocation must be destroyed after its reads"

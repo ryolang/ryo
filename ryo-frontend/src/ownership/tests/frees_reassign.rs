@@ -25,7 +25,7 @@ fn main():
         .position(|tir| pool.str(tir.name) == "main")
         .expect("main TIR");
     let tir = &tirs[main];
-    let sc = take_function_sidecar(&mut sidecar, main);
+    let sc = take_function_sidecar(&mut sidecar, tirs[main].decl);
     let flow = build_flow(tir, pool);
     let reseats: Vec<TirRef> = sc
         .assign_binding
@@ -94,7 +94,7 @@ fn run(flag: bool):
         .position(|tir| pool.str(tir.name) == "run")
         .expect("run TIR");
     let tir = &tirs[run];
-    let sc = take_function_sidecar(&mut sidecar, run);
+    let sc = take_function_sidecar(&mut sidecar, tirs[run].decl);
     let s = pool.intern_str("s");
     let mut pre_owner = None;
     let mut reseat = None;
@@ -173,7 +173,7 @@ fn main():
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let child = pool.intern_str("child");
     let mut pre_owner = None;
@@ -254,7 +254,7 @@ fn shadowed_binding_reassign_does_not_suppress_outer_owner_free() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let x = pool.intern_str("x");
     let mut outer_init = None;
@@ -296,7 +296,7 @@ fn sibling_scope_bindings_do_not_share_reassign_sets() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     // Every arm value must be released exactly through the machinery
     // (reassign-Free or a scheduled Free); in particular the b-arm's
@@ -362,7 +362,7 @@ fn main():
     );
     let idx = tirs.iter().position(|t| pool.str(t.name) == "f").unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let mut outer_return = None;
     let mut inner_return = None;

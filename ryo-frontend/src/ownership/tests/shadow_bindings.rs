@@ -30,7 +30,7 @@ fn shadow_scope_dead_reseat_mints_no_outer_dead_drop() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let x = pool.intern_str("x");
     let mut outer_init = None;
@@ -76,7 +76,7 @@ fn arm_reseat_then_shadow_keeps_fallthrough_drop() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let x = pool.intern_str("x");
     let mut outer_init = None;
@@ -124,7 +124,7 @@ fn nested_reseat_then_shadow_keeps_fallthrough_drop() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let x = pool.intern_str("x");
     let mut outer_init = None;
@@ -164,7 +164,7 @@ fn conditional_dead_reassign_still_minted_for_same_binding() {
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
     let tir = &tirs[idx];
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
 
     let x = pool.intern_str("x");
     let mut outer_init = None;
@@ -212,7 +212,7 @@ fn copy_shadow_reassign_preserves_outer_owned_dead_store() {
         })
         .map(|r| tirs[0].var_decl_view(r).initializer)
         .expect("outer declaration");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         sc.drops.iter().any(|d| d.target == outer_init),
         "outer owned value must still be freed: {:?}",

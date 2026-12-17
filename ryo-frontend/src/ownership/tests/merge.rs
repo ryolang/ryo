@@ -68,7 +68,7 @@ fn branch_ids_unique_across_post_loop_if() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     let mut seen = HashSet::new();
     for d in &sidecar.drops {
@@ -222,7 +222,7 @@ fn return_arm_move_does_not_poison_join() {
     // so the last-use pass owns its single Free, anchored after the
     // print (the in-if return path MOVED `out` out to the caller —
     // the epilogue must NOT free it there).
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let tir = &tirs[0];
     let out_owner = var_decl_init(tir, 0);
     let returns = find_tags(tir, ryo_core::tir::TirTag::Return);
@@ -275,7 +275,7 @@ fn return_accumulator_in_loop_no_e0020() {
         diags.is_empty(),
         "returning an accumulator from inside a loop must not trip E0020; got: {diags:?}"
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let tir = &tirs[0];
     let out_owner = var_decl_init(tir, 0);
     let tag_owner = var_decl_init(tir, 2);
@@ -465,7 +465,7 @@ fn main():
         .iter()
         .position(|t| pool.str(t.name) == "main")
         .unwrap();
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
     let tir = &tirs[idx];
 
     // Identify the producers: make(0) (pre-branch), make(1) and make(2)
@@ -555,7 +555,7 @@ fn main():
         "no errors expected: {diags:?}"
     );
     let idx = tirs.iter().position(|t| pool.str(t.name) == "f").unwrap();
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
     let tir = &tirs[idx];
 
     let make_name = pool.intern_str("make");
@@ -651,7 +651,7 @@ fn main():
         "no errors expected: {diags:?}"
     );
     let idx = tirs.iter().position(|t| pool.str(t.name) == "f").unwrap();
-    let sc = take_function_sidecar(&mut sidecar, idx);
+    let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
     let tir = &tirs[idx];
 
     let make_name = pool.intern_str("make");

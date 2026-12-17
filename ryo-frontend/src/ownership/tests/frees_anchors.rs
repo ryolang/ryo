@@ -32,7 +32,7 @@ fn conditional_dead_reassign_schedules_fallthrough_drop() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     let drops: Vec<_> = sc.drops.iter().filter(|d| d.target == lit_a).collect();
     assert_eq!(
         drops.len(),
@@ -80,7 +80,7 @@ fn conditional_reassign_all_arms_reseated_no_drop() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops.iter().all(|d| d.target != lit_a),
         "each arm releases the original owner when it reassigns the binding: {:?}",
@@ -120,7 +120,7 @@ fn loop_dead_reassign_anchors_after_loop() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -167,7 +167,7 @@ fn loop_dead_reassign_with_return_keeps_in_body_free() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -212,7 +212,7 @@ fn loop_local_dead_value_keeps_in_body_anchor() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -265,7 +265,7 @@ fn last_use_inside_loop_anchors_after_loop() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -312,7 +312,7 @@ fn last_use_inside_if_anchors_after_if() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -355,7 +355,7 @@ fn return_epilogue_frees_live_local() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -390,7 +390,7 @@ fn return_epilogue_skips_consumed_return_value() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         !sc.drops
             .iter()
@@ -428,7 +428,7 @@ fn return_epilogue_skips_dead_store_owned() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         !sc.drops
             .iter()
@@ -476,7 +476,7 @@ fn return_epilogue_covers_move_param() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops
             .iter()
@@ -537,7 +537,10 @@ fn return_epilogue_ignores_loop_local_declared_after_return() {
         .find(|&s| tir.inst(s).tag == ryo_core::tir::TirTag::VarDecl)
         .map(|s| tir.var_decl_view(s).initializer)
         .expect("var_decl for k");
-    let schedule = &sidecar.functions[f_idx].drops;
+    let schedule = &sidecar
+        .function(tirs[f_idx].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         !schedule
             .iter()
@@ -597,7 +600,7 @@ fn temp_last_use_inside_loop_not_reanchored() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         !sc.drops
             .iter()
@@ -652,7 +655,7 @@ fn conditional_dead_reassign_gated_on_real_else() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     let flow = build_flow(&tir, &pool);
     let arm_blocks = flow.branch_arm_blocks(if_s);
     let drops: Vec<_> = sc.drops.iter().filter(|d| d.target == lit_a).collect();
@@ -690,7 +693,9 @@ fn last_use_in_loop_condition_comparison_anchors_after_loop() {
         .iter()
         .find(|&s| tir.inst(s).tag == ryo_core::tir::TirTag::WhileLoop)
         .expect("while loop stmt");
-    let frees_for_s: Vec<_> = sidecar.functions[0]
+    let frees_for_s: Vec<_> = sidecar
+        .function(tirs[0].decl)
+        .unwrap()
         .drops
         .iter()
         .filter(|fp| fp.target == s_init)
@@ -699,7 +704,10 @@ fn last_use_in_loop_condition_comparison_anchors_after_loop() {
         frees_for_s.len(),
         1,
         "exactly one Free for s's owner; got: {:?}",
-        sidecar.functions[0].drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
     assert_eq!(
         frees_for_s[0].position.anchor_inst().unwrap(),
@@ -750,7 +758,10 @@ fn last_use_in_inline_assert_counts_as_use() {
     // also parked at the desugared if — a cached-fallback Free of the
     // (possibly already displaced) buffer could double-free; the
     // sibling's redirect frees the slot's path-correct content.
-    let schedule = &sidecar.functions[0].drops;
+    let schedule = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         schedule.iter().all(|fp| fp.target != s_init),
         "s's owner must be covered by the sibling same-binding Free; got: {schedule:?}"
@@ -790,7 +801,9 @@ fn cond_temp_free_anchors_after_if() {
         other => panic!("expected str_eq BinOp cond, got {:?}", other),
     };
     assert_eq!(tir.inst(concat).tag, ryo_core::tir::TirTag::StrConcat);
-    let frees: Vec<_> = sidecar.functions[0]
+    let frees: Vec<_> = sidecar
+        .function(tirs[0].decl)
+        .unwrap()
         .drops
         .iter()
         .filter(|fp| fp.target == concat)
@@ -799,7 +812,10 @@ fn cond_temp_free_anchors_after_if() {
         frees.len(),
         1,
         "exactly one Free for the cond temp; got: {:?}",
-        sidecar.functions[0].drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
     assert_eq!(
         frees[0].position.anchor_inst().unwrap(),
@@ -833,7 +849,9 @@ fn compound_assign_rhs_method_call_counts_as_use() {
         .find(|&s| tir.inst(s).tag == ryo_core::tir::TirTag::VarDecl)
         .map(|s| tir.var_decl_view(s).initializer)
         .expect("var_decl for t");
-    let frees_for_t: Vec<_> = sidecar.functions[0]
+    let frees_for_t: Vec<_> = sidecar
+        .function(tirs[0].decl)
+        .unwrap()
         .drops
         .iter()
         .filter(|fp| fp.target == t_init)
@@ -842,6 +860,9 @@ fn compound_assign_rhs_method_call_counts_as_use() {
         frees_for_t.len(),
         1,
         "exactly one Free for t's owner; got: {:?}",
-        sidecar.functions[0].drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
 }

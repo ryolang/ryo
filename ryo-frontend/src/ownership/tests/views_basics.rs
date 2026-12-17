@@ -55,7 +55,7 @@ fn param_slice_read_defers_free_to_projection_last_use() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
 
     let frees: Vec<_> = sc
         .drops
@@ -186,7 +186,7 @@ fn view_creation_registers_projection() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(sink.is_empty(), "expected no diagnostics");
 
     // The DropOp targeting s's owner fires after the print(v)

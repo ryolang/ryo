@@ -27,7 +27,9 @@ fn consuming_concat_reassign_recorded() {
     let concat = tir.assign_view(assign).value;
     assert_eq!(tir.inst(concat).tag, TirTag::StrConcat);
 
-    let entries: Vec<(usize, TirRef)> = sidecar.functions[0]
+    let entries: Vec<(usize, TirRef)> = sidecar
+        .function(tirs[0].decl)
+        .unwrap()
         .consumed_concat_lhs
         .iter()
         .enumerate()
@@ -47,9 +49,16 @@ fn consuming_concat_reassign_recorded() {
     // ownership pass) is responsible for skipping that free when it
     // consumes the buffer in place.
     assert!(
-        sidecar.functions[0].free_on_reassign[assign.index()].is_some(),
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .free_on_reassign[assign.index()]
+        .is_some(),
         "free_on_reassign must still be scheduled; got: {:?}",
-        sidecar.functions[0].free_on_reassign
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .free_on_reassign
     );
 }
 
@@ -73,17 +82,29 @@ fn self_alias_concat_reassign_not_recorded() {
         TirTag::StrConcat
     );
     assert!(
-        sidecar.functions[0]
+        sidecar
+            .function(tirs[0].decl)
+            .unwrap()
             .consumed_concat_lhs
             .iter()
             .all(Option::is_none),
         "self-aliasing concat must not be selected; got: {:?}",
-        sidecar.functions[0].consumed_concat_lhs
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .consumed_concat_lhs
     );
     assert!(
-        sidecar.functions[0].free_on_reassign[assign.index()].is_some(),
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .free_on_reassign[assign.index()]
+        .is_some(),
         "the allocating path still frees the old buffer; got: {:?}",
-        sidecar.functions[0].free_on_reassign
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .free_on_reassign
     );
 }
 
@@ -105,11 +126,16 @@ fn plain_reassign_not_recorded() {
         TirTag::StrConcat
     );
     assert!(
-        sidecar.functions[0]
+        sidecar
+            .function(tirs[0].decl)
+            .unwrap()
             .consumed_concat_lhs
             .iter()
             .all(Option::is_none),
         "non-concat reassign must not be selected; got: {:?}",
-        sidecar.functions[0].consumed_concat_lhs
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .consumed_concat_lhs
     );
 }
