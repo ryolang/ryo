@@ -818,10 +818,11 @@ and optional native modules. Feature sequencing remains owned by the roadmap.
 The remaining structural work uses small PRs in this dependency order:
 
 1. Compilation-owned source, declaration, binding, nominal, and semantic-type identities are complete.
-2. Address I-299's representation boundaries: partition compilation inputs, key immutable
-   artifacts by `DeclId`, and separate signature/type registration from read-mostly body
-   analysis. Parallel execution is a later consumer of these boundaries, not a requirement
-   of the migration.
+2. Address I-299's remaining representation boundaries: partition compilation inputs and
+   separate signature/type registration from read-mostly body analysis. Cleanup artifacts are
+   keyed by `DeclId` and checked for complete batches and exact content/Flow identity at
+   publication and raw backend input; TIR order still determines output order. Parallel
+   execution is a later consumer of these boundaries, not a requirement of the migration.
 3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
 4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
    where the executable representation makes them unnecessary.
