@@ -605,3 +605,127 @@ fn non_inferred_drive_leaves_inference_uninitialized() {
         assert!(unit.result().is_some());
     }
 }
+
+#[test]
+fn finalization_failure_releases_dependent_recovery() {
+    let mut context = CompilationContext::new();
+    let mut pool = InternPool::new();
+    let mut sink = DiagSink::new();
+    let a_name = pool.intern_str("A");
+    let b_name = pool.intern_str("B");
+    let a = pool.declare_error(DeclId::synthetic(10), a_name);
+    let b = pool.declare_error(DeclId::synthetic(11), b_name);
+    pool.define_error(
+        a,
+        ryo_core::types::EnumVariantDef {
+            name: a_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    pool.define_error(
+        b,
+        ryo_core::types::EnumVariantDef {
+            name: b_name,
+            kind: ryo_core::types::VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let family = DeclId::synthetic(20);
+    let first = pool.error_family(family, &[a]);
+    let second = pool.error_family(family, &[b]);
+    let f_name = pool.intern_str("f");
+    let g_name = pool.intern_str("g");
+    let caller_name = pool.intern_str("caller");
+
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let call_g = builder.call(g_name, &[], Span::EMPTY);
+    let f_stmt = builder.unary(InstTag::ExprStmt, call_g, Span::EMPTY);
+    let f_success = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+    let f_inferred = builder.type_error_union(&[], f_success, true, Span::EMPTY);
+    builder.add_function(f_name, vec![], Some(f_inferred), &[f_stmt], Span::EMPTY);
+    let g_success = builder.type_name(pool.intern_str("int"), false, Span::EMPTY);
+    let g_inferred = builder.type_error_union(&[], g_success, true, Span::EMPTY);
+    builder.add_function(g_name, vec![], Some(g_inferred), &[], Span::EMPTY);
+    let call_f = builder.call(f_name, &[], Span::EMPTY);
+    let caller_stmt = builder.unary(InstTag::ExprStmt, call_f, Span::EMPTY);
+    builder.add_function(caller_name, vec![], None, &[caller_stmt], Span::EMPTY);
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        std::path::Path::new("test.ryo"),
+        &mut context,
+    );
+    let f = sema.declaration_ids.functions[0];
+    let g = sema.declaration_ids.functions[1];
+    let caller = sema.declaration_ids.functions[2];
+    sema.resolve_signatures();
+    sema.units_mut().get_mut(f).initialize_inference();
+    sema.units_mut().get_mut(g).initialize_inference();
+    sema.units_mut()
+        .get_mut(f)
+        .inference_mut()
+        .family_dependencies
+        .push(ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: second,
+            members: vec![b],
+        });
+    sema.units_mut().get_mut(f).inference_mut().members.push(b);
+    sema.units_mut()
+        .get_mut(f)
+        .inference_mut()
+        .dependencies
+        .push(g);
+    sema.units_mut()
+        .get_mut(g)
+        .inference_mut()
+        .family_dependencies
+        .push(ryo_core::types::ErrorFamilyDependency {
+            declaration: family,
+            revision: first,
+            members: vec![a],
+        });
+    sema.units_mut().get_mut(g).inference_mut().members.push(a);
+
+    sema.drive();
+
+    assert_eq!(sema.units().get(g).state(), DeclState::Resolved);
+    assert_eq!(sema.units().get(f).state(), DeclState::Failed);
+    assert!(sema.units().get(f).result().is_none());
+    assert!(
+        sema.units()
+            .get(f)
+            .inference()
+            .expect("inference state")
+            .final_union
+            .is_none()
+    );
+    let caller_unit = sema.units().get(caller);
+    assert_eq!(caller_unit.state(), DeclState::Resolved);
+    let recovery = caller_unit.result().expect("dependent recovery TIR");
+    assert!(
+        recovery
+            .instructions
+            .iter()
+            .any(|inst| inst.tag == TirTag::Unreachable),
+        "dependent must retain diagnostic-only recovery TIR"
+    );
+    drop(sema);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.message.contains("conflicting revisions")),
+        "missing finalization failure: {diags:?}"
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|diag| diag.message.contains("scheduler stalled")),
+        "dependent was not released: {diags:?}"
+    );
+}

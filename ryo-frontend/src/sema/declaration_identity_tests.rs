@@ -1129,4 +1129,13 @@ fn same_named_declarations_have_independent_units() {
         sema.units().get(second).signature().return_type,
         sema.pool.str_()
     );
+
+    sema.drive();
+    for (decl, return_type) in [(first, sema.pool.int()), (second, sema.pool.str_())] {
+        let unit = sema.units().get(decl);
+        assert_eq!(unit.state(), DeclState::Resolved);
+        let result = unit.result().expect("resolved declaration result");
+        assert_eq!(result.decl, decl);
+        assert_eq!(result.return_type, return_type);
+    }
 }
