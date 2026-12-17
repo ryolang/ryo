@@ -329,13 +329,27 @@ mod tests {
         let mut sidecar = OwnershipSidecar::default();
         sidecar
             .insert(first, FunctionSidecar::new(name, 2))
-            .unwrap();
+            .expect("keyed cleanup operation must succeed");
         sidecar
             .insert(second, FunctionSidecar::new(name, 3))
-            .unwrap();
+            .expect("keyed cleanup operation must succeed");
 
-        assert_eq!(sidecar.function(first).unwrap().free_on_reassign.len(), 2);
-        assert_eq!(sidecar.function(second).unwrap().free_on_reassign.len(), 3);
+        assert_eq!(
+            sidecar
+                .function(first)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            2
+        );
+        assert_eq!(
+            sidecar
+                .function(second)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            3
+        );
         assert_eq!(sidecar.len(), 2);
     }
 
@@ -347,13 +361,27 @@ mod tests {
         let mut sidecar = OwnershipSidecar::default();
         sidecar
             .insert(first, FunctionSidecar::new(name, 2))
-            .unwrap();
+            .expect("keyed cleanup operation must succeed");
         sidecar
             .insert(second, FunctionSidecar::new(name, 3))
-            .unwrap();
+            .expect("keyed cleanup operation must succeed");
 
-        assert_eq!(sidecar.function(first).unwrap().free_on_reassign.len(), 2);
-        assert_eq!(sidecar.function(second).unwrap().free_on_reassign.len(), 3);
+        assert_eq!(
+            sidecar
+                .function(first)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            2
+        );
+        assert_eq!(
+            sidecar
+                .function(second)
+                .expect("keyed cleanup operation must succeed")
+                .free_on_reassign
+                .len(),
+            3
+        );
         assert_eq!(sidecar.len(), 2);
     }
 }

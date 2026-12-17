@@ -689,7 +689,10 @@ fn same_named_move_params_release_each_parameter_by_index() {
     assert_eq!(param_indices, vec![0, 1]);
     assert_eq!(tirs[0].params[0].mode, ParamMode::Move);
     assert_eq!(tirs[0].params[1].mode, ParamMode::Move);
-    let drops = &sidecar.function(tirs[0].decl).unwrap().drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     for index in [0, 1] {
         assert_eq!(
             drops
@@ -725,7 +728,10 @@ fn same_named_move_and_inout_params_distinguish_cleanup_and_escape() {
     assert_eq!(param_indices, vec![0, 1]);
     assert_eq!(tirs[0].params[0].mode, ParamMode::Move);
     assert_eq!(tirs[0].params[1].mode, ParamMode::Inout);
-    let drops = &sidecar.function(tirs[0].decl).unwrap().drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert_eq!(
         drops
             .iter()
@@ -756,7 +762,10 @@ fn duplicate_named_inout_params_do_not_mix_reseat_drops() {
         "diagnostics: {diags:?}"
     );
     let flow = ryo_core::flow::Flow::build(&tirs[0], pool);
-    let drops = &sidecar.function(tirs[0].decl).unwrap().drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert_eq!(
         drops
             .iter()

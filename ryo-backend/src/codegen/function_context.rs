@@ -319,8 +319,8 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// driver: pre-created Cranelift region blocks, with empty
     /// single-predecessor Goto chains coalesced,
     /// walked in DFS order from the entry, with per-step evaluation and
-    /// terminator handlers. Positional with the sidecar entry (both
-    /// are built once per pipeline run, right after sema).
+    /// terminator handlers. The corresponding cleanup artifact is selected
+    /// by `Tir::decl`, not vector position.
     pub(super) flow: &'a ryo_core::flow::Flow,
     /// Module-level cache for compiler-generated guard messages;
     /// see `Codegen::guard_msg_data`.

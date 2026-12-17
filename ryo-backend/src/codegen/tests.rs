@@ -528,10 +528,13 @@ fn backend_rejects_unresolved_cleanup_before_emission() {
     let (tirs, flows, context, mut cleanup) =
         analyze("fn main():\n\ts = \"x\" + \"y\"\n\tprint(s)\n");
     let pool = context.pool();
-    cleanup.function_mut(tirs[0].decl).unwrap().drops[0].position =
-        ryo_core::flow::DropPosition::BlockStart {
-            block: ryo_core::flow::BlockId(u32::MAX),
-        };
+    cleanup
+        .function_mut(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops[0]
+        .position = ryo_core::flow::DropPosition::BlockStart {
+        block: ryo_core::flow::BlockId(u32::MAX),
+    };
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
         .compile(&tirs, &flows, pool, &cleanup, false)
@@ -548,12 +551,24 @@ fn flow_inspection_uses_stable_arenas_and_resolved_storage() {
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let first = flows[0]
-        .dump(&tirs[0], cleanup.function(tirs[0].decl).unwrap(), pool)
+        .dump(
+            &tirs[0],
+            cleanup
+                .function(tirs[0].decl)
+                .expect("function cleanup artifact"),
+            pool,
+        )
         .expect("dump");
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let second = flows[0]
-        .dump(&tirs[0], cleanup.function(tirs[0].decl).unwrap(), pool)
+        .dump(
+            &tirs[0],
+            cleanup
+                .function(tirs[0].decl)
+                .expect("function cleanup artifact"),
+            pool,
+        )
         .expect("dump");
     assert_eq!(first, second);
     assert!(first.contains("place") && first.contains("release") && first.contains("Resolved"));
@@ -576,7 +591,10 @@ fn backend_rejects_incomplete_and_skipped_validation() {
             ..Default::default()
         },
     ] {
-        cleanup.function_mut(tirs[0].decl).unwrap().validation = Some(summary);
+        cleanup
+            .function_mut(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .validation = Some(summary);
         let mut codegen = Codegen::new_jit().expect("JIT");
         assert!(
             codegen
@@ -590,11 +608,13 @@ fn backend_rejects_incomplete_and_skipped_validation() {
 fn backend_rejects_validation_mutated_after_publication() {
     let (tirs, flows, context, mut cleanup) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
-    cleanup.function_mut(tirs[0].decl).unwrap().validation =
-        Some(ryo_core::ownership::ValidationSummary {
-            required_checks_ran: true,
-            ..Default::default()
-        });
+    cleanup
+        .function_mut(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .validation = Some(ryo_core::ownership::ValidationSummary {
+        required_checks_ran: true,
+        ..Default::default()
+    });
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
         .compile(&tirs, &flows, pool, &cleanup, false)

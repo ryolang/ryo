@@ -1632,7 +1632,10 @@ fn break_releases_reassigned_inner_shadow_without_touching_outer() {
         .find(|(_, inst)| inst.tag == TirTag::Break)
         .map(|(index, _)| TirRef::from_raw(index as u32))
         .expect("break");
-    let drops = &sidecar.function(tirs[0].decl).unwrap().drops;
+    let drops = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         drops.iter().any(|drop| {
             drop.target == inner_assignment.value

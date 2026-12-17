@@ -537,7 +537,10 @@ fn return_epilogue_ignores_loop_local_declared_after_return() {
         .find(|&s| tir.inst(s).tag == ryo_core::tir::TirTag::VarDecl)
         .map(|s| tir.var_decl_view(s).initializer)
         .expect("var_decl for k");
-    let schedule = &sidecar.function(tirs[f_idx].decl).unwrap().drops;
+    let schedule = &sidecar
+        .function(tirs[f_idx].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         !schedule
             .iter()
@@ -701,7 +704,10 @@ fn last_use_in_loop_condition_comparison_anchors_after_loop() {
         frees_for_s.len(),
         1,
         "exactly one Free for s's owner; got: {:?}",
-        sidecar.function(tirs[0].decl).unwrap().drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
     assert_eq!(
         frees_for_s[0].position.anchor_inst().unwrap(),
@@ -752,7 +758,10 @@ fn last_use_in_inline_assert_counts_as_use() {
     // also parked at the desugared if — a cached-fallback Free of the
     // (possibly already displaced) buffer could double-free; the
     // sibling's redirect frees the slot's path-correct content.
-    let schedule = &sidecar.function(tirs[0].decl).unwrap().drops;
+    let schedule = &sidecar
+        .function(tirs[0].decl)
+        .expect("function cleanup artifact")
+        .drops;
     assert!(
         schedule.iter().all(|fp| fp.target != s_init),
         "s's owner must be covered by the sibling same-binding Free; got: {schedule:?}"
@@ -803,7 +812,10 @@ fn cond_temp_free_anchors_after_if() {
         frees.len(),
         1,
         "exactly one Free for the cond temp; got: {:?}",
-        sidecar.function(tirs[0].decl).unwrap().drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
     assert_eq!(
         frees[0].position.anchor_inst().unwrap(),
@@ -848,6 +860,9 @@ fn compound_assign_rhs_method_call_counts_as_use() {
         frees_for_t.len(),
         1,
         "exactly one Free for t's owner; got: {:?}",
-        sidecar.function(tirs[0].decl).unwrap().drops
+        sidecar
+            .function(tirs[0].decl)
+            .expect("function cleanup artifact")
+            .drops
     );
 }

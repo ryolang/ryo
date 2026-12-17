@@ -506,9 +506,9 @@ impl From<String> for OwnershipError {
 /// Validate move safety for every function body. Emits diagnostics
 /// into `sink`. Returns an [`OwnershipSidecar`] that codegen consults
 /// to decide where to emit `ryo_str_free` calls. The TIR itself is
-/// never mutated. The sidecar is positional with `tirs`: entry `i`
-/// belongs to `tirs[i]`. `flows` is the canonical Flow IR per body, built
-/// once per pipeline run right after sema and shared with codegen.
+/// never mutated. Each sidecar entry is keyed by its TIR declaration ID.
+/// `flows` is the canonical Flow IR per body, built once per pipeline run
+/// right after sema and shared with codegen.
 ///
 /// Warnings (W0001/W0003/W0004) are buffered and flushed only if the
 /// whole unit compiles without errors — an error that fired anywhere,
