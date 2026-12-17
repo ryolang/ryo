@@ -687,7 +687,7 @@ fn p5_view_read_inside_if_arm_anchors_free_at_if_exit() {
         &pool,
         &mut sink,
     );
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sink.is_empty(),
         "expected no diagnostics; got: {:?}",

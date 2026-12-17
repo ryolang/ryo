@@ -295,7 +295,7 @@ fn three_arm_if_with_conditional_move_and_loop_rebind() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
 
     // (a) Assert no duplicate (anchor, target) pairs in the schedule —
     // the structural successor of the old BranchId-collision check.
@@ -685,7 +685,7 @@ fn dead_store_warns_for_params_and_views_without_freeing_borrows() {
         .map(|i| TirRef::from_raw(i as u32))
         .find(|&r| tirs[0].inst(r).tag == TirTag::Slice)
         .expect("view-producing slice");
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         sidecar.drops.iter().all(|d| {
             d.target != TirRef::param(1) && d.target != TirRef::param(2) && d.target != view

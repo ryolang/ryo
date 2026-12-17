@@ -88,7 +88,7 @@ fn free_schedule_is_deterministic() {
             &pool,
             &mut sink,
         );
-        let sc = take_function_sidecar(&mut sidecar, 0);
+        let sc = take_function_sidecar(&mut sidecar, tir.decl);
         sc.drops
             .iter()
             .map(|fp| (fp.position.anchor_inst().unwrap().raw(), fp.target.raw()))

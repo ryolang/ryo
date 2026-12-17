@@ -1269,7 +1269,7 @@ fn view_in_loop_body_converges() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sink.is_empty(),
         "expected no diagnostics (no spurious SourceProjected)"

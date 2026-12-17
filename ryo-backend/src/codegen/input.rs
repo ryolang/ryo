@@ -70,17 +70,20 @@ pub(super) fn require_backend_input<'a>(
     sidecar: &'a ryo_core::ownership::OwnershipSidecar,
     pool: &'a ryo_core::types::InternPool,
 ) -> Result<CheckedInputs<'a>, String> {
-    if tirs.len() != flows.len() || tirs.len() != sidecar.functions.len() {
+    if tirs.len() != flows.len() {
         return Err("backend requires one Flow and cleanup artifact per body".into());
     }
     if !no_unreachable_in(tirs) {
         return Err("backend requires typed bodies without error placeholders".into());
     }
     let mut declarations = std::collections::HashSet::with_capacity(tirs.len());
-    for ((tir, flow), cleanup) in tirs.iter().zip(flows).zip(&sidecar.functions) {
+    for (tir, flow) in tirs.iter().zip(flows) {
         if !declarations.insert(tir.decl) {
             return Err(format!("duplicate declaration identity for {:?}", tir.decl));
         }
+        let cleanup = sidecar
+            .function(tir.decl)
+            .ok_or_else(|| format!("missing cleanup artifact for {:?}", tir.decl))?;
         tir.require_layout(pool)?;
         flow.require_layout(pool)?;
         tir.require_bindings()
@@ -125,6 +128,9 @@ pub(super) fn require_backend_input<'a>(
             return Err("backend rejects skipped or incomplete cleanup validation".into());
         }
     }
+    if tirs.len() != sidecar.len() {
+        return Err("backend requires one Flow and cleanup artifact per body".into());
+    }
     Ok(CheckedInputs {
         tirs,
         flows,
@@ -145,7 +151,10 @@ impl<'a> CheckedInputs<'a> {
     pub(super) fn prepare_body(&self, index: usize) -> Result<BackendReadyBody<'a>, String> {
         let tir = &self.tirs[index];
         let flow = &self.flows[index];
-        let cleanup = &self.sidecar.functions[index];
+        let cleanup = self
+            .sidecar
+            .function(tir.decl)
+            .ok_or_else(|| format!("missing cleanup artifact for {:?}", tir.decl))?;
         let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(tir, flow, cleanup, self.pool)?;
         Ok(BackendReadyBody {
             tir,

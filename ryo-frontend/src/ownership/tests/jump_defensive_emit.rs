@@ -81,7 +81,7 @@ fn break_loop_before_concat_loop_schedule_shape() {
         .map(|d| tir.var_decl_view(d).initializer)
         .find(|&i| tir.inst(i).tag == TirTag::StrConst)
         .expect("\"x\" const");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !sc.drops
             .iter()
@@ -164,7 +164,7 @@ fn break_gate_uses_cfg_dominance_not_textual_order() {
         .iter()
         .find(|&s| tir.inst(s).tag == TirTag::Break)
         .expect("break in loop");
-    let sc = take_function_sidecar(&mut sidecar, 0);
+    let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
         !sc.drops
             .iter()
@@ -242,7 +242,7 @@ fn break_defensive_emit_match_result_resolves_to_join() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         !sidecar
             .drops
@@ -309,7 +309,7 @@ fn break_defensive_emit_covers_consumerless_match_result() {
         &pool,
         &mut sink,
     );
-    let sidecar = take_function_sidecar(&mut sidecar, 0);
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     let frees: Vec<_> = sidecar.drops.iter().filter(|d| d.target == m).collect();
     assert_eq!(
         frees.len(),

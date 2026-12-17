@@ -256,12 +256,29 @@ fn declaration_errors_use_compatibility_names() {
 }
 
 #[test]
+fn backend_selects_cleanup_by_declaration_after_reorder() {
+    let (mut tirs, mut flows, context, sidecar) = analyze(
+        "fn helper():\n\tvalue = \"heap value that requires cleanup\" + \"!\"\n\nfn main():\n\thelper()\n",
+    );
+    tirs.reverse();
+    flows.reverse();
+
+    let checked = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .expect("reordering complete bodies must not misassociate cleanup");
+    let body = checked
+        .prepare_body(0)
+        .expect("the reversed first body must remain valid");
+    let (tir, _, cleanup, _) = body.into_parts();
+    assert_eq!(cleanup.name, tir.name);
+    assert_eq!(tir.decl, tirs[0].decl);
+}
+
+#[test]
 fn backend_rejects_duplicate_declaration_ids() {
-    let (tirs, flows, context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let (tirs, flows, context, sidecar) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
     let tirs = vec![tirs[0].clone(), tirs[0].clone()];
     let flows = vec![flows[0].clone(), flows[0].clone()];
-    sidecar.functions = vec![sidecar.functions[0].clone(), sidecar.functions[0].clone()];
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
@@ -493,9 +510,10 @@ fn backend_rejects_unresolved_cleanup_before_emission() {
     let (tirs, flows, context, mut cleanup) =
         analyze("fn main():\n\ts = \"x\" + \"y\"\n\tprint(s)\n");
     let pool = context.pool();
-    cleanup.functions[0].drops[0].position = ryo_core::flow::DropPosition::BlockStart {
-        block: ryo_core::flow::BlockId(u32::MAX),
-    };
+    cleanup.function_mut(tirs[0].decl).unwrap().drops[0].position =
+        ryo_core::flow::DropPosition::BlockStart {
+            block: ryo_core::flow::BlockId(u32::MAX),
+        };
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
         .compile(&tirs, &flows, pool, &cleanup, false)
@@ -512,12 +530,12 @@ fn flow_inspection_uses_stable_arenas_and_resolved_storage() {
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let first = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], pool)
+        .dump(&tirs[0], cleanup.function(tirs[0].decl).unwrap(), pool)
         .expect("dump");
     let (tirs, flows, context, cleanup) = analyze(src);
     let pool = context.pool();
     let second = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], pool)
+        .dump(&tirs[0], cleanup.function(tirs[0].decl).unwrap(), pool)
         .expect("dump");
     assert_eq!(first, second);
     assert!(first.contains("place") && first.contains("release") && first.contains("Resolved"));
@@ -540,7 +558,7 @@ fn backend_rejects_incomplete_and_skipped_validation() {
             ..Default::default()
         },
     ] {
-        cleanup.functions[0].validation = Some(summary);
+        cleanup.function_mut(tirs[0].decl).unwrap().validation = Some(summary);
         let mut codegen = Codegen::new_jit().expect("JIT");
         assert!(
             codegen
@@ -554,10 +572,11 @@ fn backend_rejects_incomplete_and_skipped_validation() {
 fn backend_rejects_validation_mutated_after_publication() {
     let (tirs, flows, context, mut cleanup) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
-    cleanup.functions[0].validation = Some(ryo_core::ownership::ValidationSummary {
-        required_checks_ran: true,
-        ..Default::default()
-    });
+    cleanup.function_mut(tirs[0].decl).unwrap().validation =
+        Some(ryo_core::ownership::ValidationSummary {
+            required_checks_ran: true,
+            ..Default::default()
+        });
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
         .compile(&tirs, &flows, pool, &cleanup, false)

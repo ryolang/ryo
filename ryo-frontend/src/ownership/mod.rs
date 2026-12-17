@@ -592,7 +592,7 @@ fn try_check_with_optimizations(
             optional_optimizations,
             loop_height_cap_override.clone(),
         )?;
-        sidecar.functions.push(func_sidecar);
+        sidecar.insert(tir.decl, func_sidecar)?;
     }
     if !sink.has_errors() {
         for d in warnings.into_diags() {

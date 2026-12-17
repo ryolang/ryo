@@ -32,8 +32,8 @@ fn move_struct_classified() {
 #[test]
 fn struct_holding_str_freed_after_last_use() {
     let src = "struct Person:\n\tname: str\n\nfn main():\n\tp = Person{name=\"alice\"}\n\tx = 1\n";
-    let (_diags, mut sidecar, _tirs, _pool) = check_src_full(src);
-    let f = take_function_sidecar(&mut sidecar, 0);
+    let (_diags, mut sidecar, tirs, _pool) = check_src_full(src);
+    let f = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(!f.drops.is_empty(), "struct with str field must be freed");
 }
 
@@ -87,9 +87,9 @@ fn whole_struct_move_consumes() {
 #[test]
 fn str_field_reassign_frees_old_value() {
     let src = "struct Person:\n\tname: str\n\nfn main():\n\tmut p = Person{name=\"alice\"}\n\tp.name = \"bob\"\n";
-    let (diags, mut sidecar, _tirs, _pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, _pool) = check_src_full(src);
     assert!(diags.is_empty(), "got {:?}", diags);
-    let f = take_function_sidecar(&mut sidecar, 0);
+    let f = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(f.field_free_on_reassign.iter().any(|e| e.is_some()));
 }
 

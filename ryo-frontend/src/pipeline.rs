@@ -1417,7 +1417,11 @@ mod tests {
         assert!(error.contains("source without errors"), "{error}");
         #[cfg(debug_assertions)]
         assert_eq!(
-            analyzed.cleanup().functions[0].validation_outcome(),
+            analyzed
+                .cleanup()
+                .function(analyzed.tirs()[0].decl)
+                .unwrap()
+                .validation_outcome(),
             ryo_core::ownership::ValidationOutcome::Skipped
         );
     }
@@ -1639,9 +1643,18 @@ mod tests {
             body_with_decl(&context, &mut pool, declarations[0]),
             body_with_decl(&context, &mut pool, declarations[0]),
         ];
-        let analyzed = BuiltProgram::build(tirs, &pool)
-            .analyze(&pool, &mut DiagSink::new())
-            .expect("compatible artifacts");
+        let built = BuiltProgram::build(tirs, &pool);
+        let cleanup = crate::ownership::check(
+            &built.tirs[..1],
+            &built.flows[..1],
+            &pool,
+            &mut DiagSink::new(),
+        );
+        let analyzed = CleanupProgram {
+            built,
+            cleanup,
+            source_clean: true,
+        };
 
         let error = analyzed
             .require_backend_transition_with_pool(&context, &pool)
