@@ -78,7 +78,11 @@ flowchart TD
     H --> I[JIT execution or AOT object and linking]
 ```
 
-`CompilationContext` owns the source database and the sole declaration table. Each `SourceId`
+`CompilationContext` owns the source database, the sole declaration table, and the `InternPool`
+used by executable compilation. Scoped source/pool and declaration/pool borrows keep phase
+access disjoint. High-level Sema and backend preparation accept only the context, not an
+independently supplied pool. Source revisions retain the same pool and historical types.
+Each `SourceId`
 identifies one immutable source revision in one context; `get` resolves retained revisions,
 while `require_current` rejects stale input. Source text and display paths are independent,
 and wrong-context handles are rejected even when their local revision indices match.
@@ -227,8 +231,8 @@ declarations, direct calls, recursion metadata, and tail-call metadata are keyed
 Only the selected hosted entry retains the exported `main` symbol and ABI. Every other function
 symbol is `__ryo_fn_<declaration-index>_<name>`: deterministic within the compilation and
 independent of the process-local context number. Compatibility names remain diagnostic labels
-and entry-point lookup inputs. The nominal-identity slice of I-284 is complete; remaining work covers
-compilation-owned semantic-type storage and future module tables.
+and entry-point lookup inputs. Compilation-owned source, declaration, binding, nominal, and
+semantic-type identities are complete. Future module and input partitioning remains I-299 work.
 
 Declared Flow places carry their `BindingId`, but `PlaceId` remains distinct storage identity for
 temporaries, views, match results, and bindings. Flow publishes a dense `BindingId -> PlaceId` lookup
@@ -258,7 +262,7 @@ but final return validation uses this Flow fact rather than another TIR traversa
 Cleanup records its Flow identity. Backend preparation checks these associations in every build
 and resolves every TIR body and direct user-call ID through the context's declaration table.
 Each declaration must match its compatibility name by resolved text. Producer-bound TIR and every
-Flow must match the supplied pool's layout context, and every body span must carry the same
+Flow must match the context-owned pool's layout context, and every body span must carry the same
 source revision as its declaration. Source-backed declarations must refer to a current source
 revision; source-less synthetic declarations have no revision currency to check. Every type reachable
 from TIR return types, parameters, bindings, instructions, and nested layouts receives the same
@@ -276,9 +280,10 @@ compatibility. Published artifacts expose immutable references. Content stamps a
 edits to cloned TIR, Flow, and cleanup arenas, including declaration-only changes. Rebuild an
 artifact and its analyses after a representation change.
 
-`CleanupProgram::require_backend_transition` returns a `BackendReady` handle that borrows the
-program, compilation context, and intern pool through emission. Drivers consume artifacts through
-that handle, so source replacement or pool substitution cannot occur after validation. Direct
+`CleanupProgram::require_backend_transition` accepts only the compilation context and returns a
+`BackendReady` handle that borrows the program and context through emission. The handle resolves
+its pool through that same shared borrow, so source replacement or pool mutation cannot occur
+after validation. Direct
 callers that rely on these declaration guarantees must retain the handle the same way; codegen
 does not independently establish declaration identity for arbitrary raw artifacts. Low-level
 backend tests intentionally call `Codegen::compile` with raw artifacts to test mechanical emission,
@@ -807,6 +812,29 @@ Steps 8–13 extend that architecture for future features.
 Symbolic types and explicit effect/cleanup boundaries must remain possible during the earlier steps.
 Step 6 validates existing runtime calls. Step 12 extends that boundary to general FFI
 and optional native modules. Feature sequencing remains owned by the roadmap.
+
+### Current issue dependencies
+
+The remaining structural work uses small PRs in this dependency order:
+
+1. Compilation-owned source, declaration, binding, nominal, and semantic-type identities are complete.
+2. Address I-299's representation boundaries: partition compilation inputs, key immutable
+   artifacts by `DeclId`, and separate signature/type registration from read-mostly body
+   analysis. Parallel execution is a later consumer of these boundaries, not a requirement
+   of the migration.
+3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
+4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
+   where the executable representation makes them unnecessary.
+5. Unify builtin specifications and shared call checking in I-296 before ownership separation;
+   the same catalog feeds typed runtime identities in I-289.
+6. Separate ownership and cleanup in I-287, including conditional moves and replacements in I-294.
+7. Separate semantic types from target layout and ABI in I-293 and I-289.
+8. Carry an explicit entry `DeclId` under I-295 and add core-owned backend fixtures and
+   structured backend diagnostics under I-302 during backend migration.
+9. Introduce execution and task contexts in I-290 and I-201.
+
+I-300 belongs to the future symbolic-analysis phase. I-301 follows verified self-contained
+Flow. I-303 remains deferred performance work rather than a prerequisite for these contracts.
 
 Do not remove an unsupported-feature diagnostic until its protected operation works.
 A payload result must receive a controlled diagnostic until transfer and destruction are correct.

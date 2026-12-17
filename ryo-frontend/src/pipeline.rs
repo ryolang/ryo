@@ -33,18 +33,22 @@ pub struct CleanupProgram {
 /// Validated artifacts and the inputs they must retain through backend emission.
 ///
 /// ```compile_fail
-/// use ryo_core::compilation::CompilationContext;
-/// use ryo_core::source::SourceId;
-/// use ryo_core::types::InternPool;
+/// use ryo_core::{compilation::CompilationContext, source::SourceId};
 /// use ryo_frontend::pipeline::CleanupProgram;
 ///
-/// fn replace_before_emission(
-///     program: &CleanupProgram,
-///     context: &mut CompilationContext,
-///     pool: &InternPool,
-/// ) {
-///     let ready = program.require_backend_transition(context, pool).unwrap();
+/// fn replace_before_emission(program: &CleanupProgram, context: &mut CompilationContext) {
+///     let ready = program.require_backend_transition(context).unwrap();
 ///     context.replace_source(SourceId::NONE, String::new());
+///     let _ = ready.tirs();
+/// }
+/// ```
+/// The pool cannot be mutated either:
+/// ```compile_fail
+/// use ryo_core::compilation::CompilationContext;
+/// use ryo_frontend::pipeline::CleanupProgram;
+/// fn mutate_pool_before_emission(program: &CleanupProgram, context: &mut CompilationContext) {
+///     let ready = program.require_backend_transition(context).unwrap();
+///     context.pool_mut().intern_str("blocked");
 ///     let _ = ready.tirs();
 /// }
 /// ```
@@ -52,8 +56,9 @@ pub struct CleanupProgram {
 #[derive(Debug)]
 pub struct BackendReady<'a> {
     program: &'a CleanupProgram,
-    _context: &'a ryo_core::compilation::CompilationContext,
-    pool: &'a InternPool,
+    context: &'a ryo_core::compilation::CompilationContext,
+    #[cfg(test)]
+    synthetic_pool: Option<&'a InternPool>,
 }
 
 impl BackendReady<'_> {
@@ -70,7 +75,11 @@ impl BackendReady<'_> {
     }
 
     pub fn pool(&self) -> &InternPool {
-        self.pool
+        #[cfg(test)]
+        if let Some(pool) = self.synthetic_pool {
+            return pool;
+        }
+        self.context.pool()
     }
 }
 
@@ -365,8 +374,35 @@ impl CleanupProgram {
     pub fn require_backend_transition<'a>(
         &'a self,
         context: &'a ryo_core::compilation::CompilationContext,
+    ) -> Result<BackendReady<'a>, String> {
+        self.validate_backend_transition(context, context.pool())?;
+        Ok(BackendReady {
+            program: self,
+            context,
+            #[cfg(test)]
+            synthetic_pool: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn require_backend_transition_with_pool<'a>(
+        &'a self,
+        context: &'a ryo_core::compilation::CompilationContext,
         pool: &'a InternPool,
     ) -> Result<BackendReady<'a>, String> {
+        self.validate_backend_transition(context, pool)?;
+        Ok(BackendReady {
+            program: self,
+            context,
+            synthetic_pool: Some(pool),
+        })
+    }
+
+    fn validate_backend_transition(
+        &self,
+        context: &ryo_core::compilation::CompilationContext,
+        pool: &InternPool,
+    ) -> Result<(), String> {
         if !self.source_clean {
             return Err("backend preparation requires source without errors".into());
         }
@@ -422,11 +458,7 @@ impl CleanupProgram {
                 }
             }
         }
-        Ok(BackendReady {
-            program: self,
-            _context: context,
-            pool,
-        })
+        Ok(())
     }
 }
 
@@ -562,6 +594,8 @@ mod tests {
             });
         }
         context
+            .semantic_parts()
+            .1
             .register_declarations(&uir, pool)
             .unwrap()
             .ids
@@ -1183,7 +1217,7 @@ mod tests {
         let analyzed = cleanup_program(tir, &pool);
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("provisional inferred unions must not reach ABI lowering");
         assert!(error.contains("inference-only error union"), "{error}");
     }
@@ -1210,7 +1244,7 @@ mod tests {
             "missing return: function 'f' expects 'int' but can reach the end of its body without returning"
         );
         let error = analyzed
-            .require_backend_transition(&CompilationContext::new(), &pool)
+            .require_backend_transition_with_pool(&CompilationContext::new(), &pool)
             .expect_err("the new diagnostic must block backend publication");
         assert!(error.contains("source without errors"), "{error}");
 
@@ -1378,7 +1412,7 @@ mod tests {
             .expect("compatible artifacts");
         assert_eq!(analyzed.tirs().len(), 1);
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("source errors must block backend preparation");
         assert!(error.contains("source without errors"), "{error}");
         #[cfg(debug_assertions)]
@@ -1399,7 +1433,7 @@ mod tests {
         other_pool.intern_str("print");
 
         let error = analyzed
-            .require_backend_transition(&context, &other_pool)
+            .require_backend_transition_with_pool(&context, &other_pool)
             .expect_err("Flow must not accept another intern pool");
         assert!(error.contains("type and layout context"), "{error}");
     }
@@ -1444,7 +1478,7 @@ mod tests {
         ] {
             let analyzed = cleanup_program(tir, &pool);
             let error = analyzed
-                .require_backend_transition(&context, &pool)
+                .require_backend_transition_with_pool(&context, &pool)
                 .expect_err(label);
             assert!(error.contains("declaration"), "{label}: {error}");
         }
@@ -1463,11 +1497,17 @@ mod tests {
             span: ryo_core::span::Span::EMPTY,
         });
         let sourceless = context
+            .semantic_parts()
+            .1
             .register_declarations(&sourceless_uir, &pool)
             .unwrap()
             .functions[0];
         let accepted = cleanup_program(body_with_decl(&context, &mut pool, sourceless), &pool);
-        assert!(accepted.require_backend_transition(&context, &pool).is_ok());
+        assert!(
+            accepted
+                .require_backend_transition_with_pool(&context, &pool)
+                .is_ok()
+        );
 
         let source = context.register_source(std::path::PathBuf::from("main.ryo"), "source".into());
         let mut sourced_body = body_with_decl(&context, &mut pool, sourceless);
@@ -1475,7 +1515,7 @@ mod tests {
         let rejected = cleanup_program(sourced_body, &pool);
         assert!(
             rejected
-                .require_backend_transition(&context, &pool)
+                .require_backend_transition_with_pool(&context, &pool)
                 .expect_err("a source-less declaration must not accept a sourced body")
                 .contains("source revision")
         );
@@ -1486,7 +1526,7 @@ mod tests {
         let rejected = cleanup_program(sourceless_body, &pool);
         assert!(
             rejected
-                .require_backend_transition(&context, &pool)
+                .require_backend_transition_with_pool(&context, &pool)
                 .expect_err("a sourced declaration must not accept a source-less body")
                 .contains("source revision")
         );
@@ -1499,9 +1539,17 @@ mod tests {
         let local = register_main(&mut context, &mut pool);
 
         let direct = cleanup_program(body_with_call(&context, &mut pool, local, local), &pool);
-        assert!(direct.require_backend_transition(&context, &pool).is_ok());
+        assert!(
+            direct
+                .require_backend_transition_with_pool(&context, &pool)
+                .is_ok()
+        );
         let builtin = cleanup_program(body_with_builtin(&context, &mut pool, local), &pool);
-        assert!(builtin.require_backend_transition(&context, &pool).is_ok());
+        assert!(
+            builtin
+                .require_backend_transition_with_pool(&context, &pool)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1525,6 +1573,8 @@ mod tests {
         });
         assert_eq!(
             context
+                .semantic_parts()
+                .1
                 .register_declarations(&second_uir, &second_pool)
                 .expect("identical name text must register")
                 .functions,
@@ -1535,7 +1585,7 @@ mod tests {
 
         assert!(
             analyzed
-                .require_backend_transition(&context, &second_pool)
+                .require_backend_transition_with_pool(&context, &second_pool)
                 .is_ok()
         );
     }
@@ -1557,7 +1607,7 @@ mod tests {
             .expect("compatible artifacts");
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("every direct callee needs a body in the backend batch");
         assert!(error.contains("backend batch"), "{error}");
     }
@@ -1576,7 +1626,7 @@ mod tests {
             .expect("compatible artifacts");
 
         let _ready = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect("declaration identity, not source spelling, disambiguates backend bodies");
     }
 
@@ -1594,7 +1644,7 @@ mod tests {
             .expect("compatible artifacts");
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("one declaration identity cannot have two backend bodies");
         assert!(error.contains("duplicate backend declaration"), "{error}");
     }
@@ -1611,7 +1661,7 @@ mod tests {
             .unwrap();
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("old-revision artifacts must not be executable");
         assert!(error.contains("declaration"), "{error}");
     }
@@ -1634,6 +1684,8 @@ mod tests {
             span: ryo_core::span::Span::in_source(new_source, 0, 4),
         });
         let new_decl = context
+            .semantic_parts()
+            .1
             .register_declarations(&new_uir, &pool)
             .unwrap()
             .functions[0];
@@ -1642,7 +1694,7 @@ mod tests {
         let analyzed = cleanup_program(stale_body, &pool);
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("a current declaration must not validate an old body");
         assert!(error.contains("source revision"), "{error}");
     }
@@ -1733,7 +1785,7 @@ mod tests {
             &pool,
         );
         assert!(
-            body.require_backend_transition(&context, &pool)
+            body.require_backend_transition_with_pool(&context, &pool)
                 .expect_err("body name must match its declaration")
                 .contains("declaration")
         );
@@ -1742,7 +1794,7 @@ mod tests {
             &pool,
         );
         assert!(
-            call.require_backend_transition(&context, &pool)
+            call.require_backend_transition_with_pool(&context, &pool)
                 .expect_err("call name must match its declaration")
                 .contains("declaration")
         );
@@ -1768,7 +1820,7 @@ mod tests {
             .expect("compatible artifacts");
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("direct calls must not resolve to a different runtime target");
         assert!(error.contains("runtime dispatch"), "{error}");
     }
@@ -1785,7 +1837,7 @@ mod tests {
                 &pool,
             );
             let error = analyzed
-                .require_backend_transition(&context, &pool)
+                .require_backend_transition_with_pool(&context, &pool)
                 .expect_err("source-only builtins have no direct runtime target");
             assert!(error.contains("runtime callee"), "{name}: {error}");
         }
@@ -1802,7 +1854,7 @@ mod tests {
         );
 
         let error = analyzed
-            .require_backend_transition(&context, &pool)
+            .require_backend_transition_with_pool(&context, &pool)
             .expect_err("a user function is not a declaration-free runtime callee");
         assert!(error.contains("declaration"), "{error}");
     }

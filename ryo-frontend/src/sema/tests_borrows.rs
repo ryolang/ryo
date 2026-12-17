@@ -240,8 +240,9 @@ fn str_push_valid_still_ok() {
 #[test]
 fn inout_arguments_use_each_shadows_resolved_binding_id() {
     let src = "fn bump(inout value: int):\n\tvalue += 1\n\nfn main():\n\tmut value = 1\n\tif true:\n\t\tmut value = 2\n\t\tbump(&value)\n\tbump(&value)\n";
-    let (tirs, pool) = run(src).unwrap();
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).unwrap();
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let declarations = (1..main.instructions.len())
         .filter_map(|index| {
             let reference = TirRef::from_raw(index as u32);

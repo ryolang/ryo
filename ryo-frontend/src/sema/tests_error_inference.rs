@@ -67,16 +67,17 @@ fn choose(which: int) -> !str:
 		return B
 	return "ok"
 "#;
-    let (tirs, pool) = run(src).expect("direct errors should infer");
-    let return_type = assert_final_type(&tirs, &pool, "choose", "(A | B)!str");
+    let (tirs, context) = run(src).expect("direct errors should infer");
+    let pool = context.pool();
+    let return_type = assert_final_type(&tirs, pool, "choose", "(A | B)!str");
     assert_eq!(
         pool.error_set_view(pool.error_union_view(return_type).error_set)
             .members
             .len(),
         2
     );
-    assert_coercions_patched(&tirs, &pool, "choose");
-    assert_no_placeholders(&tirs, &pool);
+    assert_coercions_patched(&tirs, pool, "choose");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -88,10 +89,11 @@ fn concrete() -> (A | B)!str:
 fn inferred() -> !str:
 	return concrete()
 "#;
-    let (tirs, pool) = run(src).expect("returned union should infer");
-    assert_final_type(&tirs, &pool, "inferred", "(A | B)!str");
-    assert_coercions_patched(&tirs, &pool, "inferred");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("returned union should infer");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "inferred", "(A | B)!str");
+    assert_coercions_patched(&tirs, pool, "inferred");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -103,11 +105,12 @@ fn outer() -> !str:
 	value = try inner()
 	return value
 "#;
-    let (tirs, pool) = run(src).expect("try should infer its dependency");
-    assert_final_type(&tirs, &pool, "inner", "A!str");
-    assert_final_type(&tirs, &pool, "outer", "A!str");
-    assert_coercions_patched(&tirs, &pool, "outer");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("try should infer its dependency");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "inner", "A!str");
+    assert_final_type(&tirs, pool, "outer", "A!str");
+    assert_coercions_patched(&tirs, pool, "outer");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -118,10 +121,11 @@ fn outer() -> !str:
 fn inner() -> !str:
 	return A
 "#;
-    let (tirs, pool) = run(src).expect("forward inference should resolve");
-    assert_final_type(&tirs, &pool, "outer", "A!str");
-    assert_final_type(&tirs, &pool, "inner", "A!str");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("forward inference should resolve");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "outer", "A!str");
+    assert_final_type(&tirs, pool, "inner", "A!str");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -132,10 +136,11 @@ fn caller() -> A!int:
 fn inner() -> !int:
 	return A
 "#;
-    let (tirs, pool) = run(src).expect("explicit caller should wait for inference");
-    assert_final_type(&tirs, &pool, "caller", "A!int");
-    assert_final_type(&tirs, &pool, "inner", "A!int");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("explicit caller should wait for inference");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "caller", "A!int");
+    assert_final_type(&tirs, pool, "inner", "A!int");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -148,11 +153,12 @@ fn second() -> !str:
 fn third() -> !str:
 	return second()
 "#;
-    let (tirs, pool) = run(src).expect("inference chain should resolve");
+    let (tirs, context) = run(src).expect("inference chain should resolve");
+    let pool = context.pool();
     for name in ["first", "second", "third"] {
-        assert_final_type(&tirs, &pool, name, "A!str");
+        assert_final_type(&tirs, pool, name, "A!str");
     }
-    assert_no_placeholders(&tirs, &pool);
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -169,11 +175,12 @@ fn join(use_left: bool) -> !str:
 		return left()
 	return right()
 "#;
-    let (tirs, pool) = run(src).expect("diamond inference should resolve");
+    let (tirs, context) = run(src).expect("diamond inference should resolve");
+    let pool = context.pool();
     for name in ["leaf", "left", "right", "join"] {
-        assert_final_type(&tirs, &pool, name, "A!str");
+        assert_final_type(&tirs, pool, name, "A!str");
     }
-    assert_no_placeholders(&tirs, &pool);
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -262,16 +269,17 @@ fn body_analysis_never_enters_a_second_declaration() {
         }
     }
 
-    let (tirs, pool) = run(&src).expect("deep inferred chain should resolve iteratively");
+    let (tirs, context) = run(&src).expect("deep inferred chain should resolve iteratively");
+    let pool = context.pool();
     assert_eq!(
         tirs.iter()
             .filter(|tir| pool.str(tir.name).starts_with('f'))
             .count(),
         BODY_COUNT
     );
-    assert_final_type(&tirs, &pool, "f0", "A!int");
-    assert_final_type(&tirs, &pool, "f127", "A!int");
-    assert_no_placeholders(&tirs, &pool);
+    assert_final_type(&tirs, pool, "f0", "A!int");
+    assert_final_type(&tirs, pool, "f127", "A!int");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -289,15 +297,17 @@ fn recurse(n: int) -> A!int:
 		return 0
 	return recurse(n - 1)
 "#;
-    let (tirs, pool) = run(src).expect("explicit-only recursion should remain legal");
-    assert_final_type(&tirs, &pool, "recurse", "A!int");
+    let (tirs, context) = run(src).expect("explicit-only recursion should remain legal");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "recurse", "A!int");
 }
 
 #[test]
 fn empty_inferred_set_has_only_a_constructible_success_alternative() {
     let src = "fn succeed() -> !int:\n\treturn 7\n";
-    let (tirs, pool) = run(src).expect("empty inferred set should be accepted");
-    let return_type = assert_final_type(&tirs, &pool, "succeed", "!int");
+    let (tirs, context) = run(src).expect("empty inferred set should be accepted");
+    let pool = context.pool();
+    let return_type = assert_final_type(&tirs, pool, "succeed", "!int");
     let view = pool.error_union_view(return_type);
     assert_eq!(view.success, pool.int());
     assert!(pool.error_set_view(view.error_set).members.is_empty());
@@ -307,7 +317,7 @@ fn empty_inferred_set_has_only_a_constructible_success_alternative() {
     assert_eq!(variants[0].fields[0].ty, pool.int());
     assert_eq!(pool.str(variants[1].name), "Err");
     assert!(pool.enum_view(variants[1].fields[0].ty).is_empty());
-    assert_coercions_patched(&tirs, &pool, "succeed");
+    assert_coercions_patched(&tirs, pool, "succeed");
 }
 
 #[test]
@@ -319,9 +329,10 @@ fn qualified_error_inference_from_one_member_stays_narrow() {
 fn read() -> !str:
 	return IoError.Eof
 "#;
-    let (tirs, pool) = run(src).expect("one returned member should infer");
-    assert_final_type(&tirs, &pool, "read", "IoError.Eof!str");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("one returned member should infer");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "read", "IoError.Eof!str");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -333,14 +344,15 @@ fn qualified_error_inference_from_alias_contributes_every_member() {
 fn forward(value: IoError) -> !str:
 	return value
 "#;
-    let (tirs, pool) = run(src).expect("a broad alias value should infer all members");
+    let (tirs, context) = run(src).expect("a broad alias value should infer all members");
+    let pool = context.pool();
     assert_final_type(
         &tirs,
-        &pool,
+        pool,
         "forward",
         "(IoError.Eof | IoError.ReadFailed | IoError.InvalidUtf8)!str",
     );
-    assert_no_placeholders(&tirs, &pool);
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -351,10 +363,11 @@ fn outer() -> !int:
 fn Inner() -> !int:
 	return A
 "#;
-    let (tirs, pool) = run(src).expect("uppercase inferred call should schedule its callee");
-    assert_final_type(&tirs, &pool, "outer", "A!int");
-    assert_final_type(&tirs, &pool, "Inner", "A!int");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("uppercase inferred call should schedule its callee");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "outer", "A!int");
+    assert_final_type(&tirs, pool, "Inner", "A!int");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]
@@ -366,10 +379,11 @@ fn other() -> !int:
 fn main():
 	return
 "#;
-    let (tirs, pool) = run(src).expect("constructor must not close a call cycle");
-    assert_final_type(&tirs, &pool, "Utf8Error", "Utf8Error!int");
-    assert_final_type(&tirs, &pool, "other", "Utf8Error!int");
-    assert_no_placeholders(&tirs, &pool);
+    let (tirs, context) = run(src).expect("constructor must not close a call cycle");
+    let pool = context.pool();
+    assert_final_type(&tirs, pool, "Utf8Error", "Utf8Error!int");
+    assert_final_type(&tirs, pool, "other", "Utf8Error!int");
+    assert_no_placeholders(&tirs, pool);
 }
 
 #[test]

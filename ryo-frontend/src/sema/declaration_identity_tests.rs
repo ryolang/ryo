@@ -108,7 +108,7 @@ fn conflicting_registration_emits_internal_error_without_tirs() {
     let input = "fn main():\n\tpass\n";
     let mut context = CompilationContext::new();
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
-    let first = Sema::run(
+    let first = Sema::run_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -119,7 +119,7 @@ fn conflicting_registration_emits_internal_error_without_tirs() {
     assert!(!first.tirs.is_empty());
     uir.func_bodies[0].name = pool.intern_str("other");
 
-    let report = Sema::run(
+    let report = Sema::run_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -159,7 +159,7 @@ fn source_revision_recompiles_direct_recursive_and_inferred_calls() {
     for (name, first_input, second_input) in cases {
         let mut context = CompilationContext::new();
         let (first_uir, mut first_pool, mut first_sink) = lower(&mut context, first_input);
-        let first_tirs = analyze(
+        let first_tirs = analyze_with_pool(
             &first_uir,
             &mut first_pool,
             &mut first_sink,
@@ -174,7 +174,7 @@ fn source_revision_recompiles_direct_recursive_and_inferred_calls() {
             .replace_source(old_source, second_input.into())
             .unwrap();
         let (second_uir, mut second_pool, mut second_sink) = lower_source(&context, new_source);
-        let second_tirs = analyze(
+        let second_tirs = analyze_with_pool(
             &second_uir,
             &mut second_pool,
             &mut second_sink,
@@ -228,7 +228,7 @@ fn source_revision_recompiles_direct_recursive_and_inferred_calls() {
             .analyze(&second_pool, &mut DiagSink::new())
             .expect("second revision must produce compatible artifacts");
         let _ready = analyzed
-            .require_backend_transition(&context, &second_pool)
+            .require_backend_transition_with_pool(&context, &second_pool)
             .unwrap_or_else(|error| {
                 panic!("{name}: second revision must pass backend preparation: {error}")
             });
@@ -240,7 +240,7 @@ fn built_program_rejects_tir_from_another_pool() {
     let input = "fn main():\n\tprint(\"one\")\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -270,7 +270,7 @@ fn source_revision_recompiles_implicit_main_for_backend() {
     let mut context = CompilationContext::new();
     let (first_uir, mut first_pool, mut first_sink) = lower(&mut context, first_input);
     let old_source = first_uir.func_bodies[0].span.source;
-    let first_tirs = analyze(
+    let first_tirs = analyze_with_pool(
         &first_uir,
         &mut first_pool,
         &mut first_sink,
@@ -286,7 +286,7 @@ fn source_revision_recompiles_implicit_main_for_backend() {
         .unwrap();
     let (second_uir, mut second_pool, mut second_sink) = lower_source(&context, new_source);
     assert_eq!(second_uir.func_bodies[0].span.source, new_source);
-    let second_tirs = analyze(
+    let second_tirs = analyze_with_pool(
         &second_uir,
         &mut second_pool,
         &mut second_sink,
@@ -303,7 +303,7 @@ fn source_revision_recompiles_implicit_main_for_backend() {
         .expect("implicit main should analyze");
     assert!(
         analyzed
-            .require_backend_transition(&context, &second_pool)
+            .require_backend_transition_with_pool(&context, &second_pool)
             .is_ok()
     );
 }
@@ -313,7 +313,7 @@ fn empty_implicit_main_tracks_source_revisions() {
     let mut context = CompilationContext::new();
     let old_source = context.register_source(PathBuf::from("test.ryo"), String::new());
     let (uir, mut pool, mut sink) = lower_source(&context, old_source);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -328,18 +328,22 @@ fn empty_implicit_main_tracks_source_revisions() {
         .expect("empty implicit main should analyze");
     assert_eq!(analyzed.tirs().len(), 1);
     assert_eq!(analyzed.tirs()[0].name, pool.find_str("main").unwrap());
-    assert!(analyzed.require_backend_transition(&context, &pool).is_ok());
+    assert!(
+        analyzed
+            .require_backend_transition_with_pool(&context, &pool)
+            .is_ok()
+    );
 
     let new_source = context
         .replace_source(old_source, "print(1)\n".into())
         .unwrap();
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("the empty old revision must become stale");
     assert!(error.contains("stale declaration"), "{error}");
 
     let (new_uir, mut new_pool, mut new_sink) = lower_source(&context, new_source);
-    let new_tirs = analyze(
+    let new_tirs = analyze_with_pool(
         &new_uir,
         &mut new_pool,
         &mut new_sink,
@@ -358,7 +362,7 @@ fn empty_implicit_main_tracks_source_revisions() {
     );
     assert!(
         replacement
-            .require_backend_transition(&context, &new_pool)
+            .require_backend_transition_with_pool(&context, &new_pool)
             .is_ok()
     );
 }
@@ -413,7 +417,7 @@ fn flow_preserves_reserved_binding_recovery() {
     for (label, input) in cases {
         let mut context = CompilationContext::new();
         let (uir, mut pool, mut sink) = lower(&mut context, input);
-        let tirs = analyze(
+        let tirs = analyze_with_pool(
             &uir,
             &mut pool,
             &mut sink,
@@ -448,7 +452,7 @@ fn backend_rejects_stale_nominal_source() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
     uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -461,7 +465,7 @@ fn backend_rejects_stale_nominal_source() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current nominal artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current nominal source must be accepted");
 
     context
@@ -469,7 +473,7 @@ fn backend_rejects_stale_nominal_source() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("stale nominal dependencies must not reach the backend");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -481,7 +485,7 @@ fn backend_rejects_old_nominal_type_after_layout_revision() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("point.ryo"), "point".into());
     uir.struct_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -512,7 +516,7 @@ fn backend_rejects_old_nominal_type_after_layout_revision() {
     assert_eq!(pool.nominal_declaration(point), Some(decl));
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("non-current nominal revisions must not be published");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -524,7 +528,7 @@ fn backend_rejects_stale_error_member_in_return_type() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("error.ryo"), "error".into());
     uir.error_decls[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -537,7 +541,7 @@ fn backend_rejects_stale_error_member_in_return_type() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current error-union artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current error member must be accepted");
 
     context
@@ -545,7 +549,7 @@ fn backend_rejects_stale_error_member_in_return_type() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("return-type error members must retain source provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -557,7 +561,7 @@ fn backend_rejects_stale_error_family_in_return_type() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -570,7 +574,7 @@ fn backend_rejects_stale_error_family_in_return_type() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current error-family artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current error family must be accepted");
 
     context
@@ -578,7 +582,7 @@ fn backend_rejects_stale_error_family_in_return_type() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("return-type error families must retain source provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -590,7 +594,7 @@ fn backend_rejects_stale_family_in_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -603,7 +607,7 @@ fn backend_rejects_stale_family_in_composite_union() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current composite-family artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current composite family must be accepted");
 
     context
@@ -611,7 +615,7 @@ fn backend_rejects_stale_family_in_composite_union() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("composite unions must retain family provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -621,8 +625,12 @@ fn backend_rejects_revised_family_in_composite_union() {
     let input = "errors F:\n\tA\n\tB\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -635,7 +643,7 @@ fn backend_rejects_revised_family_in_composite_union() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("current composite-family artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current composite family must be accepted");
 
     let members = declarations
@@ -646,7 +654,7 @@ fn backend_rejects_revised_family_in_composite_union() {
     pool.error_family(declarations.error_families[0], &members);
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("a changed family revision must invalidate its composite unions");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -658,7 +666,7 @@ fn backend_retains_singleton_family_provenance_in_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -671,7 +679,7 @@ fn backend_retains_singleton_family_provenance_in_composite_union() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("singleton-family artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("a current singleton family must be accepted");
 
     context
@@ -679,7 +687,7 @@ fn backend_retains_singleton_family_provenance_in_composite_union() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("a singleton family must retain source provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -689,8 +697,12 @@ fn backend_rejects_revised_singleton_family_in_composite_union() {
     let input = "errors F:\n\tA\nerror E\nfn fail() -> (F | E)!int:\n\treturn 1\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -703,7 +715,7 @@ fn backend_rejects_revised_singleton_family_in_composite_union() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("singleton-family artifacts should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("a current singleton family must be accepted");
 
     let original = pool.nominal_type(declarations.errors[0]).unwrap();
@@ -712,14 +724,14 @@ fn backend_rejects_revised_singleton_family_in_composite_union() {
     pool.error_family(declarations.error_families[0], &[replacement]);
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("a changed singleton family must invalidate its composite unions");
     assert!(error.contains("stale nominal declaration"), "{error}");
 
     let restored = pool.error_family(declarations.error_families[0], &[original]);
     assert_ne!(initial_revision, restored);
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("restoring members must not publish an older family revision");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -731,8 +743,12 @@ fn backend_rejects_stale_family_in_inferred_composite_union() {
     let (mut uir, mut pool, mut sink) = lower(&mut context, input);
     let nominal_source = context.register_source(PathBuf::from("family.ryo"), "family".into());
     uir.error_families[0].span = Span::in_source(nominal_source, 0, 1);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -763,7 +779,7 @@ fn backend_rejects_stale_family_in_inferred_composite_union() {
         }]
     );
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("a current inferred composite family must be accepted");
 
     context
@@ -771,7 +787,7 @@ fn backend_rejects_stale_family_in_inferred_composite_union() {
         .unwrap();
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("inferred composite unions must retain family provenance");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -781,8 +797,12 @@ fn backend_rejects_stale_family_in_match_binding_payload() {
     let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let _ = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -848,7 +868,7 @@ fn backend_rejects_stale_family_in_match_binding_payload() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("a current compatible match-binding payload should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("a current family payload should publish");
 
     let third_name = pool.intern_str("C");
@@ -867,7 +887,7 @@ fn backend_rejects_stale_family_in_match_binding_payload() {
     assert_ne!(family, revised);
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("stale side-arena family revisions must not publish");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -877,8 +897,12 @@ fn backend_rejects_stale_family_in_destructure_payload() {
     let input = "errors F:\n\tA\n\tB\nfn inspect() -> int:\n\treturn 0\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let _ = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -915,7 +939,7 @@ fn backend_rejects_stale_family_in_destructure_payload() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("a current compatible destructure payload should analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("a current family payload should publish");
 
     let third_name = pool.intern_str("C");
@@ -934,7 +958,7 @@ fn backend_rejects_stale_family_in_destructure_payload() {
     assert_ne!(family, revised);
 
     let error = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("stale destructure family revisions must not publish");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -944,8 +968,12 @@ fn backend_distinguishes_singleton_family_from_its_member() {
     let input = "errors F:\n\tA\nerror B\nfn member() -> F.A!int:\n\treturn F.A\nfn alias() -> F!int:\n\treturn F.A\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -971,10 +999,10 @@ fn backend_distinguishes_singleton_family_from_its_member() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("family-alias body should analyze");
     let _ready = member_program
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current member-specific body must publish");
     let _ready = alias_program
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("current family-alias body must publish");
 
     let members = declarations
@@ -985,10 +1013,10 @@ fn backend_distinguishes_singleton_family_from_its_member() {
     pool.error_family(declarations.error_families[0], &members);
 
     let _ready = member_program
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("family revision must not invalidate a member-specific body");
     let error = alias_program
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect_err("family revision must invalidate a retained family-alias body");
     assert!(error.contains("stale nominal declaration"), "{error}");
 }
@@ -998,8 +1026,12 @@ fn inferred_match_join_preserves_family_in_both_arm_orders() {
     let input = "errors F:\n\tA\nfn member() -> F.A!int:\n\treturn 2\nfn alias() -> F!int:\n\treturn 1\nfn member_first() -> !int:\n\treturn match true:\n\t\ttrue: member()\n\t\tfalse: alias()\nfn alias_first() -> !int:\n\treturn match true:\n\t\ttrue: alias()\n\t\tfalse: member()\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let declarations = context.register_declarations(&uir, &pool).unwrap();
-    let tirs = analyze(
+    let declarations = context
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, &pool)
+        .unwrap();
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -1035,6 +1067,33 @@ fn inferred_match_join_preserves_family_in_both_arm_orders() {
         .analyze(&pool, &mut DiagSink::new())
         .expect("joined match artifacts must analyze");
     let _ready = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition_with_pool(&context, &pool)
         .expect("joined match artifacts must publish");
+}
+
+#[test]
+fn context_only_sema_rejects_uir_from_another_context() {
+    let input = "fn custom():\n\treturn\n";
+    let (uir, _source_pool, _astgen_diags) = super::tests::lower(input);
+    let mut foreign_context = CompilationContext::new();
+    let mut sink = DiagSink::new();
+
+    let tirs = analyze(
+        &uir,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut foreign_context,
+    );
+
+    assert!(tirs.is_empty());
+    assert!(foreign_context.declarations().is_empty());
+    let diags = sink.into_diags();
+    assert!(
+        diags.iter().any(|diag| {
+            diag.code == DiagCode::InternalError
+                && diag.message.contains("different type and layout context")
+        }),
+        "{diags:?}"
+    );
 }

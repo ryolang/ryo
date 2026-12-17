@@ -43,7 +43,7 @@
 //! early decl must not pile onto an error discovered by any later
 //! stage.
 
-use ryo_core::compilation::CompilationContext;
+use ryo_core::compilation::{CompilationContext, DeclarationContext};
 use ryo_core::declaration::{DeclId, DeclarationError, DeclarationIds};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::tir::{
@@ -343,6 +343,25 @@ pub struct InferredSignature {
     pub return_type: TypeId,
 }
 
+#[cfg(test)]
+pub(crate) fn analyze_with_pool(
+    uir: &Uir,
+    pool: &mut InternPool,
+    sink: &mut DiagSink,
+    source: &str,
+    file_path: &Path,
+    context: &mut CompilationContext,
+) -> Vec<Tir> {
+    let (_owned_pool, context) = context.semantic_parts();
+    let report = Sema::run_with_declaration_context(uir, pool, sink, source, file_path, context);
+    if !sink.has_errors() {
+        for warning in report.warnings {
+            sink.emit(warning);
+        }
+    }
+    report.tirs
+}
+
 /// Analyze `uir` and emit one [`Tir`] per function body.
 ///
 /// Thin wrapper around [`Sema::run`] kept as the stable façade
@@ -351,13 +370,12 @@ pub struct InferredSignature {
 /// the deferred variant the pipeline driver uses.
 pub fn analyze(
     uir: &Uir,
-    pool: &mut InternPool,
     sink: &mut DiagSink,
     source: &str,
     file_path: &Path,
     context: &mut CompilationContext,
 ) -> Vec<Tir> {
-    let (tirs, warnings) = analyze_buffered(uir, pool, sink, source, file_path, context);
+    let (tirs, warnings) = analyze_buffered(uir, sink, source, file_path, context);
     if !sink.has_errors() {
         for d in warnings {
             sink.emit(d);
@@ -372,25 +390,23 @@ pub fn analyze(
 /// unit — every stage — is error-free.
 pub fn analyze_buffered(
     uir: &Uir,
-    pool: &mut InternPool,
     sink: &mut DiagSink,
     source: &str,
     file_path: &Path,
     context: &mut CompilationContext,
 ) -> (Vec<Tir>, Vec<Diag>) {
-    let report = analyze_buffered_report(uir, pool, sink, source, file_path, context);
+    let report = analyze_buffered_report(uir, sink, source, file_path, context);
     (report.tirs, report.warnings)
 }
 
 pub fn analyze_buffered_report(
     uir: &Uir,
-    pool: &mut InternPool,
     sink: &mut DiagSink,
     source: &str,
     file_path: &Path,
     context: &mut CompilationContext,
 ) -> SemaReport {
-    Sema::run(uir, pool, sink, source, file_path, context)
+    Sema::run(uir, sink, source, file_path, context)
 }
 
 // ---------- Sema driver ----------
@@ -401,7 +417,7 @@ pub struct Sema<'a> {
     uir: &'a Uir,
     pool: &'a mut InternPool,
     sink: &'a mut DiagSink,
-    context: &'a mut CompilationContext,
+    context: DeclarationContext<'a>,
     /// Buffered warnings (W0001/W0002/W0003 case A). `Sema::run` returns
     /// them to the caller instead of emitting, so a warning from an
     /// early decl never piles onto an error found by a later stage
@@ -501,13 +517,37 @@ impl<'a> Sema<'a> {
     /// [`analyze`] (immediate) and [`analyze_buffered`] (deferred).
     pub fn run(
         uir: &'a Uir,
+        sink: &'a mut DiagSink,
+        source: &'a str,
+        file_path: &'a Path,
+        context: &'a mut CompilationContext,
+    ) -> SemaReport {
+        let (pool, context) = context.semantic_parts();
+        Self::run_with_declaration_context(uir, pool, sink, source, file_path, context)
+    }
+
+    #[cfg(test)]
+    fn run_with_pool(
+        uir: &'a Uir,
         pool: &'a mut InternPool,
         sink: &'a mut DiagSink,
         source: &'a str,
         file_path: &'a Path,
         context: &'a mut CompilationContext,
     ) -> SemaReport {
-        let mut sema = Sema::new(uir, pool, sink, source, file_path, context);
+        let (_owned_pool, context) = context.semantic_parts();
+        Self::run_with_declaration_context(uir, pool, sink, source, file_path, context)
+    }
+
+    fn run_with_declaration_context(
+        uir: &'a Uir,
+        pool: &'a mut InternPool,
+        sink: &'a mut DiagSink,
+        source: &'a str,
+        file_path: &'a Path,
+        context: DeclarationContext<'a>,
+    ) -> SemaReport {
+        let mut sema = Sema::from_declaration_context(uir, pool, sink, source, file_path, context);
         if sema.body_map.is_none() || sema.registration_error.is_some() {
             return SemaReport {
                 tirs: Vec::new(),
@@ -535,6 +575,7 @@ impl<'a> Sema<'a> {
         }
     }
 
+    #[cfg(test)]
     fn new(
         uir: &'a Uir,
         pool: &'a mut InternPool,
@@ -543,9 +584,21 @@ impl<'a> Sema<'a> {
         file_path: &'a Path,
         context: &'a mut CompilationContext,
     ) -> Self {
+        let (_owned_pool, context) = context.semantic_parts();
+        Self::from_declaration_context(uir, pool, sink, source, file_path, context)
+    }
+
+    fn from_declaration_context(
+        uir: &'a Uir,
+        pool: &'a mut InternPool,
+        sink: &'a mut DiagSink,
+        source: &'a str,
+        file_path: &'a Path,
+        mut context: DeclarationContext<'a>,
+    ) -> Self {
         let n = uir.func_bodies.len();
         let (body_map, declaration_ids, registration_error) =
-            if let Some(error) = resolution::check_nominal_sources(uir, context, sink) {
+            if let Some(error) = resolution::check_nominal_sources(uir, &context, sink) {
                 (None, DeclarationIds::default(), Some(error))
             } else {
                 match context.register_declarations(uir, pool) {

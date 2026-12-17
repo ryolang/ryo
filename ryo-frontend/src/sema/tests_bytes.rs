@@ -18,8 +18,9 @@ fn any_inst(tir: &Tir, pred: impl Fn(TirTag, TypeId) -> bool) -> bool {
 
 #[test]
 fn bytes_literal_types_as_bytes() {
-    let (tirs, pool) = run("b = b\"\\x01\\x02\"\n").expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("b = b\"\\x01\\x02\"\n").expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         any_inst(main, |tag, ty| tag == TirTag::BytesConst
             && ty == pool.bytes()),
@@ -51,8 +52,9 @@ fn len_and_is_empty_work_on_sliced_bytesview() {
 
 #[test]
 fn print_rewrites_bytes_through_repr() {
-    let (tirs, pool) = run("print(b\"\\x01\")\n").expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("print(b\"\\x01\")\n").expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let repr = pool.find_str("__ryo_bytes_repr").expect("repr interned");
     // `Tir::call_view` takes a `TirRef`, so iterate by index and
     // reconstruct refs (same pattern as codegen's literal hoist).
@@ -91,8 +93,9 @@ fn int_still_has_no_methods() {
 
 #[test]
 fn bytes_concat_types_as_bytes() {
-    let (tirs, pool) = run("c = b\"\\x01\" + b\"\\x02\"\n").expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run("c = b\"\\x01\" + b\"\\x02\"\n").expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         any_inst(main, |tag, ty| tag == TirTag::BytesConcat
             && ty == pool.bytes()),
@@ -133,9 +136,11 @@ fn bytes_equality_vs_str_is_mismatch() {
 
 #[test]
 fn bytes_slice_yields_bytesview_and_reslices() {
-    let (tirs, pool) = run("fn main():\n\tb = b\"\\x01\\x02\\x03\"\n\tv = b[0:2]\n\tw = v[1:]\n")
-        .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) =
+        run("fn main():\n\tb = b\"\\x01\\x02\\x03\"\n\tv = b[0:2]\n\tw = v[1:]\n")
+            .expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let slices = main
         .instructions
         .iter()
@@ -187,9 +192,10 @@ fn bytesview_signature_rejections() {
 
 #[test]
 fn bytes_materialize_types_and_lowers() {
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn main():\n\tb = b\"\\x01\\x02\"\n\tv = b[0:1]\n\tc = bytes(v)\n").expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let callee = pool
         .find_str("__ryo_bytes_from_view")
         .expect("callee interned");
@@ -224,11 +230,12 @@ fn bytes_materialize_rejects_non_bytesview() {
 fn bytesview_reborrows_into_bytes_param() {
     // P6': a bytesview passed to a `bytes` borrow parameter is a
     // call-scoped cap=0 re-borrow — no materialization, no error.
-    let (tirs, pool) = run(
+    let (tirs, context) = run(
         "fn takes(b: bytes):\n\tprint(int_to_str(b.len()))\n\nfn main():\n\traw = b\"\\x01\\x02\"\n\ttakes(raw[0:1])\n",
     )
     .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     assert!(
         any_inst(main, |tag, ty| tag == TirTag::ViewAsOwner
             && ty == pool.bytes()),
@@ -350,10 +357,11 @@ fn user_defined_fn_bytes_shadows_intercept() {
 
 #[test]
 fn to_str_types_on_bytes_and_bytesview() {
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn main():\n\tb = b\"\\x61\"\n\ts = b.to_str()\n\tv = b[0:1]\n\tt = v.to_str()\n")
             .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let callee = pool
         .find_str("__ryo_bytes_to_str")
         .expect("callee interned");
@@ -382,18 +390,20 @@ fn to_str_types_on_bytes_and_bytesview() {
 #[test]
 fn compiler_known_error_precedes_family_member_fallback() {
     let src = "errors Io:\n\tUtf8Error\nfn main():\n\tvalue = Utf8Error(\"bad\")\n";
-    let (tirs, pool) = run(src).expect("compiler-known constructor should win");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("compiler-known constructor should win");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let value = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(pool.display(main.inst(value).ty).to_string(), "Utf8Error");
 }
 
 #[test]
 fn to_bytes_types_on_str_and_strview() {
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn main():\n\ts = \"ab\"\n\tb = s.to_bytes()\n\tv = s[0:1]\n\tc = v.to_bytes()\n")
             .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let callee = pool
         .find_str("__ryo_str_to_bytes")
         .expect("callee interned");
@@ -445,10 +455,11 @@ fn as_bytes_types_on_str_and_strview() {
     // `as_bytes()` is the zero-copy mirror of `to_bytes()`: it lowers to
     // a `ToView` conversion typed `bytesview` — no runtime call, so the
     // `__ryo_str_to_bytes` callee must not even be interned.
-    let (tirs, pool) =
+    let (tirs, context) =
         run("fn main():\n\ts = \"ab\"\n\tv = s.as_bytes()\n\tw = s[0:1]\n\tu = w.as_bytes()\n")
             .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let projections = main
         .instructions
         .iter()
@@ -484,9 +495,11 @@ fn as_bytes_takes_no_arguments() {
 
 #[test]
 fn bytes_index_yields_int() {
-    let (tirs, pool) = run("fn main():\n\tb = b\"\\x01\"\n\tx = b[0]\n\tv = b[0:1]\n\ty = v[0]\n")
-        .expect("sema ok");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) =
+        run("fn main():\n\tb = b\"\\x01\"\n\tx = b[0]\n\tv = b[0:1]\n\ty = v[0]\n")
+            .expect("sema ok");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let indexed = main
         .instructions
         .iter()

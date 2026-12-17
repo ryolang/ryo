@@ -146,26 +146,18 @@ fn parse_large(bencher: divan::Bencher, functions: usize) {
 // Sema / Middle-End benchmarks (AstGen + Sema pipeline)
 // ============================================================================
 
-/// Full parse of a source string, returning the AST arena and populated InternPool.
-fn parse_program(src: &str) -> (ryo_core::ast::Ast, InternPool, CompilationContext) {
+/// Full parse of a source string, returning the AST arena and its compilation context.
+fn parse_program(src: &str) -> (ryo_core::ast::Ast, CompilationContext) {
     let mut context = CompilationContext::new();
     let source_id = context.register_source(PathBuf::from("bench.ryo"), src.into());
-    let source = context
-        .sources()
-        .get(source_id)
-        .expect("bench source must resolve");
-    let mut pool = InternPool::new();
-    let mut sink = ryo_core::diag::DiagSink::new();
-    let tokens = lexer::lex(source, &mut pool, &mut sink);
-    assert!(!sink.has_errors(), "lex should succeed");
-    let token_stream = tokens[..].split_token_span(lexer::eoi(source_id, src.len()));
-    let mut state = ParseState::with_source(pool, source_id);
-    program_parser()
-        .parse_with_state(token_stream, &mut state)
-        .into_result()
-        .expect("parse should succeed");
-    let (ast, pool) = state.into_parts();
-    (ast, pool, context)
+    let (ast, diags) = {
+        let (source, pool) = context
+            .source_and_pool_mut(source_id)
+            .expect("bench source must resolve");
+        ryo_frontend::parse::parse_source(source, pool).expect("parse should succeed")
+    };
+    assert!(diags.is_empty(), "parse should succeed without diagnostics");
+    (ast, context)
 }
 
 #[divan::bench(args = [("fizzbuzz", FIZZBUZZ), ("fibonacci", FIBONACCI)])]
@@ -173,13 +165,12 @@ fn sema_snippet(bencher: divan::Bencher, case: (&str, &str)) {
     let src = case.1;
     bencher
         .with_inputs(|| parse_program(src))
-        .bench_values(|(program, mut pool, mut context)| {
+        .bench_values(|(program, mut context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
-            let uir = ryo_frontend::astgen::generate(&program, &mut pool, &mut sink);
+            let uir = ryo_frontend::astgen::generate(&program, context.pool_mut(), &mut sink);
             let mut sema_sink = ryo_core::diag::DiagSink::new();
             let tirs = ryo_frontend::sema::analyze(
                 &uir,
-                &mut pool,
                 &mut sema_sink,
                 src,
                 std::path::Path::new("bench.ryo"),
@@ -194,13 +185,12 @@ fn sema_large(bencher: divan::Bencher, functions: usize) {
     let src = large_source(functions);
     bencher
         .with_inputs(|| parse_program(&src))
-        .bench_values(|(program, mut pool, mut context)| {
+        .bench_values(|(program, mut context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
-            let uir = ryo_frontend::astgen::generate(&program, &mut pool, &mut sink);
+            let uir = ryo_frontend::astgen::generate(&program, context.pool_mut(), &mut sink);
             let mut sema_sink = ryo_core::diag::DiagSink::new();
             let tirs = ryo_frontend::sema::analyze(
                 &uir,
-                &mut pool,
                 &mut sema_sink,
                 &src,
                 std::path::Path::new("bench.ryo"),
@@ -233,37 +223,34 @@ fn error_family_resolution(bencher: divan::Bencher, members: usize) {
     let src = error_family_source(members);
     bencher
         .with_inputs(|| {
-            let (program, pool, context) = parse_program(&src);
-            let (validation_program, mut validation_pool, mut validation_context) =
-                parse_program(&src);
+            let (program, context) = parse_program(&src);
+            let (validation_program, mut validation_context) = parse_program(&src);
             let mut sink = ryo_core::diag::DiagSink::new();
             let uir = ryo_frontend::astgen::generate(
                 &validation_program,
-                &mut validation_pool,
+                validation_context.pool_mut(),
                 &mut sink,
             );
             let mut sema_sink = ryo_core::diag::DiagSink::new();
             let tirs = ryo_frontend::sema::analyze(
                 &uir,
-                &mut validation_pool,
                 &mut sema_sink,
                 &src,
                 std::path::Path::new("bench.ryo"),
                 &mut validation_context,
             );
             assert!(!sink.has_errors() && !sema_sink.has_errors());
-            let main = validation_pool.find_str("main");
+            let main = validation_context.pool().find_str("main");
             assert!(tirs.iter().any(|tir| Some(tir.name) == main));
             divan::black_box(tirs);
-            (program, pool, context)
+            (program, context)
         })
-        .bench_values(|(program, mut pool, mut context)| {
+        .bench_values(|(program, mut context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
-            let uir = ryo_frontend::astgen::generate(&program, &mut pool, &mut sink);
+            let uir = ryo_frontend::astgen::generate(&program, context.pool_mut(), &mut sink);
             let mut sema_sink = ryo_core::diag::DiagSink::new();
             let tirs = ryo_frontend::sema::analyze(
                 &uir,
-                &mut pool,
                 &mut sema_sink,
                 &src,
                 std::path::Path::new("bench.ryo"),
@@ -328,21 +315,20 @@ fn call_heavy_source(functions: usize) -> String {
 }
 
 /// Parse + astgen + sema a source string, returning the TIRs and pool.
-fn sema_program(src: &str) -> (Vec<ryo_core::tir::Tir>, InternPool, CompilationContext) {
-    let (program, mut pool, mut context) = parse_program(src);
+fn sema_program(src: &str) -> (Vec<ryo_core::tir::Tir>, CompilationContext) {
+    let (program, mut context) = parse_program(src);
     let mut sink = ryo_core::diag::DiagSink::new();
-    let uir = ryo_frontend::astgen::generate(&program, &mut pool, &mut sink);
+    let uir = ryo_frontend::astgen::generate(&program, context.pool_mut(), &mut sink);
     let mut sema_sink = ryo_core::diag::DiagSink::new();
     let tirs = ryo_frontend::sema::analyze(
         &uir,
-        &mut pool,
         &mut sema_sink,
         src,
         std::path::Path::new("bench.ryo"),
         &mut context,
     );
     assert!(!sema_sink.has_errors(), "sema should succeed");
-    (tirs, pool, context)
+    (tirs, context)
 }
 
 #[divan::bench(args = [(4, 4), (64, 8), (64, 16)])]
@@ -350,14 +336,18 @@ fn ownership_nested_control(bencher: divan::Bencher, case: (usize, usize)) {
     let src = nested_control_source(case.0, case.1);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
-            let sidecar =
-                ryo_frontend::ownership::check(divan::black_box(&tirs), &flows, &pool, &mut sink);
+            let sidecar = ryo_frontend::ownership::check(
+                divan::black_box(&tirs),
+                &flows,
+                context.pool(),
+                &mut sink,
+            );
             assert!(!sink.has_errors(), "ownership should succeed");
             divan::black_box(sidecar);
         });
@@ -368,17 +358,21 @@ fn ownership_call_heavy(bencher: divan::Bencher, functions: usize) {
     let src = call_heavy_source(functions);
     bencher
         .with_inputs(|| {
-            let (tirs, pool, context) = sema_program(&src);
+            let (tirs, context) = sema_program(&src);
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
-            (tirs, flows, pool, context)
+            (tirs, flows, context)
         })
-        .bench_values(|(tirs, flows, pool, _context)| {
+        .bench_values(|(tirs, flows, context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
-            let sidecar =
-                ryo_frontend::ownership::check(divan::black_box(&tirs), &flows, &pool, &mut sink);
+            let sidecar = ryo_frontend::ownership::check(
+                divan::black_box(&tirs),
+                &flows,
+                context.pool(),
+                &mut sink,
+            );
             assert!(!sink.has_errors(), "ownership should succeed");
             divan::black_box(sidecar);
         });
@@ -389,10 +383,10 @@ fn flow_build_call_heavy(bencher: divan::Bencher, functions: usize) {
     let src = call_heavy_source(functions);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
             divan::black_box(flows);
         });
@@ -403,10 +397,10 @@ fn flow_build_nested_control(bencher: divan::Bencher, case: (usize, usize)) {
     let src = nested_control_source(case.0, case.1);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
             divan::black_box(flows);
         });
@@ -435,10 +429,10 @@ fn flow_build_match_arms(bencher: divan::Bencher, arms: usize) {
     let src = match_arms_source(16, arms);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
             divan::black_box(flows);
         });
@@ -498,14 +492,18 @@ fn ownership_many_views(bencher: divan::Bencher, views: usize) {
     let src = many_views_source(4, views);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
-            let sidecar =
-                ryo_frontend::ownership::check(divan::black_box(&tirs), &flows, &pool, &mut sink);
+            let sidecar = ryo_frontend::ownership::check(
+                divan::black_box(&tirs),
+                &flows,
+                context.pool(),
+                &mut sink,
+            );
             assert!(!sink.has_errors(), "ownership should succeed");
             divan::black_box(sidecar);
         });
@@ -516,14 +514,18 @@ fn ownership_many_drops(bencher: divan::Bencher, drops: usize) {
     let src = many_drops_source(4, drops);
     bencher
         .with_inputs(|| sema_program(&src))
-        .bench_values(|(tirs, pool, _context)| {
+        .bench_values(|(tirs, context)| {
             let mut sink = ryo_core::diag::DiagSink::new();
             let flows: Vec<ryo_core::flow::Flow> = tirs
                 .iter()
-                .map(|t| ryo_core::flow::Flow::build(t, &pool))
+                .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
                 .collect();
-            let sidecar =
-                ryo_frontend::ownership::check(divan::black_box(&tirs), &flows, &pool, &mut sink);
+            let sidecar = ryo_frontend::ownership::check(
+                divan::black_box(&tirs),
+                &flows,
+                context.pool(),
+                &mut sink,
+            );
             assert!(!sink.has_errors(), "ownership should succeed");
             divan::black_box(sidecar);
         });

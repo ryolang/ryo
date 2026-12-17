@@ -197,51 +197,47 @@ fn main():
 	print(int_to_str(unwrap(inout_member)) + "\n")
 "#;
 
-type BindingArtifacts = (
-    Vec<Tir>,
-    Vec<Flow>,
-    InternPool,
-    OwnershipSidecar,
-    CompilationContext,
-);
+type BindingArtifacts = (Vec<Tir>, Vec<Flow>, CompilationContext, OwnershipSidecar);
 
 fn binding_execution_artifacts(source: &str, optimized: bool) -> BindingArtifacts {
     let mut context = CompilationContext::new();
     let source_id = context.register_source(std::path::PathBuf::from("binding.ryo"), source.into());
-    let registered = context.sources().get(source_id).expect("source");
-    let mut pool = InternPool::new();
-    let (program, parse_diags) =
-        ryo_frontend::parse::parse_source(registered, &mut pool).expect("parse");
+    let (program, parse_diags) = {
+        let (registered, pool) = context.source_and_pool_mut(source_id).expect("source");
+        ryo_frontend::parse::parse_source(registered, pool).expect("parse")
+    };
     assert!(
         parse_diags
             .iter()
             .all(|diag| diag.severity != Severity::Error),
         "parse diagnostics: {parse_diags:?}"
     );
-    let uir = ryo_frontend::astgen::generate(&program, &mut pool, &mut DiagSink::new());
+    let uir = ryo_frontend::astgen::generate(&program, context.pool_mut(), &mut DiagSink::new());
     let mut sema_sink = DiagSink::new();
     let tirs = ryo_frontend::sema::analyze(
         &uir,
-        &mut pool,
         &mut sema_sink,
         source,
         std::path::Path::new("binding.ryo"),
         &mut context,
     );
     assert!(!sema_sink.has_errors(), "sema: {sema_sink:?}");
-    let flows: Vec<_> = tirs.iter().map(|tir| Flow::build(tir, &pool)).collect();
+    let flows: Vec<_> = tirs
+        .iter()
+        .map(|tir| Flow::build(tir, context.pool()))
+        .collect();
     let cleanup = if optimized {
-        ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut DiagSink::new())
+        ryo_frontend::ownership::check(&tirs, &flows, context.pool(), &mut DiagSink::new())
     } else {
         ryo_frontend::ownership::check_without_optimizations(
             &tirs,
             &flows,
-            &pool,
+            context.pool(),
             &mut DiagSink::new(),
         )
         .expect("unoptimized cleanup")
     };
-    (tirs, flows, pool, cleanup, context)
+    (tirs, flows, context, cleanup)
 }
 
 fn require_inner_loop_exit_cleanup(
@@ -386,9 +382,10 @@ fn require_inner_loop_exit_cleanup(
 #[test]
 fn loop_exit_cleanup_releases_inner_binding_at_loop_exit() {
     for optimized in [true, false] {
-        let (tirs, flows, mut pool, cleanup, _context) =
+        let (tirs, flows, mut context, cleanup) =
             binding_execution_artifacts(LOOP_INOUT_BINDING_CLEANUP, optimized);
-        require_inner_loop_exit_cleanup(&tirs, &flows, &mut pool, &cleanup)
+        let pool = context.pool_mut();
+        require_inner_loop_exit_cleanup(&tirs, &flows, pool, &cleanup)
             .unwrap_or_else(|error| panic!("optimized={optimized}: {error}"));
     }
 }
@@ -396,8 +393,9 @@ fn loop_exit_cleanup_releases_inner_binding_at_loop_exit() {
 #[test]
 fn outer_cleanup_assertion_rejects_release_before_final_read() {
     for optimized in [true, false] {
-        let (tirs, flows, mut pool, mut cleanup, _context) =
+        let (tirs, flows, mut context, mut cleanup) =
             binding_execution_artifacts(LOOP_INOUT_BINDING_CLEANUP, optimized);
+        let pool = context.pool_mut();
         let main = tirs
             .iter()
             .position(|tir| pool.str(tir.name) == "main")
@@ -434,7 +432,7 @@ fn outer_cleanup_assertion_rejects_release_before_final_read() {
             .find(|drop| drop.target == outer_initializer)
             .expect("outer release")
             .position = DropPosition::BeforeStep { inst: final_read };
-        let error = require_inner_loop_exit_cleanup(&tirs, &flows, &mut pool, &cleanup)
+        let error = require_inner_loop_exit_cleanup(&tirs, &flows, pool, &cleanup)
             .expect_err("predicate accepted a release before the final outer read");
         assert!(error.contains("after final outer read"), "{error}");
     }
@@ -447,11 +445,12 @@ const DUPLICATE_MOVE_INOUT_PARAMS: &str = "fn dup(move x: str, inout x: str):\n\
 
 fn execute_binding_mode(source: &str, mode: &str) {
     let optimized = mode.ends_with("opt") && !mode.ends_with("unopt");
-    let (tirs, flows, pool, cleanup, _context) = binding_execution_artifacts(source, optimized);
+    let (tirs, flows, context, cleanup) = binding_execution_artifacts(source, optimized);
+    let pool = context.pool();
     if mode.starts_with("jit") {
         let mut jit = Codegen::new_jit_with_optimizations(optimized).expect("JIT initialization");
         let (main, _) = jit
-            .compile(&tirs, &flows, &pool, &cleanup, false)
+            .compile(&tirs, &flows, pool, &cleanup, false)
             .expect("JIT emission");
         assert_eq!(jit.execute(main, &[]).expect("JIT execution"), 0);
         return;
@@ -460,7 +459,7 @@ fn execute_binding_mode(source: &str, mode: &str) {
     let temp = TempDir::new().expect("AOT tempdir");
     let mut aot = Codegen::new_aot_with_optimizations(target_lexicon::Triple::host(), optimized)
         .expect("AOT initialization");
-    aot.compile(&tirs, &flows, &pool, &cleanup, false)
+    aot.compile(&tirs, &flows, pool, &cleanup, false)
         .expect("AOT emission");
     let object = temp.path().join(if cfg!(windows) {
         "binding.obj"
@@ -646,8 +645,9 @@ fn duplicate_parameter_modes_preserve_cleanup_identity() {
 #[test]
 fn branch_exit_cleanup_releases_current_inout_storage() {
     for optimized in [true, false] {
-        let (tirs, flows, pool, mut cleanup, _) =
+        let (tirs, flows, context, mut cleanup) =
             binding_execution_artifacts(CONDITIONAL_INOUT_CLEANUP, optimized);
+        let pool = context.pool();
         let run = tirs
             .iter()
             .position(|tir| pool.str(tir.name) == "run")
@@ -655,7 +655,7 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
         let tir = &tirs[run];
         let flow = &flows[run];
         let cleanup = &mut cleanup.functions[run];
-        let plan = CleanupPlan::resolve(tir, flow, cleanup, &pool).expect("cleanup plan");
+        let plan = CleanupPlan::resolve(tir, flow, cleanup, pool).expect("cleanup plan");
         let home = flow
             .steps
             .iter()
@@ -678,7 +678,7 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .find(|drop| matches!(drop.position, DropPosition::PreTerminator { .. }))
             .expect("branch exit drop");
         edge.binding = Some(flag);
-        let error = CleanupPlan::resolve(tir, flow, cleanup, &pool)
+        let error = CleanupPlan::resolve(tir, flow, cleanup, pool)
             .err()
             .expect("a drop may not point to a different binding");
         assert!(error.contains("does not belong"), "{error}");

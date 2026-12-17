@@ -1635,7 +1635,8 @@ fn inout_loop_deferred_view_freezes_until_exit() {
 #[test]
 fn outer_view_read_is_not_credited_to_expired_inner_shadow() {
     let src = "fn consume(move value: str):\n\tprint(value)\n\nfn main():\n\ts = \"outer\"\n\tt = \"inner\"\n\tv = s[0:1]\n\tif true:\n\t\tmut v = t[0:1]\n\tconsume(t)\n\tprint(v)\n";
-    let (diags, _sidecar, tirs, pool) = check_src_full(src);
+    let (diags, _sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         !diags
             .iter()
@@ -1675,8 +1676,8 @@ fn outer_view_read_is_not_credited_to_expired_inner_shadow() {
             _ => None,
         })
         .expect("final outer view read");
-    let flow = ryo_core::flow::Flow::build(tir, &pool);
-    let liveness = collect_view_liveness(tir, &flow, &pool, &LoopNesting::default());
+    let flow = ryo_core::flow::Flow::build(tir, pool);
+    let liveness = collect_view_liveness(tir, &flow, pool, &LoopNesting::default());
     assert_eq!(
         liveness.last_use[outer_slice.index()],
         Some(outer_read),

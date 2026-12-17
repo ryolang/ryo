@@ -17,7 +17,8 @@ fn shadow_scope_dead_reseat_mints_no_outer_dead_drop() {
     // slot's current buffer on every path where it fired. No
     // arm-exit drop may target the outer owner here.
     let src = "fn main():\n\tmut x = \"outer_a\"\n\tif true:\n\t\tx = \"outer_b\"\n\tprint(x)\n\tif true:\n\t\tmut x = \"s0\"\n\t\tx = \"s1\"\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -62,7 +63,8 @@ fn arm_reseat_then_shadow_keeps_fallthrough_drop() {
     // The assignment replaces the outer owner before the declaration
     // shadows it. The fall-through path must still release the outer owner.
     let src = "fn main():\n\tmut x = \"a\"\n\tif true:\n\t\tx = \"b\"\n\t\tmut x = \"c\"\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -109,7 +111,8 @@ fn nested_reseat_then_shadow_keeps_fallthrough_drop() {
     // pre-branch buffer "a" leaked whenever the ENCLOSING arm was
     // skipped (64 bytes under Valgrind with heap strings).
     let src = "fn main():\n\tmut x = \"a\"\n\tif true:\n\t\tif true:\n\t\t\tx = \"b\"\n\t\tmut x = \"c\"\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -148,7 +151,8 @@ fn conditional_dead_reassign_still_minted_for_same_binding() {
     // reseat of the SAME binding still honors the record and drops the
     // pre-branch buffer on the untouched arms.
     let src = "fn main():\n\tmut x = \"a\"\n\tif true:\n\t\tx = \"b\"\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -188,7 +192,8 @@ fn conditional_dead_reassign_still_minted_for_same_binding() {
 fn copy_shadow_reassign_preserves_outer_owned_dead_store() {
     let src =
         "fn main():\n\tmut s = \"outer\"\n\tif true:\n\t\tmut s = 1\n\t\ts = 2\n\tprint(\"end\")\n";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert_eq!(
         diags
             .iter()

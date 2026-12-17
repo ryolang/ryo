@@ -6,14 +6,9 @@
 //! execution, so the work is pure CPU and deterministic, a good fit for
 //! CodSpeed's simulation instrument.
 
-use chumsky::Parser;
-use chumsky::input::Input;
 use ryo_backend::codegen::Codegen;
 use ryo_core::ownership::OwnershipSidecar;
 use ryo_core::tir::Tir;
-use ryo_core::types::InternPool;
-use ryo_frontend::grammar::{ParseState, program_parser};
-use ryo_frontend::lexer;
 
 fn main() {
     divan::main();
@@ -96,33 +91,21 @@ fn analyze(
 ) -> (
     Vec<Tir>,
     Vec<ryo_core::flow::Flow>,
-    InternPool,
-    OwnershipSidecar,
     ryo_core::compilation::CompilationContext,
+    OwnershipSidecar,
 ) {
     let mut context = ryo_core::compilation::CompilationContext::new();
     let source_id = context.register_source(std::path::PathBuf::from("bench.ryo"), src.into());
-    let source = context
-        .sources()
-        .get(source_id)
-        .expect("bench source must resolve");
-    let mut pool = InternPool::new();
-    let mut sink = ryo_core::diag::DiagSink::new();
-    let tokens = lexer::lex(source, &mut pool, &mut sink);
-    assert!(!sink.has_errors(), "lex should succeed");
-    let token_stream = tokens[..].split_token_span(lexer::eoi(source_id, src.len()));
-    let mut state = ParseState::with_source(pool, source_id);
-    program_parser()
-        .parse_with_state(token_stream, &mut state)
-        .into_result()
-        .expect("parse should succeed");
-    let (ast, mut pool) = state.into_parts();
+    let (ast, parse_diags) = {
+        let (source, pool) = context.source_and_pool_mut(source_id).expect("source");
+        ryo_frontend::parse::parse_source(source, pool).expect("parse")
+    };
+    assert!(parse_diags.is_empty(), "parse should succeed");
     let mut astgen_sink = ryo_core::diag::DiagSink::new();
-    let uir = ryo_frontend::astgen::generate(&ast, &mut pool, &mut astgen_sink);
+    let uir = ryo_frontend::astgen::generate(&ast, context.pool_mut(), &mut astgen_sink);
     let mut sema_sink = ryo_core::diag::DiagSink::new();
     let tirs = ryo_frontend::sema::analyze(
         &uir,
-        &mut pool,
         &mut sema_sink,
         src,
         std::path::Path::new("bench.ryo"),
@@ -131,24 +114,26 @@ fn analyze(
     assert!(!sema_sink.has_errors(), "sema should succeed");
     let flows: Vec<ryo_core::flow::Flow> = tirs
         .iter()
-        .map(|t| ryo_core::flow::Flow::build(t, &pool))
+        .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
         .collect();
     let mut ownership_sink = ryo_core::diag::DiagSink::new();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut ownership_sink);
+    let sidecar =
+        ryo_frontend::ownership::check(&tirs, &flows, context.pool(), &mut ownership_sink);
     assert!(!ownership_sink.has_errors(), "ownership should succeed");
-    (tirs, flows, pool, sidecar, context)
+    (tirs, flows, context, sidecar)
 }
 
 fn bench_codegen(bencher: divan::Bencher, src: &str) {
     bencher
         .with_inputs(|| analyze(src))
-        .bench_values(|(tirs, flows, pool, sidecar, _context)| {
+        .bench_values(|(tirs, flows, context, sidecar)| {
+            let pool = context.pool();
             let mut codegen = Codegen::new_jit().expect("JIT codegen should initialize");
             let (main_id, _) = codegen
                 .compile(
                     divan::black_box(&tirs),
                     divan::black_box(&flows),
-                    &pool,
+                    pool,
                     &sidecar,
                     false,
                 )

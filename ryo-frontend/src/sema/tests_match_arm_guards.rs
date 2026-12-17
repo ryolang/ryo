@@ -18,8 +18,9 @@ fn anon_arm_literal_guards_reach_the_typed_wire() {
     // guard list; the `y` bind rides the bindings. Both decode from the
     // typed Match view.
     let src = "fn main():\n\tp = {x=1, y=2}\n\tr = match p:\n\t\t{x=0, y=py}: py\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("guarded anon arm compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("guarded anon arm compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     assert_eq!(main.inst(m).ty, pool.int());
     let view = main.match_view(m);
@@ -49,8 +50,9 @@ fn anon_arm_literal_guards_reach_the_typed_wire() {
 fn positional_anon_arm_guards_reach_the_typed_wire() {
     // `(0, _):` — tuple sugar; element 0 is the literal constraint.
     let src = "fn main():\n\tp = {x=1, y=2}\n\tr = match p:\n\t\t(0, _): 1\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("positional guarded arm compiles");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("positional guarded arm compiles");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     let arm0 = view.arm(0);
@@ -63,16 +65,18 @@ fn non_anon_arms_carry_empty_guard_lists() {
     // Variant and literal arms encode their matching entirely in the
     // discriminant — their guard lists are empty.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tr = match o:\n\t\tOpt.Some(v): v\n\t\tOpt.None: 0\n";
-    let (tirs, pool) = run(src).expect("variant arms compile");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("variant arms compile");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     assert_eq!(view.arm(0).guard_count(), 0);
     assert_eq!(view.arm(1).guard_count(), 0);
 
     let src = "fn main():\n\tn = 5\n\tr = match n:\n\t\t0: 1\n\t\t_: 0\n";
-    let (tirs, pool) = run(src).expect("literal arms compile");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("literal arms compile");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_in_var_init(main, 1);
     let view = main.match_view(m);
     assert_eq!(view.arm(0).guard_count(), 0);
@@ -84,8 +88,9 @@ fn break_arm_terminates_the_value_match_arm() {
     // R13: inside a loop, `Some(v): break` is a terminating arm — the
     // match types as int (never-compatible at the join), no E0135.
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tmut x = 0\n\twhile true:\n\t\tx = match o:\n\t\t\tOpt.Some(v): break\n\t\t\tOpt.None: 0\n\t\tx += 1\n";
-    let (tirs, pool) = run(src).expect("break arm is terminating");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("break arm is terminating");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let while_stmt = stmt_at(main, 2);
     let while_body = main.while_loop_view(while_stmt).body;
     let assign = while_body.at(0);
@@ -103,8 +108,9 @@ fn break_arm_terminates_the_value_match_arm() {
 #[test]
 fn continue_arm_terminates_the_value_match_arm() {
     let src = "enum Opt:\n\tSome(value: int)\n\tNone\n\nfn main():\n\to = Opt.Some{value=5}\n\tmut x = 0\n\twhile true:\n\t\tx = match o:\n\t\t\tOpt.Some(v): continue\n\t\t\tOpt.None: 0\n\t\tx += 1\n";
-    let (tirs, pool) = run(src).expect("continue arm is terminating");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("continue arm is terminating");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let while_stmt = stmt_at(main, 2);
     let while_body = main.while_loop_view(while_stmt).body;
     let m = main.assign_view(while_body.at(0)).value;

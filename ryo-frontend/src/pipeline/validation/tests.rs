@@ -1,6 +1,8 @@
 use super::*;
 use crate::pipeline::BuiltProgram;
+use ryo_core::compilation::CompilationContext;
 use ryo_core::declaration::DeclId;
+use ryo_core::source::SourceId;
 use ryo_core::tir::{
     BindingId, Discriminant, TirBuilder, TirData, TirParam, TirRef, TirTag, TypedMatchArm,
     TypedMatchBody, match_extra,
@@ -763,4 +765,72 @@ fn rejects_out_of_range_anonymous_struct_match_binding() {
     tir.extra[range.offset as usize + match_extra::ARMS_START + 7] = 1;
 
     reject(tir, &pool, "match binding field index");
+}
+
+fn register_sourced_main(context: &mut CompilationContext, source: SourceId) -> DeclId {
+    let span = ryo_core::span::Span::in_source(source, 0, 4);
+    let uir = {
+        let pool = context.pool_mut();
+        let name = pool.intern_str("main");
+        let mut uir = ryo_core::uir::Uir::new().with_layout_context(pool);
+        uir.func_bodies.push(ryo_core::uir::FuncBody {
+            name,
+            params: vec![],
+            return_type: None,
+            body: ryo_core::extra::ExtraRange { offset: 0, len: 0 },
+            span,
+        });
+        uir
+    };
+    context.register_declarations(&uir).unwrap().functions[0]
+}
+
+fn sourced_cleanup(context: &CompilationContext, decl: DeclId) -> crate::pipeline::CleanupProgram {
+    let pool = context.pool();
+    let span = context.declarations().function(decl).unwrap().span;
+    let name = pool.find_str("main").unwrap();
+    let mut builder = TirBuilder::new(name, vec![], pool.void(), span)
+        .with_decl(decl)
+        .with_layout_context(pool);
+    let end = builder.return_void(pool.void(), span);
+    let tir = builder.finish(&[end]);
+    BuiltProgram::build(vec![tir], pool)
+        .analyze(pool, &mut ryo_core::diag::DiagSink::new())
+        .expect("synthetic source-backed artifact should analyze")
+}
+
+#[test]
+fn backend_transition_uses_the_context_pool_for_current_rebuilt_artifacts() {
+    let mut context = CompilationContext::new();
+    let old_source = context.register_source("main.ryo".into(), "first".into());
+    let old_decl = register_sourced_main(&mut context, old_source);
+    let old_cleanup = sourced_cleanup(&context, old_decl);
+    let new_source = context.replace_source(old_source, "second".into()).unwrap();
+    let new_decl = register_sourced_main(&mut context, new_source);
+    let new_cleanup = sourced_cleanup(&context, new_decl);
+
+    let error = old_cleanup
+        .require_backend_transition(&context)
+        .expect_err("the old source revision must not publish");
+    assert!(error.contains("stale declaration"), "{error}");
+    let _ready = new_cleanup
+        .require_backend_transition(&context)
+        .expect("the rebuilt artifact must publish through the context pool");
+}
+
+#[test]
+fn backend_transition_rejects_artifacts_from_a_foreign_pool() {
+    let mut source_context = CompilationContext::new();
+    let source = source_context.register_source("main.ryo".into(), "first".into());
+    let decl = register_sourced_main(&mut source_context, source);
+    let cleanup = sourced_cleanup(&source_context, decl);
+    let foreign_context = CompilationContext::new();
+
+    let error = cleanup
+        .require_backend_transition(&foreign_context)
+        .expect_err("foreign artifacts must not publish");
+    assert!(
+        error.contains("different type and layout context"),
+        "{error}"
+    );
 }

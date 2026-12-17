@@ -1,45 +1,28 @@
-use chumsky::Parser;
-use chumsky::input::Input;
 use ryo_backend::codegen::Codegen;
 use ryo_core::ownership::OwnershipSidecar;
 use ryo_core::tir::Tir;
-use ryo_core::types::InternPool;
-use ryo_frontend::grammar::{ParseState, program_parser};
-use ryo_frontend::lexer;
 
 fn analyze(
     src: &str,
 ) -> (
     Vec<Tir>,
     Vec<ryo_core::flow::Flow>,
-    InternPool,
-    OwnershipSidecar,
     ryo_core::compilation::CompilationContext,
+    OwnershipSidecar,
 ) {
     let mut context = ryo_core::compilation::CompilationContext::new();
     let source_id = context.register_source(std::path::PathBuf::from("test.ryo"), src.into());
-    let source = context
-        .sources()
-        .get(source_id)
-        .expect("test source must resolve");
-    let mut pool = InternPool::new();
-    let mut sink = ryo_core::diag::DiagSink::new();
-    let tokens = lexer::lex(source, &mut pool, &mut sink);
-    assert!(!sink.has_errors(), "lex should succeed");
-    let token_stream = tokens[..].split_token_span(lexer::eoi(source_id, src.len()));
-    let mut state = ParseState::with_source(pool, source_id);
-    program_parser()
-        .parse_with_state(token_stream, &mut state)
-        .into_result()
-        .expect("parse should succeed");
-    let (ast, mut pool) = state.into_parts();
+    let (ast, parse_diags) = {
+        let (source, pool) = context.source_and_pool_mut(source_id).expect("source");
+        ryo_frontend::parse::parse_source(source, pool).expect("parse")
+    };
+    assert!(parse_diags.is_empty(), "parse should succeed");
     let mut astgen_sink = ryo_core::diag::DiagSink::new();
-    let uir = ryo_frontend::astgen::generate(&ast, &mut pool, &mut astgen_sink);
+    let uir = ryo_frontend::astgen::generate(&ast, context.pool_mut(), &mut astgen_sink);
     assert!(!astgen_sink.has_errors(), "astgen should succeed");
     let mut sema_sink = ryo_core::diag::DiagSink::new();
     let tirs = ryo_frontend::sema::analyze(
         &uir,
-        &mut pool,
         &mut sema_sink,
         src,
         std::path::Path::new("test.ryo"),
@@ -53,32 +36,27 @@ fn analyze(
     let mut ownership_sink = ryo_core::diag::DiagSink::new();
     let flows: Vec<ryo_core::flow::Flow> = tirs
         .iter()
-        .map(|t| ryo_core::flow::Flow::build(t, &pool))
+        .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
         .collect();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut ownership_sink);
+    let sidecar =
+        ryo_frontend::ownership::check(&tirs, &flows, context.pool(), &mut ownership_sink);
     assert!(!ownership_sink.has_errors(), "ownership should succeed");
-    (tirs, flows, pool, sidecar, context)
+    (tirs, flows, context, sidecar)
 }
 
-fn clif_of(
-    src: &str,
-) -> (
-    String,
-    Vec<Tir>,
-    InternPool,
-    ryo_core::compilation::CompilationContext,
-) {
-    let (tirs, flows, pool, sidecar, context) = analyze(src);
+fn clif_of(src: &str) -> (String, Vec<Tir>, ryo_core::compilation::CompilationContext) {
+    let (tirs, flows, context, sidecar) = analyze(src);
+    let pool = context.pool();
     let mut codegen = Codegen::new_jit().expect("JIT codegen should initialize");
     let clif = codegen
-        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
         .expect("codegen should succeed");
-    (clif, tirs, pool, context)
+    (clif, tirs, context)
 }
 
 #[test]
 fn empty_try_and_catch_dispatch_has_no_zero_sized_payload_storage() {
-    let (clif, tirs, pool, _context) = clif_of(
+    let (clif, tirs, context) = clif_of(
         r#"fn inner() -> !int:
 	return 7
 fn middle() -> !int:
@@ -92,6 +70,7 @@ fn main():
 	print(int_to_str(value))
 "#,
     );
+    let pool = context.pool();
 
     for name in ["inner", "middle", "outer"] {
         let tir = tirs
@@ -121,7 +100,7 @@ fn main():
 
 #[test]
 fn empty_to_explicit_try_has_no_error_payload_tag_load() {
-    let (clif, _tirs, _pool, _context) = clif_of(
+    let (clif, _tirs, _context) = clif_of(
         r#"error A
 fn inner() -> !int:
 	return 7

@@ -18,8 +18,9 @@ fn main():
 	narrowed = Holder{value=narrow()}
 	exact = Holder{value=wide()}
 "#;
-    let (tirs, pool) = run(src).expect("named struct fields should coerce");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("named struct fields should coerce");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     for index in 0..3 {
         let decl = main.var_decl_view(stmt_at(main, index));
         let literal = main.struct_lit_view(decl.initializer);
@@ -47,8 +48,9 @@ fn main():
 	narrowed: {value: (A | B)!int} = {value=narrow()}
 	exact: {value: (A | B)!int} = {value=wide()}
 "#;
-    let (tirs, pool) = run(src).expect("anonymous struct fields should coerce");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("anonymous struct fields should coerce");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     for index in 0..3 {
         let decl = main.var_decl_view(stmt_at(main, index));
         let literal = main.struct_lit_view(decl.initializer);
@@ -76,8 +78,9 @@ fn main():
 	anonymous = AnonymousNested{value={value=1}}
 	named = NamedNested{value=Holder{value=A}}
 "#;
-    let (tirs, pool) = run(src).expect("nested struct fields should coerce");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("nested struct fields should coerce");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     for index in 0..2 {
         let decl = main.var_decl_view(stmt_at(main, index));
         let outer = main.struct_lit_view(decl.initializer);

@@ -669,14 +669,15 @@ fn inout_view_does_not_schedule_callee_param_free() {
 #[test]
 fn same_named_move_params_release_each_parameter_by_index() {
     let src = "fn dup(move x: str, move x: str):\n\treturn\n";
-    let (diags, sidecar, tirs, pool) = check_src_full(src);
+    let (diags, sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
         "diagnostics: {diags:?}"
     );
-    let flow = ryo_core::flow::Flow::build(&tirs[0], &pool);
+    let flow = ryo_core::flow::Flow::build(&tirs[0], pool);
     let param_indices: Vec<_> = flow
         .places
         .iter()
@@ -704,14 +705,15 @@ fn same_named_move_params_release_each_parameter_by_index() {
 #[test]
 fn same_named_move_and_inout_params_distinguish_cleanup_and_escape() {
     let src = "fn dup(move x: str, inout x: str):\n\treturn\n";
-    let (diags, sidecar, tirs, pool) = check_src_full(src);
+    let (diags, sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
         "diagnostics: {diags:?}"
     );
-    let flow = ryo_core::flow::Flow::build(&tirs[0], &pool);
+    let flow = ryo_core::flow::Flow::build(&tirs[0], pool);
     let param_indices: Vec<_> = flow
         .places
         .iter()
@@ -745,14 +747,15 @@ fn same_named_move_and_inout_params_distinguish_cleanup_and_escape() {
 #[test]
 fn duplicate_named_inout_params_do_not_mix_reseat_drops() {
     let src = "fn dup(inout x: str, inout x: str, cond: bool):\n\tif cond:\n\t\tx = \"reseat_012345678901234567890123456789\" + \"!\"\n\t\tmut x = \"shadow_012345678901234567890123456789\" + \"?\"\n\t\tprint(x)\n";
-    let (diags, sidecar, tirs, pool) = check_src_full(src);
+    let (diags, sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags
             .iter()
             .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
         "diagnostics: {diags:?}"
     );
-    let flow = ryo_core::flow::Flow::build(&tirs[0], &pool);
+    let flow = ryo_core::flow::Flow::build(&tirs[0], pool);
     let drops = &sidecar.functions[0].drops;
     assert_eq!(
         drops

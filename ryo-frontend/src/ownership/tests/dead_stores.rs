@@ -22,7 +22,8 @@ fn nested_control_dead_store_pass_uses_binding_generations() {
         "\t\t\ti += 1\n",
         "\treturn total\n",
     );
-    let (diags, _sidecar, tirs, pool) = check_src_full(src);
+    let (diags, _sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     let mut dead: Vec<_> = diags
         .iter()
         .filter(|d| d.code == DiagCode::DeadStore)
@@ -38,8 +39,8 @@ fn nested_control_dead_store_pass_uses_binding_generations() {
         "diagnostics: {diags:?}"
     );
 
-    let flow = Flow::build(&tirs[0], &pool);
-    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &pool);
+    let flow = Flow::build(&tirs[0], pool);
+    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, pool);
     let mut pending: Vec<_> = analysis
         .pending()
         .map(|(_, entry)| pool.str(entry.0))
@@ -181,7 +182,8 @@ fn dead_read_does_not_hide_match_binding_dead_store() {
         "\t\tNone:\n",
         "\t\t\treturn 0\n",
     );
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags.iter().any(|d| {
             d.code == DiagCode::DeadStore && d.message == "value `v` is declared but never used"
@@ -193,7 +195,7 @@ fn dead_read_does_not_hide_match_binding_dead_store() {
         .find(|&r| tirs[0].inst(r).tag == TirTag::Match)
         .expect("match instruction");
     let token = tirs[0]
-        .match_by_move_owner_refs(m, &pool)
+        .match_by_move_owner_refs(m, pool)
         .into_iter()
         .next()
         .expect("binding token");
@@ -219,7 +221,8 @@ fn dead_move_does_not_suppress_live_dead_store_cleanup() {
         "\treturn\n",
         "\tconsume(s)\n",
     );
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         diags.iter().any(|d| {
             d.code == DiagCode::DeadStore && d.message == "value `s` is declared but never used"
@@ -400,8 +403,8 @@ fn revisit_merge_preserves_last_cleanup_generation() {
         .filter(|&r| tirs[0].inst(r).tag == TirTag::Assign)
         .collect();
     assert_eq!(assignments.len(), 2);
-    let flow = Flow::build(&tirs[0], &_pool);
-    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &_pool);
+    let flow = Flow::build(&tirs[0], _pool.pool());
+    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, _pool.pool());
     let pending: Vec<_> = analysis.pending().map(|(_, entry)| entry).collect();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(

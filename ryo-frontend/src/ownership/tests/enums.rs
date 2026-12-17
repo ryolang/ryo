@@ -50,7 +50,8 @@ fn conditional_enum_move_schedules_branch_gated_free() {
     // skips the owner: the else-arm's still-Valid buffer needs an
     // arm-conditional Free or it leaks on the taken path's complement.
     let src = "enum Opt:\n\tSome(str)\n\tEmpty\n\nfn take(move o: Opt):\n\tprint(o)\n\nfn main():\n\tmut o = Opt.Some(\"alice\")\n\tc = true\n\tif c:\n\t\ttake(o)\n\telse:\n\t\tprint(o)\n";
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         !diags
             .iter()
@@ -71,7 +72,7 @@ fn conditional_enum_move_schedules_branch_gated_free() {
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[main_idx].inst(r).tag == ryo_core::tir::TirTag::EnumLit)
         .expect("the enum owner's EnumLit");
-    let flow = build_flow(&tirs[main_idx], &pool);
+    let flow = build_flow(&tirs[main_idx], pool);
     let if_stmt = (1..tirs[main_idx].instructions.len())
         .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
         .find(|&r| tirs[main_idx].inst(r).tag == ryo_core::tir::TirTag::IfStmt)
@@ -190,7 +191,8 @@ fn outer() -> (A | B)!str:
 	print(local)
 	return value
 "#;
-    let (diags, mut sidecar, tirs, pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
     assert!(
         !diags
             .iter()
@@ -231,7 +233,7 @@ fn outer() -> (A | B)!str:
         "the ordinary return epilogue must clean the live local exactly once; got {:?}",
         sidecar.drops
     );
-    let tokens = outer.match_by_move_owner_refs(try_match, &pool);
+    let tokens = outer.match_by_move_owner_refs(try_match, pool);
     assert_eq!(tokens.len(), 2, "success and error payloads each move once");
     let error_token = tokens[1];
     assert!(

@@ -1,7 +1,6 @@
 use crate::output::write_stdout;
 use ryo_backend::codegen;
 use ryo_core::errors::CompilerError;
-use ryo_core::types::InternPool;
 use std::path::Path;
 
 use super::diagnostics::fail_with_diags;
@@ -19,8 +18,8 @@ use super::{compilation_from_source, read_source_file};
 /// forwarded to the program and published to the runtime's argv storage
 /// by the entry shim before `main`'s first instruction; a synthetic
 /// argv[0] — the source file path — is prepended so argc/argv match the
-/// AOT binary's C-runtime table (argv[0] = invocation path, included in
-/// the count). Callers with no program arguments pass `&[]`.
+/// AOT binary's C-runtime table (argv[0] = invocation path, included
+/// in the count). Callers with no program arguments pass `&[]`.
 pub fn run_file(
     file: &Path,
     emit: &[EmitKind],
@@ -28,22 +27,23 @@ pub fn run_file(
     show_inferred_errors: bool,
 ) -> Result<i32, CompilerError> {
     let (mut context, source_id) = compilation_from_source(file, read_source_file(file)?)?;
-    let source = context.sources().get(source_id)?;
-    let mut pool = InternPool::new();
+    let parsed = {
+        let (source, pool) = context.source_and_pool_mut(source_id)?;
+        ryo_frontend::parse::parse_source(source, pool)
+    };
     let want = EmitSet::from_args(emit);
-    let (program, parse_diags) = match ryo_frontend::parse::parse_source(source, &mut pool) {
+    let (program, parse_diags) = match parsed {
         Ok(v) => v,
         Err(diags) => return Err(fail_with_diags(diags, context.sources())),
     };
 
     if want.ast {
-        display_ast(&program, &pool)?;
+        display_ast(&program, context.pool())?;
         write_stdout(format_args!("\n"))?;
     }
 
     let (uir, analyzed) = lower_and_analyze(
         &program,
-        &mut pool,
         &mut context,
         source_id,
         file,
@@ -51,22 +51,22 @@ pub fn run_file(
         show_inferred_errors,
     )?;
     let backend = analyzed
-        .require_backend_transition(&context, &pool)
+        .require_backend_transition(&context)
         .map_err(CompilerError::CodegenError)?;
     let tirs = backend.tirs();
     let flows = backend.flows();
     let sidecar = backend.cleanup();
 
     if want.uir {
-        display_uir(&uir, &pool)?;
+        display_uir(&uir, backend.pool())?;
         write_stdout(format_args!("\n"))?;
     }
     if want.tir {
-        display_tir(tirs, &pool)?;
+        display_tir(tirs, backend.pool())?;
         write_stdout(format_args!("\n"))?;
     }
     if want.flow {
-        display_flow(tirs, flows, sidecar, &pool)?;
+        display_flow(tirs, flows, sidecar, backend.pool())?;
     }
 
     // Cranelift needs only the analyzed bodies and type pool, not the
@@ -83,7 +83,7 @@ pub fn run_file(
     }
 
     drop(backend);
-    drop((analyzed, pool, context));
+    drop((analyzed, context));
     let mut argv = Vec::with_capacity(program_args.len() + 1);
     argv.push(file.to_string_lossy().into_owned());
     argv.extend_from_slice(program_args);

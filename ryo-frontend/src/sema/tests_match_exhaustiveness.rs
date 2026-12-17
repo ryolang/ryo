@@ -23,7 +23,7 @@ use std::path::Path;
 /// warnings never pile onto errors; the driver instead flushes them
 /// via `analyze_buffered` when the whole unit is clean. Combined
 /// E0129+W0005 inputs need both sides visible.
-fn run_buffered(input: &str) -> (Vec<Tir>, Vec<Diag>, InternPool) {
+fn run_buffered(input: &str) -> (Vec<Tir>, Vec<Diag>, CompilationContext) {
     let mut pool = InternPool::new();
     let mut lex_sink = DiagSink::new();
     let tokens = lex(input, &mut pool, &mut lex_sink);
@@ -45,18 +45,12 @@ fn run_buffered(input: &str) -> (Vec<Tir>, Vec<Diag>, InternPool) {
 
     let mut sink = DiagSink::new();
     let uir = astgen::generate(&ast, &mut pool, &mut sink);
-    let mut context = CompilationContext::new();
-    let (tirs, warnings) = analyze_buffered(
-        &uir,
-        &mut pool,
-        &mut sink,
-        input,
-        Path::new("<test>"),
-        &mut context,
-    );
+    let mut context = CompilationContext::with_pool(pool);
+    let (tirs, warnings) =
+        analyze_buffered(&uir, &mut sink, input, Path::new("<test>"), &mut context);
     let mut diags = sink.into_diags();
     diags.extend(warnings);
-    (tirs, diags, pool)
+    (tirs, diags, context)
 }
 
 #[test]
@@ -260,8 +254,9 @@ fn arm_after_wildcard_is_w0005_warning() {
     // Warning-only unit: sema succeeds and the match still types as the
     // joined arm type (both arms yield int) — warnings must not poison
     // the emission.
-    let (tirs, pool) = run(src).expect("a redundant arm is a warning, not an error");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("a redundant arm is a warning, not an error");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let m = match_stmt_operand(main, 0);
     assert!(
         matches!(main.inst(m).tag, TirTag::Match),

@@ -453,7 +453,8 @@ fn main():
 \t\tprint(s)
 \tprint(s)
 ";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -545,7 +546,8 @@ fn f(c1: bool, c2: bool):
 fn main():
 \tf(true, false)
 ";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()
@@ -640,7 +642,8 @@ fn f(c1: bool, c2: bool) -> int:
 fn main():
 \tf(true, false)
 ";
-    let (diags, mut sidecar, tirs, mut pool) = check_src_full(src);
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
     assert!(
         diags
             .iter()

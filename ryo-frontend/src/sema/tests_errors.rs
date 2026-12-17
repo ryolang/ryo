@@ -12,12 +12,13 @@ fn explicit_and_inferred_error_union_signatures_resolve() {
                fn many() -> (B | A | A)!str:\n\tpanic(\"x\")\n\
                fn inferred() -> !str:\n\tpanic(\"x\")\n\
                fn void_success() -> A!void:\n\tpanic(\"x\")\n";
-    let (tirs, pool) = run(src).expect("error union signatures should resolve");
+    let (tirs, context) = run(src).expect("error union signatures should resolve");
+    let pool = context.pool();
 
-    let one = tir_named(&tirs, &pool, "one").return_type;
-    let many = tir_named(&tirs, &pool, "many").return_type;
-    let inferred = tir_named(&tirs, &pool, "inferred").return_type;
-    let void_success = tir_named(&tirs, &pool, "void_success").return_type;
+    let one = tir_named(&tirs, pool, "one").return_type;
+    let many = tir_named(&tirs, pool, "many").return_type;
+    let inferred = tir_named(&tirs, pool, "inferred").return_type;
+    let void_success = tir_named(&tirs, pool, "void_success").return_type;
     assert_eq!(pool.display(one).to_string(), "A!str");
     assert_eq!(pool.display(many).to_string(), "(A | B)!str");
     assert_eq!(pool.display(inferred).to_string(), "!str");
@@ -32,8 +33,9 @@ fn explicit_and_inferred_error_union_signatures_resolve() {
 fn later_declared_error_resolves_with_owned_payload() {
     let src = "fn f() -> Later!void:\n\tpanic(\"x\")\n\
                error Later(str)\n";
-    let (tirs, pool) = run(src).expect("later error declaration should resolve");
-    let return_type = tir_named(&tirs, &pool, "f").return_type;
+    let (tirs, context) = run(src).expect("later error declaration should resolve");
+    let pool = context.pool();
+    let return_type = tir_named(&tirs, pool, "f").return_type;
     let error_set = pool.error_union_view(return_type).error_set;
     assert_eq!(pool.kind(error_set), TypeKind::DeclaredError);
     assert_eq!(pool.display(error_set).to_string(), "Later");
@@ -59,7 +61,8 @@ fn failed_error_union_field_coercion_recovers_with_unreachable() {
     let independent = "error E\nfn take(value: {result: E!int, count: int}):\n\treturn\nfn main():\n\ttake({result=true, count=false})\n";
 
     for (src, expected_diagnostics) in [(named, 1), (anonymous, 1), (independent, 2)] {
-        let (tirs, diags, pool) = run_with_errors(src);
+        let (tirs, diags, context) = run_with_errors(src);
+        let pool = context.pool();
         assert_eq!(
             count_code(&diags, DiagCode::TypeMismatch),
             expected_diagnostics,
@@ -76,8 +79,8 @@ fn failed_error_union_field_coercion_recovers_with_unreachable() {
                 .skip(1)
                 .any(|inst| inst.tag == TirTag::Unreachable && inst.ty == pool.error_type())
         }));
-        crate::pipeline::BuiltProgram::build(tirs, &pool)
-            .analysis_ready(&pool)
+        crate::pipeline::BuiltProgram::build(tirs, pool)
+            .analysis_ready(pool)
             .expect("diagnosed field coercions must leave inspectable artifacts");
     }
 }
@@ -199,7 +202,7 @@ fn explicit_empty_error_set_is_rejected_during_sema() {
     let uir = astgen::generate(&ast, &mut pool, &mut sink);
     assert!(!sink.has_errors(), "AstGen preserves the invalid union");
     let mut context = CompilationContext::new();
-    let _ = analyze(
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -223,8 +226,9 @@ fn error_union_member_must_be_a_declared_error() {
 fn unit_positional_and_named_errors_construct_enum_literals() {
     let src = "error Unit\nerror Positional(int, str)\nerror Named(status: int, message: str)\n\
                fn main():\n\tu = Unit\n\tp = Positional(7, \"seven\")\n\tn = Named(message=\"seven\", status=7)\n";
-    let (tirs, pool) = run(src).expect("declared errors should construct");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("declared errors should construct");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let literals: Vec<_> = main
         .instructions
         .iter()
@@ -314,18 +318,19 @@ fn rejected_return_assert_recovers_with_unreachable() {
             "error E\nfn check() -> E!int:\n\treturn assert(true, \"ok\")\n",
         ),
     ] {
-        let (tirs, diags, pool) = run_with_errors(src);
+        let (tirs, diags, context) = run_with_errors(src);
+        let pool = context.pool();
         assert_eq!(count_code(&diags, DiagCode::TypeMismatch), 1, "{diags:?}");
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        let main = tir_named(&tirs, &pool, name);
+        let main = tir_named(&tirs, pool, name);
         let root = stmt_at(main, 0);
         let TirData::UnOp(operand) = main.inst(root).data else {
             panic!("return must have an operand")
         };
         assert_eq!(main.inst(operand).tag, TirTag::Unreachable);
         assert_eq!(main.inst(operand).ty, pool.error_type());
-        crate::pipeline::BuiltProgram::build(tirs, &pool)
-            .analysis_ready(&pool)
+        crate::pipeline::BuiltProgram::build(tirs, pool)
+            .analysis_ready(pool)
             .expect("rejected return expressions must leave inspectable artifacts");
     }
 }
@@ -333,8 +338,9 @@ fn rejected_return_assert_recovers_with_unreachable() {
 #[test]
 fn borrowed_error_union_alias_forwarding_preserves_ownership() {
     let src = "errors IoError:\n\tEof\n\tReadFailed(str)\nfn take(value: (IoError.Eof | IoError.ReadFailed)!str):\n\treturn\nfn forward(value: IoError!str):\n\ttake(value)\nfn main():\n\tforward(IoError.Eof)\n";
-    let (tirs, pool) = run(src).expect("equivalent union spellings should type-check");
-    let forward = tir_named(&tirs, &pool, "forward");
+    let (tirs, context) = run(src).expect("equivalent union spellings should type-check");
+    let pool = context.pool();
+    let forward = tir_named(&tirs, pool, "forward");
     assert!(
         forward
             .instructions
@@ -343,8 +349,8 @@ fn borrowed_error_union_alias_forwarding_preserves_ownership() {
             .any(|inst| { inst.tag == TirTag::ErrorUnionCoerce })
     );
     let mut sink = DiagSink::new();
-    crate::pipeline::BuiltProgram::build(tirs, &pool)
-        .analyze(&pool, &mut sink)
+    crate::pipeline::BuiltProgram::build(tirs, pool)
+        .analyze(pool, &mut sink)
         .expect("equivalent union spellings must preserve borrowed parameters");
     assert!(!sink.has_errors(), "{sink:?}");
 }
@@ -364,8 +370,9 @@ fn coerced_borrow_and_move_share_source_owner() {
         ),
     ] {
         let src = format!("{declarations}{main}");
-        let (tirs, pool) = run(&src).expect("call should type-check");
-        let main_tir = tir_named(&tirs, &pool, "main").clone();
+        let (tirs, context) = run(&src).expect("call should type-check");
+        let pool = context.pool();
+        let main_tir = tir_named(&tirs, pool, "main").clone();
         assert!(
             main_tir
                 .instructions
@@ -374,8 +381,8 @@ fn coerced_borrow_and_move_share_source_owner() {
                 .any(|inst| inst.tag == TirTag::ErrorUnionCoerce)
         );
         let mut sink = DiagSink::new();
-        let analyzed = crate::pipeline::BuiltProgram::build(tirs, &pool)
-            .analyze(&pool, &mut sink)
+        let analyzed = crate::pipeline::BuiltProgram::build(tirs, pool)
+            .analyze(pool, &mut sink)
             .expect("ownership analysis should complete");
         let flow = analyzed
             .tirs()
@@ -437,9 +444,10 @@ fn returns_and_typed_bindings_wrap_success_and_error_values() {
                fn success() -> (A | B)!int:\n\treturn 7\n\
                fn failure() -> (A | B)!int:\n\treturn A\n\
                fn locals() -> A!int:\n\tvalue: A!int = 1\n\terr: A!int = A\n\treturn value\n";
-    let (tirs, pool) = run(src).expect("union coercions should succeed");
+    let (tirs, context) = run(src).expect("union coercions should succeed");
+    let pool = context.pool();
     for name in ["success", "failure"] {
-        let tir = tir_named(&tirs, &pool, name);
+        let tir = tir_named(&tirs, pool, name);
         let ret = stmt_at(tir, 0);
         let TirData::UnOp(operand) = tir.inst(ret).data else {
             panic!("return must have an operand")
@@ -447,7 +455,7 @@ fn returns_and_typed_bindings_wrap_success_and_error_values() {
         assert_eq!(tir.inst(operand).tag, TirTag::ErrorUnionCoerce, "{name}");
         assert_eq!(tir.inst(operand).ty, tir.return_type);
     }
-    let locals = tir_named(&tirs, &pool, "locals");
+    let locals = tir_named(&tirs, pool, "locals");
     for index in 0..2 {
         let decl = locals.var_decl_view(stmt_at(locals, index));
         assert_eq!(locals.inst(decl.initializer).tag, TirTag::ErrorUnionCoerce);
@@ -459,8 +467,9 @@ fn returns_and_typed_bindings_wrap_success_and_error_values() {
 fn reassignment_coerces_success_error_and_narrower_union() {
     let src = "error A\nerror B\n\
                fn main():\n\tmut x: (A | B)!int = 1\n\tx = 2\n\tx = A\n\tmut narrow: A!int = 3\n\tx = narrow\n";
-    let (tirs, pool) = run(src).expect("union reassignment should coerce");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("union reassignment should coerce");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     for index in [1, 2, 4] {
         let value = main.assign_view(stmt_at(main, index)).value;
         assert_eq!(main.inst(value).tag, TirTag::ErrorUnionCoerce);
@@ -474,8 +483,9 @@ fn field_assignment_coerces_success_error_and_narrower_union() {
                fn wide() -> (A | B)!int:\n\treturn 0\n\
                fn narrow() -> A!int:\n\treturn 3\n\
                fn main():\n\tmut h = Holder{value=wide()}\n\th.value = 2\n\th.value = A\n\th.value = narrow()\n";
-    let (tirs, pool) = run(src).expect("union field assignment should coerce");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("union field assignment should coerce");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     for index in 1..=3 {
         let value = main.field_assign_view(stmt_at(main, index)).value;
         assert_eq!(main.inst(value).tag, TirTag::ErrorUnionCoerce);
@@ -491,7 +501,8 @@ fn call_arguments_coerce_success_error_set_and_narrower_union() {
                fn wide() -> (A | B)!int:\n\treturn B\n\
                fn from_set() -> int:\n\treturn wide() catch as err:\n\t\t_: take(err)\n\
                fn main():\n\ttake(1)\n\ttake(A)\n\ttake(narrow())\n";
-    let (tirs, pool) = run(src).expect("union call arguments should coerce");
+    let (tirs, context) = run(src).expect("union call arguments should coerce");
+    let pool = context.pool();
     let take = pool.find_str("take").expect("take is interned");
     let calls: Vec<_> = tirs
         .iter()
@@ -516,8 +527,9 @@ fn narrower_unions_widen_but_narrowing_is_rejected() {
     let src = "error A\nerror B\n\
                fn narrow() -> A!int:\n\treturn 1\n\
                fn wide() -> (A | B)!int:\n\tvalue = narrow()\n\treturn value\n";
-    let (tirs, pool) = run(src).expect("subset union should widen");
-    let wide = tir_named(&tirs, &pool, "wide");
+    let (tirs, context) = run(src).expect("subset union should widen");
+    let pool = context.pool();
+    let wide = tir_named(&tirs, pool, "wide");
     let ret = stmt_at(wide, 1);
     let TirData::UnOp(operand) = wide.inst(ret).data else {
         panic!("return must have an operand")
@@ -551,8 +563,9 @@ fn incompatible_success_and_nonmember_errors_are_rejected() {
 #[test]
 fn unannotated_raw_union_bindings_remain_unions() {
     let src = "error A\nfn fail() -> A!int:\n\treturn A\nfn main():\n\tresult = fail()\n";
-    let (tirs, pool) = run(src).expect("raw inferred union binding should succeed");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("raw inferred union binding should succeed");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let decl = stmt_at(main, 0);
     assert_eq!(pool.kind(main.inst(decl).ty), TypeKind::ErrorUnion);
     let init = main.var_decl_view(decl).initializer;
@@ -564,15 +577,16 @@ fn value_bindings_shadow_error_constructors() {
     let src = "error E\n\
                fn param(E: int) -> int:\n\treturn E\n\
                fn main():\n\tE = 7\n\tvalue = E\n\tother = param(E)\n";
-    let (tirs, pool) = run(src).expect("bound values should win over error names");
-    let param = tir_named(&tirs, &pool, "param");
+    let (tirs, context) = run(src).expect("bound values should win over error names");
+    let pool = context.pool();
+    let param = tir_named(&tirs, pool, "param");
     let ret = stmt_at(param, 0);
     let TirData::UnOp(operand) = param.inst(ret).data else {
         panic!("return must have an operand")
     };
     assert_eq!(param.inst(operand).tag, TirTag::Var);
     assert_eq!(param.inst(operand).ty, pool.int());
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     let value_init = main.var_decl_view(stmt_at(main, 1)).initializer;
     assert_eq!(main.inst(value_init).tag, TirTag::Var);
     assert_eq!(main.inst(value_init).ty, pool.int());
@@ -628,8 +642,9 @@ fn direct_union_message_suggests_catching_and_binding_the_error() {
 #[test]
 fn void_success_return_wraps_ok() {
     let src = "error A\nfn succeed() -> A!void:\n\treturn\n";
-    let (tirs, pool) = run(src).expect("void success should wrap in Ok");
-    let tir = tir_named(&tirs, &pool, "succeed");
+    let (tirs, context) = run(src).expect("void success should wrap in Ok");
+    let pool = context.pool();
+    let tir = tir_named(&tirs, pool, "succeed");
     let ret = stmt_at(tir, 0);
     assert_eq!(tir.inst(ret).tag, TirTag::Return);
     let TirData::UnOp(operand) = tir.inst(ret).data else {
@@ -649,8 +664,9 @@ fn outer() -> (A | B)!str:
 	value = try inner()
 	return value
 "#;
-    let (tirs, pool) = run(src).expect("subset propagation should succeed");
-    let outer = tir_named(&tirs, &pool, "outer");
+    let (tirs, context) = run(src).expect("subset propagation should succeed");
+    let pool = context.pool();
+    let outer = tir_named(&tirs, pool, "outer");
     assert_eq!(
         outer
             .instructions
@@ -696,10 +712,11 @@ fn catch_main():
 		A: 0
 	print(value)
 "#;
-    let (tirs, pool) = run(src).expect("direct try and catch should compile");
+    let (tirs, context) = run(src).expect("direct try and catch should compile");
+    let pool = context.pool();
     let mut generated = Vec::new();
     for (function, prefix) in [("try_outer", "__ryo_try_"), ("catch_main", "__ryo_catch_")] {
-        let tir = tir_named(&tirs, &pool, function);
+        let tir = tir_named(&tirs, pool, function);
         for index in 1..tir.instructions.len() {
             let reference = TirRef::from_raw(index as u32);
             if tir.inst(reference).tag != TirTag::Match {
@@ -842,8 +859,9 @@ fn outer() -> A!void:
 	try inner()
 	return
 "#;
-    let (tirs, pool) = run(src).expect("a bare try statement should allow void success");
-    let outer = tir_named(&tirs, &pool, "outer");
+    let (tirs, context) = run(src).expect("a bare try statement should allow void success");
+    let pool = context.pool();
+    let outer = tir_named(&tirs, pool, "outer");
     let stmt = stmt_at(outer, 0);
     assert_eq!(outer.inst(stmt).tag, TirTag::ExprStmt);
     let TirData::UnOp(init) = outer.inst(stmt).data else {
@@ -875,8 +893,9 @@ fn main():
 "#;
 
     for src in [direct, &bare, nested] {
-        let (tirs, pool) = run(src).expect("catch should return its success type");
-        let main = tir_named(&tirs, &pool, "main");
+        let (tirs, context) = run(src).expect("catch should return its success type");
+        let pool = context.pool();
+        let main = tir_named(&tirs, pool, "main");
         let init = main.var_decl_view(stmt_at(main, 0)).initializer;
         assert_eq!(main.inst(init).tag, TirTag::Match, "{src}");
         assert_eq!(main.inst(init).ty, pool.str_(), "{src}");
@@ -938,8 +957,9 @@ fn main():
 		panic("failure")
 	print(value)
 "#;
-    let (tirs, pool) = run(src).expect("a diverging handler should join with Ok(int)");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("a diverging handler should join with Ok(int)");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let init = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(main.inst(init).tag, TirTag::Match);
     assert_eq!(main.inst(init).ty, pool.int());
@@ -1056,8 +1076,9 @@ fn main():
 #[test]
 fn qualified_error_members_construct_declared_errors() {
     let src = "errors IoError:\n\tEof\n\tReadFailed(str)\n\tInvalidUtf8(code: int, message: str)\nfn main():\n\tunit = IoError.Eof\n\tpositional = IoError.ReadFailed(\"bad\")\n\tnamed = IoError.InvalidUtf8(message=\"bad\", code=1)\n";
-    let (tirs, pool) = run(src).expect("qualified members should construct");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("qualified members should construct");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
 
     for (index, expected) in ["IoError.Eof", "IoError.ReadFailed", "IoError.InvalidUtf8"]
         .into_iter()
@@ -1128,7 +1149,7 @@ fn standalone_error_mixed_fields_emit_only_parser_diagnostic() {
     }
     let uir = astgen::generate(&ast, &mut pool, &mut sink);
     let mut context = CompilationContext::new();
-    let _ = analyze(
+    let _ = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,
@@ -1179,15 +1200,16 @@ fn qualified_error_braces_are_rejected_before_bound_root_recovery() {
 #[test]
 fn value_bindings_shadow_error_family_aliases_and_members() {
     let src = "errors IoError:\n\tEof\nfn param(IoError: int, Eof: int) -> int:\n\treturn IoError + Eof\nfn main():\n\tIoError = 7\n\tEof = 8\n\talias = IoError\n\tmember = Eof\n\ttotal = param(IoError, Eof)\n";
-    let (tirs, pool) = run(src).expect("bound values should win over error family names");
-    let param = tir_named(&tirs, &pool, "param");
+    let (tirs, context) = run(src).expect("bound values should win over error family names");
+    let pool = context.pool();
+    let param = tir_named(&tirs, pool, "param");
     let ret = stmt_at(param, 0);
     let TirData::UnOp(operand) = param.inst(ret).data else {
         panic!("return must have an operand")
     };
     assert_eq!(param.inst(operand).ty, pool.int());
 
-    let main = tir_named(&tirs, &pool, "main");
+    let main = tir_named(&tirs, pool, "main");
     for statement in [2, 3] {
         let value = main.var_decl_view(stmt_at(main, statement)).initializer;
         assert_eq!(main.inst(value).tag, TirTag::Var);
@@ -1253,8 +1275,9 @@ fn qualified_error_unknown_member_lists_available_members() {
 #[test]
 fn qualified_error_bound_family_root_preserves_field_access() {
     let src = "errors IoError:\n\tEof\nstruct Holder:\n\tfield: int\nfn main():\n\tIoError = Holder{field=7}\n\tvalue = IoError.field\n";
-    let (tirs, pool) = run(src).expect("a bound family root should remain a value");
-    let main = tir_named(&tirs, &pool, "main");
+    let (tirs, context) = run(src).expect("a bound family root should remain a value");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let value = main.var_decl_view(stmt_at(main, 1)).initializer;
     assert_eq!(main.inst(value).tag, TirTag::FieldAccess);
     assert_eq!(main.inst(value).ty, pool.int());
@@ -1424,9 +1447,10 @@ fn error_family_alias_expands_in_error_union() {
             "alias_order",
         ),
     ] {
-        let (tirs, pool) = run(&src).expect("alias and explicit set should resolve");
-        let first = tir_named(&tirs, &pool, first).return_type;
-        let second = tir_named(&tirs, &pool, second).return_type;
+        let (tirs, context) = run(&src).expect("alias and explicit set should resolve");
+        let pool = context.pool();
+        let first = tir_named(&tirs, pool, first).return_type;
+        let second = tir_named(&tirs, pool, second).return_type;
         assert_eq!(pool.kind(first), TypeKind::ErrorUnion);
         assert_ne!(first, second);
         assert!(pool.compatible(first, second));
@@ -1476,8 +1500,9 @@ fn error_union_alias_and_explicit_set_join_in_match() {
 #[test]
 fn error_family_alias_is_error_set_type() {
     let src = "errors IoError:\n\tEof\n\tReadFailed(str)\n\tInvalidUtf8(code: int, message: str)\nfn report(err: IoError):\n\treturn\n";
-    let (tirs, pool) = run(src).expect("error-set parameter should resolve");
-    let ty = tir_named(&tirs, &pool, "report").params[0].ty;
+    let (tirs, context) = run(src).expect("error-set parameter should resolve");
+    let pool = context.pool();
+    let ty = tir_named(&tirs, pool, "report").params[0].ty;
 
     assert_eq!(pool.kind(ty), TypeKind::ErrorSet);
     assert_eq!(
@@ -1521,9 +1546,10 @@ fn unknown_error_member_after_duplicate_lists_all_source_members() {
 
 #[test]
 fn uppercase_method_and_unknown_call_fallbacks_stay_compatible() {
-    let (tirs, pool) = run("fn main():\n\tS = \"hi\"\n\tlength = S.len()\n")
+    let (tirs, context) = run("fn main():\n\tS = \"hi\"\n\tlength = S.len()\n")
         .expect("uppercase values retain method calls");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let length = main.var_decl_view(stmt_at(main, 1)).initializer;
     assert_eq!(main.inst(length).tag, TirTag::StrLen);
 
@@ -1545,16 +1571,18 @@ fn uppercase_method_and_unknown_call_fallbacks_stay_compatible() {
         assert_eq!(diags[0].message, expected_message);
     }
 
-    let (tirs, pool) = run("error E\nfn main():\n\tE = 7\n\tvalue = E\n")
+    let (tirs, context) = run("error E\nfn main():\n\tE = 7\n\tvalue = E\n")
         .expect("bound values shadow error constructors");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let value = main.var_decl_view(stmt_at(main, 1)).initializer;
     assert_eq!(main.inst(value).tag, TirTag::Var);
     assert_eq!(main.inst(value).ty, pool.int());
 
-    let (tirs, pool) = run("errors IoError:\n\tEof\nfn main():\n\tvalue = IoError.Eof\n")
+    let (tirs, context) = run("errors IoError:\n\tEof\nfn main():\n\tvalue = IoError.Eof\n")
         .expect("qualified error-family source forms stay resolved");
-    let main = tir_named(&tirs, &pool, "main");
+    let pool = context.pool();
+    let main = tir_named(&tirs, pool, "main");
     let value = main.var_decl_view(stmt_at(main, 0)).initializer;
     assert_eq!(main.inst(value).tag, TirTag::EnumLit);
     assert_eq!(pool.display(main.inst(value).ty).to_string(), "IoError.Eof");
@@ -1583,9 +1611,10 @@ fn sema_error_families_resolve_members_and_signatures() {
         ast::DeclVisibility::Public
     );
 
-    let (tirs, pool) = run(src).expect("family members and signatures resolve");
-    let explicit = tir_named(&tirs, &pool, "explicit").return_type;
-    let inferred = tir_named(&tirs, &pool, "inferred").return_type;
+    let (tirs, context) = run(src).expect("family members and signatures resolve");
+    let pool = context.pool();
+    let explicit = tir_named(&tirs, pool, "explicit").return_type;
+    let inferred = tir_named(&tirs, pool, "inferred").return_type;
     assert_eq!(pool.kind(explicit), TypeKind::ErrorUnion);
     assert_eq!(
         pool.display(pool.error_union_view(explicit).error_set)
@@ -1619,7 +1648,7 @@ fn large_error_family_uses_indexed_member_links() {
 
     let mut sink = DiagSink::new();
     let mut context = CompilationContext::new();
-    let tirs = analyze(
+    let tirs = analyze_with_pool(
         &uir,
         &mut pool,
         &mut sink,

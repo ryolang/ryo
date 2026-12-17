@@ -116,7 +116,7 @@ struct NominalResolver<'a, 'b> {
 
 pub(super) fn check_nominal_sources(
     uir: &ryo_core::uir::Uir,
-    context: &ryo_core::compilation::CompilationContext,
+    context: &ryo_core::compilation::DeclarationContext,
     sink: &mut ryo_core::diag::DiagSink,
 ) -> Option<ryo_core::declaration::DeclarationError> {
     let mut stale = None;
@@ -191,7 +191,7 @@ pub(super) fn utf8_error(sema: &mut Sema<'_>) -> TypeId {
     if let Some(&ty) = sema.error_types.get(&name) {
         return ty;
     }
-    let decl = match sema.context.register_utf8_error(sema.pool) {
+    let decl = match sema.context.register_utf8_error() {
         Ok(decl) => decl,
         Err(error) => {
             sema.sink.emit(Diag::error(

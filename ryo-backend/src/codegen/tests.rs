@@ -1,10 +1,7 @@
 use super::*;
-use chumsky::Parser;
-use chumsky::input::Input as _;
 use cranelift::codegen::ir::Value as ClifValue;
 use ryo_core::tir::{ParamMode, Tir, TirBuilder};
 use ryo_core::types::InternPool;
-use ryo_frontend::grammar::ParseState;
 use target_lexicon::Triple;
 
 /// M11 enum codegen harness: run the full frontend pipeline over `src`
@@ -13,10 +10,11 @@ use target_lexicon::Triple;
 /// inline here because the enum codegen tests are unit tests in this
 /// module, per the M11 plan).
 pub(super) fn clif_of(src: &str) -> String {
-    let (tirs, flows, pool, sidecar, _context) = analyze(src);
+    let (tirs, flows, context, sidecar) = analyze(src);
+    let pool = context.pool();
     let mut codegen = Codegen::new_jit().expect("JIT codegen should initialize");
     codegen
-        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
         .expect("codegen should succeed")
 }
 
@@ -24,10 +22,11 @@ pub(super) fn clif_of(src: &str) -> String {
 /// on the emitted symbol/data surface (runtime-callee names and .rodata
 /// strings do not survive in CLIF text).
 fn object_bytes(src: &str) -> Vec<u8> {
-    let (tirs, flows, pool, sidecar, _context) = analyze(src);
+    let (tirs, flows, context, sidecar) = analyze(src);
+    let pool = context.pool();
     let mut codegen = Codegen::new_aot(Triple::host()).expect("AOT codegen should initialize");
     codegen
-        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .compile(&tirs, &flows, pool, &sidecar, false)
         .expect("compile should succeed");
     codegen.finish().expect("object emission should succeed")
 }
@@ -37,90 +36,78 @@ fn analyze(
 ) -> (
     Vec<Tir>,
     Vec<ryo_core::flow::Flow>,
-    InternPool,
-    ryo_core::ownership::OwnershipSidecar,
     ryo_core::compilation::CompilationContext,
+    ryo_core::ownership::OwnershipSidecar,
 ) {
-    let mut pool = InternPool::new();
-    let (tirs, flows, sidecar, context) = analyze_using_pool(src, &mut pool);
-    (tirs, flows, pool, sidecar, context)
+    let mut context = ryo_core::compilation::CompilationContext::new();
+    let (tirs, flows, sidecar) = analyze_in_context(src, &mut context);
+    (tirs, flows, context, sidecar)
 }
 
-fn analyze_using_pool(
+fn analyze_in_context(
     src: &str,
-    pool: &mut InternPool,
+    context: &mut ryo_core::compilation::CompilationContext,
 ) -> (
     Vec<Tir>,
     Vec<ryo_core::flow::Flow>,
     ryo_core::ownership::OwnershipSidecar,
-    ryo_core::compilation::CompilationContext,
 ) {
-    let mut context = ryo_core::compilation::CompilationContext::new();
     let source_id = context.register_source(std::path::PathBuf::from("test.ryo"), src.into());
-    let source = context
-        .sources()
-        .get(source_id)
-        .expect("test source must resolve");
-    let mut sink = ryo_core::diag::DiagSink::new();
-    let tokens = ryo_frontend::lexer::lex(source, pool, &mut sink);
-    assert!(!sink.has_errors(), "lex should succeed");
-    let token_stream = tokens[..].split_token_span(ryo_frontend::lexer::eoi(source_id, src.len()));
-    let mut state = ParseState::with_source(std::mem::replace(pool, InternPool::new()), source_id);
-    ryo_frontend::grammar::program_parser()
-        .parse_with_state(token_stream, &mut state)
-        .into_result()
-        .expect("parse should succeed");
-    let (ast, parsed_pool) = state.into_parts();
-    *pool = parsed_pool;
+    let (ast, parse_diags) = {
+        let (source, pool) = context.source_and_pool_mut(source_id).expect("source");
+        ryo_frontend::parse::parse_source(source, pool).expect("parse")
+    };
+    assert!(parse_diags.is_empty(), "parse should succeed");
     let mut astgen_sink = ryo_core::diag::DiagSink::new();
-    let uir = ryo_frontend::astgen::generate(&ast, pool, &mut astgen_sink);
+    let uir = ryo_frontend::astgen::generate(&ast, context.pool_mut(), &mut astgen_sink);
     let mut sema_sink = ryo_core::diag::DiagSink::new();
     let tirs = ryo_frontend::sema::analyze(
         &uir,
-        pool,
         &mut sema_sink,
         src,
         std::path::Path::new("test.ryo"),
-        &mut context,
+        context,
     );
     assert!(!sema_sink.has_errors(), "sema should succeed");
     let flows: Vec<ryo_core::flow::Flow> = tirs
         .iter()
-        .map(|t| ryo_core::flow::Flow::build(t, pool))
+        .map(|t| ryo_core::flow::Flow::build(t, context.pool()))
         .collect();
     let mut ownership_sink = ryo_core::diag::DiagSink::new();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, pool, &mut ownership_sink);
+    let sidecar =
+        ryo_frontend::ownership::check(&tirs, &flows, context.pool(), &mut ownership_sink);
     assert!(!ownership_sink.has_errors(), "ownership should succeed");
-    (tirs, flows, sidecar, context)
+    (tirs, flows, sidecar)
 }
 
 #[test]
 fn same_named_declarations_emit_distinct_symbols_and_calls() {
     let src = "fn main():\n\tassert(helper(2) == 42, \"helper result\")\n\nfn helper(n: int) -> int:\n\tif n == 0:\n\t\treturn 42\n\treturn helper(n - 1)\n";
-    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    let (mut tirs, _flows, context, _sidecar) = analyze(src);
+    let pool = context.pool();
     assert_eq!(pool.str(tirs[0].name), "main");
     let helper_decl = tirs[1].decl;
     tirs[1].name = tirs[0].name;
     let flows: Vec<_> = tirs
         .iter()
-        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .map(|tir| ryo_core::flow::Flow::build(tir, pool))
         .collect();
     let mut sink = ryo_core::diag::DiagSink::new();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, pool, &mut sink);
     assert!(!sink.has_errors(), "ownership should succeed");
 
     for optimized in [true, false] {
         let mut jit =
             Codegen::new_jit_with_optimizations(optimized).expect("JIT codegen should initialize");
         let (main, _) = jit
-            .compile(&tirs, &flows, &pool, &sidecar, false)
+            .compile(&tirs, &flows, pool, &sidecar, false)
             .expect("equal source names must not collide");
         assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
 
         let mut aot = Codegen::new_aot_with_optimizations(Triple::host(), optimized)
             .expect("AOT codegen should initialize");
         let (entry, _) = aot
-            .compile(&tirs, &flows, &pool, &sidecar, false)
+            .compile(&tirs, &flows, pool, &sidecar, false)
             .expect("AOT compilation should accept equal source names");
         let symbol = format!("__ryo_fn_{}_main", helper_decl.index());
         let declarations = aot.module.declarations();
@@ -156,7 +143,8 @@ fn same_named_declarations_emit_distinct_symbols_and_calls() {
 #[test]
 fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
     let src = "fn emit(text: str):\n\tprint(text)\n\nfn main():\n\temit(\"user\")\n";
-    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    let (mut tirs, _flows, mut context, _sidecar) = analyze(src);
+    let pool = context.pool_mut();
     let emit = tirs[0].decl;
     let print = pool.intern_str("print");
     tirs[0].name = print;
@@ -181,15 +169,15 @@ fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
     );
     let flows: Vec<_> = tirs
         .iter()
-        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .map(|tir| ryo_core::flow::Flow::build(tir, pool))
         .collect();
     let mut sink = ryo_core::diag::DiagSink::new();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, pool, &mut sink);
     assert!(!sink.has_errors(), "ownership should succeed");
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
-        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .compile(&tirs, &flows, pool, &sidecar, false)
         .expect_err("a resolved user call must not be intercepted by runtime name dispatch");
     assert!(
         error.contains("conflicts with backend runtime dispatch"),
@@ -199,7 +187,8 @@ fn backend_rejects_direct_calls_to_runtime_dispatched_names() {
 
 #[test]
 fn backend_rejects_stale_call_payload_before_decoding() {
-    let (mut tirs, flows, pool, sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let (mut tirs, flows, context, sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let pool = context.pool();
     let call = tirs[0]
         .instructions
         .iter_mut()
@@ -212,7 +201,7 @@ fn backend_rejects_stale_call_payload_before_decoding() {
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
-        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .compile(&tirs, &flows, pool, &sidecar, false)
         .expect_err("a stale call payload must fail validation without being decoded");
     assert!(error.contains("backend binding validation"), "{error}");
     assert!(error.contains("different typed body"), "{error}");
@@ -221,7 +210,8 @@ fn backend_rejects_stale_call_payload_before_decoding() {
 #[test]
 fn declaration_errors_use_compatibility_names() {
     let src = "fn first() -> int:\n\treturn 1\n\nfn second(n: int) -> int:\n\treturn n\n\nfn main():\n\tprint(first())\n";
-    let (mut tirs, _flows, mut pool, _sidecar, _context) = analyze(src);
+    let (mut tirs, _flows, mut context, _sidecar) = analyze(src);
+    let pool = context.pool_mut();
     tirs.truncate(2);
     let helper = pool.intern_str("helper");
     tirs[0].name = helper;
@@ -229,7 +219,7 @@ fn declaration_errors_use_compatibility_names() {
 
     let mut foreign_context = ryo_core::compilation::CompilationContext::new();
     let source = foreign_context.register_source("foreign.ryo".into(), "fn helper".into());
-    let mut uir = ryo_core::uir::Uir::new().with_layout_context(&pool);
+    let mut uir = ryo_core::uir::Uir::new().with_layout_context(pool);
     uir.func_bodies.push(ryo_core::uir::FuncBody {
         name: helper,
         params: vec![],
@@ -238,7 +228,9 @@ fn declaration_errors_use_compatibility_names() {
         span: ryo_core::span::Span::in_source(source, 0, 4),
     });
     let foreign = foreign_context
-        .register_declarations(&uir, &pool)
+        .semantic_parts()
+        .1
+        .register_declarations(&uir, pool)
         .unwrap()
         .functions[0];
     assert_eq!(tirs[0].decl.index(), foreign.index());
@@ -247,15 +239,15 @@ fn declaration_errors_use_compatibility_names() {
 
     let flows: Vec<_> = tirs
         .iter()
-        .map(|tir| ryo_core::flow::Flow::build(tir, &pool))
+        .map(|tir| ryo_core::flow::Flow::build(tir, pool))
         .collect();
     let mut sink = ryo_core::diag::DiagSink::new();
-    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, &pool, &mut sink);
+    let sidecar = ryo_frontend::ownership::check(&tirs, &flows, pool, &mut sink);
     assert!(!sink.has_errors(), "ownership should succeed");
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
-        .compile_and_dump_ir(&tirs, &flows, &pool, &sidecar)
+        .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
         .expect_err("incompatible signatures for one generated symbol must fail");
     assert!(
         error.starts_with("Failed to declare function 'helper':"),
@@ -265,14 +257,15 @@ fn declaration_errors_use_compatibility_names() {
 
 #[test]
 fn backend_rejects_duplicate_declaration_ids() {
-    let (tirs, flows, pool, mut sidecar, _context) = analyze("fn main():\n\tprint(1)\n");
+    let (tirs, flows, context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    let pool = context.pool();
     let tirs = vec![tirs[0].clone(), tirs[0].clone()];
     let flows = vec![flows[0].clone(), flows[0].clone()];
     sidecar.functions = vec![sidecar.functions[0].clone(), sidecar.functions[0].clone()];
 
     let error = Codegen::new_jit()
         .expect("JIT codegen should initialize")
-        .compile(&tirs, &flows, &pool, &sidecar, false)
+        .compile(&tirs, &flows, pool, &sidecar, false)
         .expect_err("one declaration identity cannot have two backend bodies");
     assert!(error.contains("duplicate declaration identity"), "{error}");
 }
@@ -280,7 +273,8 @@ fn backend_rejects_duplicate_declaration_ids() {
 #[test]
 fn recursion_and_tail_metadata_use_declaration_identity() {
     let src = "fn count_down(n: int) -> int:\n\tif n == 0:\n\t\treturn 0\n\treturn count_down(n - 1)\n\nfn main():\n\tassert(count_down(1) == 0, \"base case\")\n";
-    let (mut tirs, _flows, pool, _sidecar, _context) = analyze(src);
+    let (mut tirs, _flows, context, _sidecar) = analyze(src);
+    let pool = context.pool();
     let recursive = tirs[0].decl;
     let entry = tirs[1].decl;
     assert_ne!(recursive, entry);
@@ -304,7 +298,8 @@ fn recursion_and_tail_metadata_use_declaration_identity() {
 #[test]
 fn enum_lit_emits_tag_store_and_payload_stores_at_pool_offsets() {
     let src = "enum Shape:\n\tCircle(float)\n\tRectangle(width: float, height: float)\n\nfn main():\n\ts = Shape.Rectangle{width=1.0, height=2.0}\n";
-    let (tirs, _mirs, pool, _sidecar, _context) = analyze(src);
+    let (tirs, _mirs, context, _sidecar) = analyze(src);
+    let pool = context.pool();
     // Expected offsets straight from the pool layout.
     let main = tirs
         .iter()
@@ -472,36 +467,38 @@ fn value_repr_expect_scalar_panics_on_str() {
 #[test]
 fn backend_rejects_same_shape_artifacts_from_another_body() {
     let source = "fn main():\n\ts = \"heap_012345678901234567890123456789\" + \"!\"\n\tprint(s)\n";
-    let (tirs, flows, pool, cleanup, _context) = analyze(source);
-    let (other_tirs, other_flows, _, other_cleanup, _context) = analyze(source);
+    let (tirs, flows, context, cleanup) = analyze(source);
+    let pool = context.pool();
+    let (other_tirs, other_flows, _, other_cleanup) = analyze(source);
     let mut codegen = Codegen::new_jit().expect("JIT");
     assert!(
         codegen
-            .compile(&tirs, &other_flows, &pool, &cleanup, false)
+            .compile(&tirs, &other_flows, pool, &cleanup, false)
             .is_err()
     );
     assert!(
         codegen
-            .compile(&other_tirs, &flows, &pool, &cleanup, false)
+            .compile(&other_tirs, &flows, pool, &cleanup, false)
             .is_err()
     );
     assert!(
         codegen
-            .compile(&tirs, &flows, &pool, &other_cleanup, false)
+            .compile(&tirs, &flows, pool, &other_cleanup, false)
             .is_err()
     );
 }
 
 #[test]
 fn backend_rejects_unresolved_cleanup_before_emission() {
-    let (tirs, flows, pool, mut cleanup, _context) =
+    let (tirs, flows, context, mut cleanup) =
         analyze("fn main():\n\ts = \"x\" + \"y\"\n\tprint(s)\n");
+    let pool = context.pool();
     cleanup.functions[0].drops[0].position = ryo_core::flow::DropPosition::BlockStart {
         block: ryo_core::flow::BlockId(u32::MAX),
     };
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
-        .compile(&tirs, &flows, &pool, &cleanup, false)
+        .compile(&tirs, &flows, pool, &cleanup, false)
         .expect_err("bad position");
     assert!(
         error.contains("cleanup changed after publication"),
@@ -512,13 +509,15 @@ fn backend_rejects_unresolved_cleanup_before_emission() {
 #[test]
 fn flow_inspection_uses_stable_arenas_and_resolved_storage() {
     let src = include_str!("../../../ryo/tests/fixtures/shadowed_heap_reassignment.ryo");
-    let (tirs, flows, pool, cleanup, _context) = analyze(src);
+    let (tirs, flows, context, cleanup) = analyze(src);
+    let pool = context.pool();
     let first = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], &pool)
+        .dump(&tirs[0], &cleanup.functions[0], pool)
         .expect("dump");
-    let (tirs, flows, pool, cleanup, _context) = analyze(src);
+    let (tirs, flows, context, cleanup) = analyze(src);
+    let pool = context.pool();
     let second = flows[0]
-        .dump(&tirs[0], &cleanup.functions[0], &pool)
+        .dump(&tirs[0], &cleanup.functions[0], pool)
         .expect("dump");
     assert_eq!(first, second);
     assert!(first.contains("place") && first.contains("release") && first.contains("Resolved"));
@@ -531,7 +530,8 @@ fn flow_inspection_uses_stable_arenas_and_resolved_storage() {
 
 #[test]
 fn backend_rejects_incomplete_and_skipped_validation() {
-    let (tirs, flows, pool, mut cleanup, _context) = analyze("fn main():\n\tprint(1)\n");
+    let (tirs, flows, context, mut cleanup) = analyze("fn main():\n\tprint(1)\n");
+    let pool = context.pool();
     for summary in [
         ryo_core::ownership::ValidationSummary::default(),
         ryo_core::ownership::ValidationSummary {
@@ -544,7 +544,7 @@ fn backend_rejects_incomplete_and_skipped_validation() {
         let mut codegen = Codegen::new_jit().expect("JIT");
         assert!(
             codegen
-                .compile(&tirs, &flows, &pool, &cleanup, false)
+                .compile(&tirs, &flows, pool, &cleanup, false)
                 .is_err()
         );
     }
@@ -552,14 +552,15 @@ fn backend_rejects_incomplete_and_skipped_validation() {
 
 #[test]
 fn backend_rejects_validation_mutated_after_publication() {
-    let (tirs, flows, pool, mut cleanup, _context) = analyze("fn main():\n\tprint(1)\n");
+    let (tirs, flows, context, mut cleanup) = analyze("fn main():\n\tprint(1)\n");
+    let pool = context.pool();
     cleanup.functions[0].validation = Some(ryo_core::ownership::ValidationSummary {
         required_checks_ran: true,
         ..Default::default()
     });
     let mut codegen = Codegen::new_jit().expect("JIT");
     let error = codegen
-        .compile(&tirs, &flows, &pool, &cleanup, false)
+        .compile(&tirs, &flows, pool, &cleanup, false)
         .expect_err("forged validation must be rejected");
     assert!(
         error.contains("cleanup changed after publication"),
@@ -576,21 +577,22 @@ fn cleanup_executes_without_optional_optimizations() {
         include_str!("../../../ryo/tests/fixtures/nested_heap_byte_shadows.ryo"),
         "fn main():\n\tmut s = \"heap_012345678901234567890123456789\" + \"!\"\n\ts = s + \"?\"\n\tassert(s == \"heap_012345678901234567890123456789!?\", \"concat without reuse\")\n",
     ] {
-        let (tirs, flows, pool, _, _context) = analyze(source);
+        let (tirs, flows, context, _) = analyze(source);
+        let pool = context.pool();
         let cleanup = ryo_frontend::ownership::check_without_optimizations(
             &tirs,
             &flows,
-            &pool,
+            pool,
             &mut ryo_core::diag::DiagSink::new(),
         )
         .expect("unoptimized cleanup");
         let mut jit = Codegen::new_jit_with_optimizations(false).expect("JIT");
         let (main, _) = jit
-            .compile(&tirs, &flows, &pool, &cleanup, false)
+            .compile(&tirs, &flows, pool, &cleanup, false)
             .expect("unoptimized emission");
         assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
         let mut aot = Codegen::new_aot_with_optimizations(Triple::host(), false).expect("AOT");
-        aot.compile(&tirs, &flows, &pool, &cleanup, false)
+        aot.compile(&tirs, &flows, pool, &cleanup, false)
             .expect("unoptimized object");
         assert!(!aot.finish().expect("object bytes").is_empty());
     }
@@ -620,9 +622,10 @@ fn cleanup_rejects_physical_storage_of_another_binding() {
 
 #[test]
 fn mixed_abi_emits_objects_for_supported_target_layouts() {
-    let (tirs, flows, pool, cleanup, _context) = analyze(include_str!(
+    let (tirs, flows, context, cleanup) = analyze(include_str!(
         "../../../ryo/tests/fixtures/mixed_call_abi.ryo"
     ));
+    let pool = context.pool();
     for target in [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
@@ -632,7 +635,7 @@ fn mixed_abi_emits_objects_for_supported_target_layouts() {
         let mut codegen =
             Codegen::new_aot(target.parse().expect("target triple")).expect("target ISA");
         codegen
-            .compile(&tirs, &flows, &pool, &cleanup, false)
+            .compile(&tirs, &flows, pool, &cleanup, false)
             .expect("target ABI emission");
         assert!(!codegen.finish().expect("object").is_empty());
     }
@@ -641,9 +644,9 @@ fn mixed_abi_emits_objects_for_supported_target_layouts() {
 #[test]
 fn backend_rejects_cross_body_binding_id() {
     let source = "fn main():\n\tvalue = 1\n\tprint(value)\n";
-    let (tirs, flows, mut pool, cleanup, _context) = analyze(source);
-    let (other_tirs, other_flows, _other_cleanup, _other_context) =
-        analyze_using_pool(source, &mut pool);
+    let (tirs, flows, mut context, cleanup) = analyze(source);
+    let (other_tirs, other_flows, _other_cleanup) = analyze_in_context(source, &mut context);
+    let pool = context.pool();
     let binding = tirs[0]
         .instructions
         .iter()
@@ -669,7 +672,7 @@ fn backend_rejects_cross_body_binding_id() {
 
     let error = Codegen::new_jit()
         .expect("JIT")
-        .compile(&tirs, &other_flows, &pool, &cleanup, false)
+        .compile(&tirs, &other_flows, pool, &cleanup, false)
         .expect_err("an in-range ID from another body must fail publication");
     assert!(
         error.contains("backend binding validation") && error.contains("different typed body"),
@@ -682,7 +685,8 @@ fn backend_rejects_cross_body_binding_id() {
 fn backend_rejects_out_of_scope_binding_use() {
     let source =
         "fn main():\n\tif true:\n\t\tvalue = 1\n\t\tprint(value)\n\tvalue = 2\n\tprint(value)\n";
-    let (mut tirs, flows, pool, cleanup, _context) = analyze(source);
+    let (mut tirs, flows, context, cleanup) = analyze(source);
+    let pool = context.pool();
     let declarations: Vec<_> = tirs[0]
         .instructions
         .iter()
@@ -712,7 +716,7 @@ fn backend_rejects_out_of_scope_binding_use() {
 
     let error = Codegen::new_jit()
         .expect("JIT")
-        .compile(&tirs, &flows, &pool, &cleanup, false)
+        .compile(&tirs, &flows, pool, &cleanup, false)
         .expect_err("an out-of-scope binding must fail before emission");
     assert!(
         error.contains("backend binding validation") && error.contains("outside binding scope"),
@@ -730,7 +734,7 @@ fn match_arm_indented_locals_use_the_arm_structural_scope() {
 #[test]
 fn backend_and_flow_reject_foreign_pool_before_match_payload_inspection() {
     let source = "struct Msg:\n\ttext: str\n\nenum Note:\n\tInfo(Msg)\n\tBlank\n\nfn main():\n\tn = Note.Info(Msg{text=\"hello\"})\n\tmatch n:\n\t\tNote.Info(m): print(m.text)\n\t\tNote.Blank: print(\"\")\n";
-    let (tirs, flows, _pool, cleanup, _context) = analyze(source);
+    let (tirs, flows, _pool, cleanup) = analyze(source);
     assert!(
         flows[0]
             .places
@@ -759,7 +763,8 @@ fn backend_and_flow_reject_foreign_pool_before_match_payload_inspection() {
 
 #[test]
 fn backend_rejects_edits_to_cloned_body_and_execution_arenas() {
-    let (tirs, flows, pool, cleanup, _context) = analyze("fn main():\n\tprint(1)\n");
+    let (tirs, flows, context, cleanup) = analyze("fn main():\n\tprint(1)\n");
+    let pool = context.pool();
     let mut changed_tirs = tirs.clone();
     let instruction = changed_tirs[0]
         .instructions
@@ -770,14 +775,14 @@ fn backend_rejects_edits_to_cloned_body_and_execution_arenas() {
     let mut codegen = Codegen::new_jit().expect("JIT");
     assert!(
         codegen
-            .compile(&changed_tirs, &flows, &pool, &cleanup, false)
+            .compile(&changed_tirs, &flows, pool, &cleanup, false)
             .is_err()
     );
     let mut changed_flows = flows.clone();
     changed_flows[0].blocks[0].unreachable = true;
     assert!(
         codegen
-            .compile(&tirs, &changed_flows, &pool, &cleanup, false)
+            .compile(&tirs, &changed_flows, pool, &cleanup, false)
             .is_err()
     );
     assert!(
@@ -788,10 +793,11 @@ fn backend_rejects_edits_to_cloned_body_and_execution_arenas() {
 }
 
 fn assert_jit_succeeds(src: &str) {
-    let (tirs, flows, pool, cleanup, _context) = analyze(src);
+    let (tirs, flows, context, cleanup) = analyze(src);
+    let pool = context.pool();
     let mut codegen = Codegen::new_jit().expect("JIT");
     let (main, _) = codegen
-        .compile(&tirs, &flows, &pool, &cleanup, false)
+        .compile(&tirs, &flows, pool, &cleanup, false)
         .expect("emission");
     assert_eq!(codegen.execute(main, &[]).expect("execution"), 0);
 }

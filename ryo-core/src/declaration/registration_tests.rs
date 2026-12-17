@@ -10,6 +10,15 @@ use crate::uir::{
 };
 use std::path::PathBuf;
 
+fn register_declarations(
+    context: &mut CompilationContext,
+    uir: &Uir,
+    pool: &InternPool,
+) -> Result<crate::compilation::DeclarationRegistration, DeclarationError> {
+    let (_owned_pool, mut declarations) = context.semantic_parts();
+    declarations.register_declarations(uir, pool)
+}
+
 fn function(pool: &mut InternPool, name: &str, source: SourceId, start: usize) -> FuncBody {
     FuncBody {
         name: pool.intern_str(name),
@@ -25,9 +34,7 @@ fn register_functions(
     uir: &Uir,
     pool: &InternPool,
 ) -> Result<Vec<DeclId>, DeclarationError> {
-    context
-        .register_declarations(uir, pool)
-        .map(|registration| registration.ids.functions)
+    register_declarations(context, uir, pool).map(|registration| registration.ids.functions)
 }
 
 fn family_uir(pool: &mut InternPool, source: SourceId) -> Uir {
@@ -150,7 +157,7 @@ fn foreign_family_prepending_preserves_nominal_identities() {
     let foreign = context.register_source(PathBuf::from("foreign.ryo"), "foreign".into());
     let mut pool = InternPool::new();
     let original = family_uir(&mut pool, source);
-    let first = context.register_declarations(&original, &pool).unwrap();
+    let first = register_declarations(&mut context, &original, &pool).unwrap();
     let mut revised = original.clone();
     let mut foreign_family = original.error_families[0].clone();
     foreign_family.span.source = foreign;
@@ -160,7 +167,7 @@ fn foreign_family_prepending_preserves_nominal_identities() {
     revised.error_decls[0].family.as_mut().unwrap().family = 1;
     revised.error_decls.insert(0, foreign_error);
 
-    let second = context.register_declarations(&revised, &pool).unwrap();
+    let second = register_declarations(&mut context, &revised, &pool).unwrap();
 
     assert_eq!(second.error_families[1], first.error_families[0]);
     assert_eq!(second.errors[1], first.errors[0]);
@@ -187,11 +194,11 @@ fn family_fingerprint_ignores_error_declaration_order() {
     other.payload.name = other.name;
     other.span = Span::in_source(source, 20, 24);
     original.error_decls.push(other);
-    let first = context.register_declarations(&original, &pool).unwrap();
+    let first = register_declarations(&mut context, &original, &pool).unwrap();
     let mut reversed = original.clone();
     reversed.error_decls.reverse();
 
-    let second = context.register_declarations(&reversed, &pool).unwrap();
+    let second = register_declarations(&mut context, &reversed, &pool).unwrap();
 
     assert_eq!(second.error_families, first.error_families);
     assert_eq!(second.errors[0], first.errors[1]);
@@ -206,11 +213,11 @@ fn replacing_linked_member_with_another_declaration_conflicts() {
     let other = context.register_source(PathBuf::from("other.ryo"), "other".into());
     let mut pool = InternPool::new();
     let original = family_uir(&mut pool, source);
-    context.register_declarations(&original, &pool).unwrap();
+    register_declarations(&mut context, &original, &pool).unwrap();
     let mut replaced = original.clone();
     replaced.error_decls[0].span = Span::in_source(other, 50, 54);
 
-    let result = context.register_declarations(&replaced, &pool);
+    let result = register_declarations(&mut context, &replaced, &pool);
 
     assert!(matches!(
         result,
@@ -271,7 +278,7 @@ fn direct_registration_rejects_invalid_annotation_names_without_mutation() {
             is_view: false,
         };
         assert!(matches!(
-            context.register_declarations(&invalid, &pool),
+            register_declarations(&mut context, &invalid, &pool),
             Err(DeclarationError::InvalidUir(_))
         ));
         assert!(context.declarations().is_empty());
@@ -280,13 +287,13 @@ fn direct_registration_rejects_invalid_annotation_names_without_mutation() {
         let mut invalid = valid.clone();
         invalid.type_field_lists[0].0 = name;
         assert!(matches!(
-            context.register_declarations(&invalid, &pool),
+            register_declarations(&mut context, &invalid, &pool),
             Err(DeclarationError::InvalidUir(_))
         ));
         assert!(context.declarations().is_empty());
     }
 
-    let registered = context.register_declarations(&valid, &pool).unwrap();
+    let registered = register_declarations(&mut context, &valid, &pool).unwrap();
     assert_eq!(registered.functions.len(), 1);
 }
 
@@ -312,7 +319,7 @@ fn invalid_nominal_name_does_not_reserve_declaration_storage() {
     });
     let uir = builder.finish().with_layout_context(&pool);
 
-    let result = context.register_declarations(&uir, &pool);
+    let result = register_declarations(&mut context, &uir, &pool);
 
     assert!(matches!(result, Err(DeclarationError::InvalidName { .. })));
     let table = context.declarations();
