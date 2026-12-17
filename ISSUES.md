@@ -1001,11 +1001,11 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 **Severity:** Correctness / Hygiene
 **Area:** core-ir
 
-**Files:** ryo-core/src/uir.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs
+**Files:** ryo-core/src/uir.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs, ryo-frontend/src/sema/declaration.rs
 
-**Summary:** Compiler passes operate on a whole-program UIR arena and hold exclusive mutable access to InternPool inside Sema expression checking. These global structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
+**Summary:** Declaration units now own per-function Sema signatures, lifecycle, optional inference state, and TIR by DeclId, but compilation still operates on a whole-program UIR arena and holds exclusive mutable access to InternPool inside Sema expression checking. Those remaining global structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
 
-**Resolution:** Partition compilation inputs into per-module/per-declaration units keyed by DeclId, split signature/type registration from read-mostly per-body analysis with local type-query caches or concurrent interning, and introduce per-body TIR/Flow bundles where they clarify those boundaries. Parallel execution is a later consumer, not a migration requirement.
+**Resolution:** Split signature/type registration from read-mostly per-body analysis, partition UIR compilation inputs using borrowed views or physical per-declaration arenas as the incremental contract requires, and add local type-query caches or concurrent interning. Introduce per-body TIR/Flow bundles where they clarify those boundaries. Parallel execution is a later consumer, not a migration requirement.
 
 ---
 

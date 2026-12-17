@@ -192,6 +192,15 @@ complete. Reading an inferred callee requires its final union or failed state; b
 recursively enters another declaration. Completed results return in current-UIR source order, and
 unresolved or failed artifacts cannot reach backend publication.
 
+`sema/declaration.rs` owns source-ordered declaration units with a private `DeclId` lookup.
+Each unit owns its current-UIR body locator, signature, lifecycle, optional inference state, and
+optional TIR result. Signature installation precedes body entry; successful resolution requires a
+stored result, and failure clears provisional TIR before dependent recovery. Programs without
+inferred unions leave inference storage unallocated. Identity lookup never determines diagnostic,
+inferred-signature, or result order. This separates per-declaration analysis ownership without
+claiming parallel execution. Splitting registration/type resolution from read-mostly body analysis
+and choosing borrowed or physical UIR input partitions remain I-299 work.
+
 Each TIR body owns a `BindingTable` (`ryo-core/src/binding.rs`). `BindingId` and semantic `ScopeId`
 are dense body-local `u32` handles. The enclosing body, its `DeclId`, and the artifact boundary give
 those handles provenance; a raw ID is not a compilation-wide identity. Each entry records name, type,
@@ -818,11 +827,12 @@ and optional native modules. Feature sequencing remains owned by the roadmap.
 The remaining structural work uses small PRs in this dependency order:
 
 1. Compilation-owned source, declaration, binding, nominal, and semantic-type identities are complete.
-2. Address I-299's remaining representation boundaries: partition compilation inputs and
-   separate signature/type registration from read-mostly body analysis. Cleanup artifacts are
-   keyed by `DeclId` and checked for complete batches and exact content/Flow identity at
-   publication and raw backend input; TIR order still determines output order. Parallel
-   execution is a later consumer of these boundaries, not a requirement of the migration.
+2. Address I-299's remaining representation boundaries: partition UIR compilation inputs and
+   separate signature/type registration from read-mostly body analysis. Declaration units own
+   per-function Sema signatures, lifecycle, optional inference state, and TIR by `DeclId`.
+   Cleanup artifacts are keyed by `DeclId` and checked for complete batches and exact
+   content/Flow identity at publication and raw backend input. TIR order still determines
+   output order; parallel execution is a later consumer, not a requirement of the migration.
 3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
 4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
    where the executable representation makes them unnecessary.
