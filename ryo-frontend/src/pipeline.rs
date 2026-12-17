@@ -406,11 +406,22 @@ impl CleanupProgram {
         if !self.source_clean {
             return Err("backend preparation requires source without errors".into());
         }
+        let mut body_ids = std::collections::HashSet::with_capacity(self.built.tirs.len());
         for (tir, flow) in self.built.tirs.iter().zip(&self.built.flows) {
+            if !body_ids.insert(tir.decl) {
+                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
+            }
             flow.require_layout(pool)?;
             flow.require_bindings(tir, pool)?;
+            let cleanup = self
+                .cleanup
+                .function(tir.decl)
+                .ok_or_else(|| format!("missing cleanup artifact for {:?}", tir.decl))?;
+            cleanup.require_flow(tir, flow)?;
         }
-        let mut body_ids = std::collections::HashSet::with_capacity(self.built.tirs.len());
+        if self.cleanup.len() != self.built.tirs.len() {
+            return Err("backend requires one Flow and cleanup artifact per body".into());
+        }
         let mut visited_types = std::collections::HashSet::new();
         for tir in &self.built.tirs {
             require_current_declaration(context, pool, tir.decl, tir.name)?;
@@ -424,9 +435,6 @@ impl CleanupProgram {
                     "body source revision does not match declaration {:?}",
                     tir.decl
                 ));
-            }
-            if !body_ids.insert(tir.decl) {
-                return Err(format!("duplicate backend declaration for {:?}", tir.decl));
             }
         }
         for tir in &self.built.tirs {
@@ -1660,6 +1668,40 @@ mod tests {
             .require_backend_transition_with_pool(&context, &pool)
             .expect_err("one declaration identity cannot have two backend bodies");
         assert!(error.contains("duplicate backend declaration"), "{error}");
+    }
+
+    #[test]
+    fn backend_rejects_missing_cleanup_artifact() {
+        let mut pool = InternPool::new();
+        let mut context = CompilationContext::new();
+        let decl = register_main(&mut context, &mut pool);
+        let mut analyzed = cleanup_program(body_with_decl(&context, &mut pool, decl), &pool);
+        analyzed.cleanup = OwnershipSidecar::default();
+
+        let error = analyzed
+            .require_backend_transition_with_pool(&context, &pool)
+            .expect_err("every declaration requires its cleanup artifact");
+        assert!(error.contains("missing cleanup artifact"), "{error}");
+    }
+
+    #[test]
+    fn backend_rejects_extra_cleanup_artifact() {
+        let mut pool = InternPool::new();
+        let mut context = CompilationContext::new();
+        let decl = register_main(&mut context, &mut pool);
+        let mut analyzed = cleanup_program(body_with_decl(&context, &mut pool, decl), &pool);
+        analyzed
+            .cleanup
+            .insert(
+                DeclId::synthetic(0),
+                ryo_core::ownership::FunctionSidecar::new(pool.intern_str("extra"), 1),
+            )
+            .unwrap();
+
+        let error = analyzed
+            .require_backend_transition_with_pool(&context, &pool)
+            .expect_err("an unmatched cleanup artifact must not be hidden in the batch");
+        assert!(error.contains("cleanup artifact per body"), "{error}");
     }
 
     #[test]

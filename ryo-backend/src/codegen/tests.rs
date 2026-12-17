@@ -274,6 +274,24 @@ fn backend_selects_cleanup_by_declaration_after_reorder() {
 }
 
 #[test]
+fn backend_rejects_cleanup_edited_after_publication() {
+    let (tirs, flows, context, mut sidecar) = analyze("fn main():\n\tprint(1)\n");
+    sidecar
+        .function_mut(tirs[0].decl)
+        .expect("main cleanup")
+        .free_on_reassign
+        .push(None);
+
+    let error = super::input::require_backend_input(&tirs, &flows, &sidecar, context.pool())
+        .err()
+        .expect("editing a sealed artifact must invalidate it after declaration lookup");
+    assert!(
+        error.contains("cleanup changed after publication"),
+        "{error}"
+    );
+}
+
+#[test]
 fn backend_rejects_duplicate_declaration_ids() {
     let (tirs, flows, context, sidecar) = analyze("fn main():\n\tprint(1)\n");
     let pool = context.pool();
