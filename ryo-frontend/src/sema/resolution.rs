@@ -170,7 +170,7 @@ pub(super) fn check_nominal_sources(
 }
 
 pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
-    if sema.registration_error.is_some() {
+    if sema.units.is_none() {
         return false;
     }
     if sema.uir.struct_decls.is_empty()

@@ -34,7 +34,6 @@ pub(super) struct DeclarationUnits {
     by_decl: HashMap<DeclId, usize>,
 }
 
-#[allow(dead_code)]
 impl DeclarationUnits {
     pub(super) fn new(functions: &[DeclId]) -> Result<Self, usize> {
         let mut units = Vec::with_capacity(functions.len());
@@ -87,7 +86,6 @@ impl DeclarationUnits {
     }
 }
 
-#[allow(dead_code)]
 impl DeclarationUnit {
     pub(super) fn decl(&self) -> DeclId {
         self.decl
@@ -119,13 +117,13 @@ impl DeclarationUnit {
     }
 
     pub(super) fn begin_body(&mut self) -> bool {
+        if self.state != DeclState::Unresolved {
+            return false;
+        }
         assert!(
             self.signature.is_some(),
             "body analysis requires a resolved signature"
         );
-        if self.state != DeclState::Unresolved {
-            return false;
-        }
         self.state = DeclState::InProgress;
         true
     }
@@ -148,7 +146,7 @@ impl DeclarationUnit {
 
     pub(super) fn mark_resolved(&mut self) {
         assert_eq!(self.state, DeclState::InProgress);
-        assert!(self.result.is_some(), "resolved body requires TIR");
+        assert!(self.result().is_some(), "resolved body requires TIR");
         self.state = DeclState::Resolved;
     }
 

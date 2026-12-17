@@ -49,7 +49,10 @@ fn direct_call_resolution_uses_declaration_identity() {
     let name = sema.pool.intern_str("fact");
     let decl = sema.name_to_decl[&name];
 
-    assert_eq!(sema.signatures[&decl].return_type, sema.pool.int());
+    assert_eq!(
+        sema.units().get(decl).signature().return_type,
+        sema.pool.int()
+    );
     let plan = prepare_call(&mut sema, &first_call(&uir), Span::EMPTY);
     match plan {
         CallPlan::User { callee, .. } => assert_eq!(callee, decl),
@@ -1095,5 +1098,35 @@ fn context_only_sema_rejects_uir_from_another_context() {
                 && diag.message.contains("different type and layout context")
         }),
         "{diags:?}"
+    );
+}
+
+#[test]
+fn same_named_declarations_have_independent_units() {
+    let input = "fn same() -> int:\n\treturn 1\n\nfn same() -> str:\n\treturn \"second\"\n";
+    let mut context = CompilationContext::new();
+    let (uir, mut pool, mut sink) = lower(&mut context, input);
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        input,
+        Path::new("test.ryo"),
+        &mut context,
+    );
+    sema.resolve_signatures();
+
+    let first = sema.declaration_ids.functions[0];
+    let second = sema.declaration_ids.functions[1];
+    assert_ne!(first, second);
+    assert_eq!(sema.units().get(first).body(), 0);
+    assert_eq!(sema.units().get(second).body(), 1);
+    assert_eq!(
+        sema.units().get(first).signature().return_type,
+        sema.pool.int()
+    );
+    assert_eq!(
+        sema.units().get(second).signature().return_type,
+        sema.pool.str_()
     );
 }

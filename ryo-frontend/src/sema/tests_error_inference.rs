@@ -219,19 +219,25 @@ fn failed_inferred_component_preserves_caller_recovery() {
         for name in ["a", "b"] {
             let name_id = sema.pool.find_str(name).expect("SCC member name");
             let decl = sema.name_to_decl[&name_id];
-            let body = sema.body_index(decl);
-            assert_eq!(sema.decl_state[body], DeclState::Failed, "{name}");
-            assert!(sema.results[body].is_none(), "{name}");
-            assert!(sema.inference[body].final_union.is_none(), "{name}");
+            let unit = sema.units().get(decl);
+            assert_eq!(unit.state(), DeclState::Failed, "{name}");
+            assert!(unit.result().is_none(), "{name}");
+            assert!(
+                unit.inference()
+                    .expect("inferred component must have inference state")
+                    .final_union
+                    .is_none(),
+                "{name}"
+            );
         }
 
         for name in ["explicit", "main"] {
             let name_id = sema.pool.find_str(name).expect("caller name");
             let decl = sema.name_to_decl[&name_id];
-            let body = sema.body_index(decl);
-            assert_eq!(sema.decl_state[body], DeclState::Resolved, "{name}");
-            let tir = sema.results[body]
-                .as_ref()
+            let unit = sema.units().get(decl);
+            assert_eq!(unit.state(), DeclState::Resolved, "{name}");
+            let tir = unit
+                .result()
                 .unwrap_or_else(|| panic!("{name} recovery TIR"));
             assert!(
                 tir.instructions
@@ -434,20 +440,33 @@ fn inference_rejects_conflicting_family_revisions() {
         &mut context,
     );
     let decl = sema.declaration_ids.functions[0];
-    sema.inference = vec![super::error_inference::InferenceState::default()];
+    sema.units_mut().get_mut(decl).initialize_inference();
 
     super::error_inference::record_error_set(&mut sema, decl, first);
     super::error_inference::record_error_set(&mut sema, decl, second);
 
-    let index = sema.body_index(decl);
     assert!(sema.sink.has_errors());
-    assert_eq!(sema.decl_state[index], DeclState::Failed);
-    assert!(sema.inference[index].final_union.is_none());
+    assert_eq!(sema.units().get(decl).state(), DeclState::Failed);
+    assert!(
+        sema.units()
+            .get(decl)
+            .inference()
+            .expect("inference state")
+            .final_union
+            .is_none()
+    );
 
     sema.resolve_decl(decl);
-    assert_eq!(sema.decl_state[index], DeclState::Failed);
-    assert!(sema.results[index].is_none());
-    assert!(sema.inference[index].final_union.is_none());
+    assert_eq!(sema.units().get(decl).state(), DeclState::Failed);
+    assert!(sema.units().get(decl).result().is_none());
+    assert!(
+        sema.units()
+            .get(decl)
+            .inference()
+            .expect("inference state")
+            .final_union
+            .is_none()
+    );
 }
 
 #[test]
@@ -502,34 +521,87 @@ fn dependency_merge_failure_preserves_failed_inference() {
     let f = sema.declaration_ids.functions[0];
     let g = sema.declaration_ids.functions[1];
     sema.resolve_signatures();
-    let f_index = sema.body_index(f);
     let g_index = sema.body_index(g);
-    sema.inference = vec![
-        super::error_inference::InferenceState::default(),
-        super::error_inference::InferenceState::default(),
-    ];
-    sema.inference[f_index]
+    sema.units_mut().get_mut(f).initialize_inference();
+    sema.units_mut().get_mut(g).initialize_inference();
+    sema.units_mut()
+        .get_mut(f)
+        .inference_mut()
         .family_dependencies
         .push(ryo_core::types::ErrorFamilyDependency {
             declaration: family,
             revision: second,
             members: vec![b],
         });
-    sema.inference[f_index].members.extend([a, b]);
-    sema.inference[f_index].dependencies.push(g);
-    sema.inference[g_index]
+    sema.units_mut()
+        .get_mut(f)
+        .inference_mut()
+        .members
+        .extend([a, b]);
+    sema.units_mut()
+        .get_mut(f)
+        .inference_mut()
+        .dependencies
+        .push(g);
+    sema.units_mut()
+        .get_mut(g)
+        .inference_mut()
         .family_dependencies
         .push(ryo_core::types::ErrorFamilyDependency {
             declaration: family,
             revision: first,
             members: vec![a],
         });
-    sema.decl_state[g_index] = DeclState::Resolved;
+    let g_tir = ryo_core::tir::TirBuilder::new(
+        uir.func_bodies[g_index].name,
+        vec![],
+        sema.units().get(g).signature().return_type,
+        Span::EMPTY,
+    )
+    .with_decl(g)
+    .finish(&[]);
+    let g_unit = sema.units_mut().get_mut(g);
+    assert!(g_unit.begin_body());
+    g_unit.store_result(g_tir);
+    g_unit.mark_resolved();
 
     sema.resolve_decl(f);
 
     assert!(sema.sink.has_errors());
-    assert_eq!(sema.decl_state[f_index], DeclState::Failed);
-    assert!(sema.results[f_index].is_none());
-    assert!(sema.inference[f_index].final_union.is_none());
+    assert_eq!(sema.units().get(f).state(), DeclState::Failed);
+    assert!(sema.units().get(f).result().is_none());
+    assert!(
+        sema.units()
+            .get(f)
+            .inference()
+            .expect("inference state")
+            .final_union
+            .is_none()
+    );
+}
+
+#[test]
+fn non_inferred_drive_leaves_inference_uninitialized() {
+    let src = "fn answer() -> int:\n\treturn 1\n\nfn main():\n\tprint(answer())\n";
+    let (uir, mut pool, astgen_diags) = lower(src);
+    assert!(astgen_diags.is_empty(), "got {astgen_diags:?}");
+    let mut sink = DiagSink::new();
+    let mut context = CompilationContext::new();
+    let mut sema = Sema::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        src,
+        Path::new("<test>"),
+        &mut context,
+    );
+    resolution::declare_and_define(&mut sema);
+    sema.resolve_signatures();
+    sema.drive();
+
+    for unit in sema.units().iter() {
+        assert!(unit.inference().is_none());
+        assert_eq!(unit.state(), DeclState::Resolved);
+        assert!(unit.result().is_some());
+    }
 }
