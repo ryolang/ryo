@@ -61,6 +61,7 @@ mod call;
 pub(crate) use call::*;
 mod diff;
 pub(crate) use diff::*;
+mod declaration;
 mod error_inference;
 mod errors;
 mod expr;
@@ -74,37 +75,11 @@ pub(crate) use stmt::*;
 
 // ---------- Decl table ----------
 
-/// Tri-state resolution status for a single declaration.
-///
-/// Mirrors Zig's `Module.semaDecl` state machine:
-///
-/// - `Unresolved` — never visited; lazy.
-/// - `InProgress` — currently being analyzed; the cycle sentinel.
-/// - `Resolved` — TIR landed in `Sema::results[sema.body_index(decl)]`
-///   (eager state for everything that follows). The slot is the declaration's
-///   position in the current UIR, so the variant carries no payload.
-/// - `Failed` — analysis bailed out; downstream callers should
-///   suppress cascade errors but not stack-overflow trying to
-///   resolve again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeclState {
-    Unresolved,
-    InProgress,
-    Resolved,
-    /// Recursive inferred signatures are rejected before body analysis;
-    /// callers recover through the error sentinel without cascading.
-    Failed,
-}
+use declaration::{DeclState, FunctionSig};
 
 #[cfg(test)]
 std::thread_local! {
     static TEST_ACTIVE_BODY: std::cell::Cell<Option<DeclId>> = const { std::cell::Cell::new(None) };
-}
-
-#[derive(Clone)]
-struct FunctionSig {
-    params: Vec<TypeId>,
-    return_type: TypeId,
 }
 
 struct TypeNames {
