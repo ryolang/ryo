@@ -403,8 +403,8 @@ fn revisit_merge_preserves_last_cleanup_generation() {
         .filter(|&r| tirs[0].inst(r).tag == TirTag::Assign)
         .collect();
     assert_eq!(assignments.len(), 2);
-    let flow = Flow::build(&tirs[0], &_pool);
-    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, &_pool);
+    let flow = Flow::build(&tirs[0], _pool.pool());
+    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, _pool.pool());
     let pending: Vec<_> = analysis.pending().map(|(_, entry)| entry).collect();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(
