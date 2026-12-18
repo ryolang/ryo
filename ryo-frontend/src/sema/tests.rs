@@ -738,9 +738,9 @@ fn require_decl_reports_cycle_when_in_progress() {
         &mut context,
     );
     sema.resolve_signatures();
-    // Pretend we're mid-resolving `main`.
-    sema.decl_state[0] = DeclState::InProgress;
     let decl = sema.declaration_ids.functions[0];
+    // Pretend we're mid-resolving `main`.
+    assert!(sema.units_mut().get_mut(decl).begin_body());
     let ok = sema.require_decl(decl, sp(), main_id);
     assert!(!ok, "require_decl must reject an InProgress decl");
     let diags = sink.into_diags();

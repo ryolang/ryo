@@ -14,19 +14,16 @@ pub(super) struct InferenceState {
 }
 
 pub(super) fn is_inferred(sema: &Sema<'_>, decl: DeclId) -> bool {
-    sema.signatures.get(&decl).is_some_and(|signature| {
-        sema.pool.kind(signature.return_type) == TypeKind::InferredErrorUnion
-            || sema
-                .inference
-                .get(sema.body_index(decl))
-                .is_some_and(|state| state.final_union.is_some())
-    })
+    let unit = sema.units().get(decl);
+    sema.pool.kind(unit.signature().return_type) == TypeKind::InferredErrorUnion
+        || unit
+            .inference()
+            .is_some_and(|state| state.final_union.is_some())
 }
 
 pub(super) fn record_members(sema: &mut Sema<'_>, decl: DeclId, members: &[TypeId]) {
-    let index = sema.body_index(decl);
+    let state = sema.units_mut().get_mut(decl).inference_mut();
     for &member in members {
-        let state = &mut sema.inference[index];
         if !state.members.contains(&member) {
             state.members.push(member);
         }
@@ -38,30 +35,37 @@ fn record_family_dependencies(
     decl: DeclId,
     dependencies: &[ErrorFamilyDependency],
 ) {
-    let index = sema.body_index(decl);
+    let body = sema.body_index(decl);
     for dependency in dependencies {
         let family_name = sema.pool.display(dependency.revision).to_string();
-        let state = &mut sema.inference[index];
-        if let Some(current) = state
-            .family_dependencies
-            .iter_mut()
-            .find(|current| current.declaration == dependency.declaration)
-        {
-            if current.revision != dependency.revision {
-                sema.sink.emit(Diag::error(
-                    sema.uir.func_bodies[index].span,
-                    DiagCode::InternalError,
-                    format!(
-                        "inference received conflicting revisions of error family '{}'",
-                        family_name
-                    ),
-                ));
-                sema.decl_state[index] = DeclState::Failed;
-                continue;
+        let conflict = {
+            let state = sema.units_mut().get_mut(decl).inference_mut();
+            if let Some(current) = state
+                .family_dependencies
+                .iter_mut()
+                .find(|current| current.declaration == dependency.declaration)
+            {
+                if current.revision != dependency.revision {
+                    true
+                } else {
+                    *current = dependency.clone();
+                    false
+                }
+            } else {
+                state.family_dependencies.push(dependency.clone());
+                false
             }
-            *current = dependency.clone();
-        } else {
-            state.family_dependencies.push(dependency.clone());
+        };
+        if conflict {
+            sema.sink.emit(Diag::error(
+                sema.uir.func_bodies[body].span,
+                DiagCode::InternalError,
+                format!(
+                    "inference received conflicting revisions of error family '{}'",
+                    family_name
+                ),
+            ));
+            sema.units_mut().get_mut(decl).mark_failed();
         }
     }
 }
@@ -89,8 +93,7 @@ pub(super) fn record_dependency(sema: &mut Sema<'_>, caller: DeclId, callee: Dec
     if !is_inferred(sema, caller) || !is_inferred(sema, callee) {
         return;
     }
-    let caller_index = sema.body_index(caller);
-    let state = &mut sema.inference[caller_index];
+    let state = sema.units_mut().get_mut(caller).inference_mut();
     if !state.dependencies.contains(&callee) {
         state.dependencies.push(callee);
     }
@@ -103,8 +106,11 @@ pub(super) fn note_dependency(sema: &mut Sema<'_>, fcx: &FuncCtx, operand: TirRe
 }
 
 pub(super) fn defer_coercion(sema: &mut Sema<'_>, decl: DeclId, coercion: TirRef) {
-    let index = sema.body_index(decl);
-    sema.inference[index].deferred.push(coercion);
+    sema.units_mut()
+        .get_mut(decl)
+        .inference_mut()
+        .deferred
+        .push(coercion);
 }
 
 pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span: Span) -> bool {
@@ -112,8 +118,14 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
         return true;
     }
     let index = sema.body_index(callee);
-    match sema.decl_state[index] {
-        DeclState::Resolved => sema.inference[index].final_union.is_some(),
+    match sema.units().get(callee).state() {
+        DeclState::Resolved => sema
+            .units()
+            .get(callee)
+            .inference()
+            .expect("inferred declaration must have inference state")
+            .final_union
+            .is_some(),
         DeclState::Failed => false,
         DeclState::Unresolved | DeclState::InProgress => {
             sema.sink.emit(Diag::error(
@@ -130,50 +142,71 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
 }
 
 pub(super) fn finalize_inferred_function(sema: &mut Sema<'_>, decl: DeclId) -> TypeId {
-    let index = sema.body_index(decl);
-    if sema.decl_state[index] == DeclState::Failed {
+    if sema.units().get(decl).state() == DeclState::Failed {
         return sema.pool.error_type();
     }
-    let dependencies = sema.inference[index].dependencies.clone();
+    let dependencies = sema
+        .units()
+        .get(decl)
+        .inference()
+        .expect("inferred declaration must have inference state")
+        .dependencies
+        .clone();
     for dependency in dependencies {
-        let dependency_index = sema.body_index(dependency);
         debug_assert!(matches!(
-            sema.decl_state[dependency_index],
+            sema.units().get(dependency).state(),
             DeclState::Resolved | DeclState::Failed
         ));
-        let members = sema.inference[dependency_index].members.clone();
+        let members = sema
+            .units()
+            .get(dependency)
+            .inference()
+            .expect("inferred declaration must have inference state")
+            .members
+            .clone();
         record_members(sema, decl, &members);
-        let families = sema.inference[dependency_index].family_dependencies.clone();
+        let families = sema
+            .units()
+            .get(dependency)
+            .inference()
+            .expect("inferred declaration must have inference state")
+            .family_dependencies
+            .clone();
         record_family_dependencies(sema, decl, &families);
     }
-    if sema.decl_state[index] == DeclState::Failed {
+    if sema.units().get(decl).state() == DeclState::Failed {
         return sema.pool.error_type();
     }
 
     let success = sema
         .pool
-        .error_union_view(sema.signatures[&decl].return_type)
+        .error_union_view(sema.units().get(decl).signature().return_type)
         .success;
-    let members = sema.inference[index].members.clone();
-    let families = sema.inference[index].family_dependencies.clone();
+    let unit = sema.units().get(decl);
+    let inference = unit
+        .inference()
+        .expect("inferred declaration must have inference state");
+    let members = inference.members.clone();
+    let families = inference.family_dependencies.clone();
     let error_set = sema.pool.error_set_with_dependencies(&members, families);
     let final_union = sema.pool.error_union(error_set, success);
-    sema.inference[index].final_union = Some(final_union);
+    sema.units_mut().get_mut(decl).inference_mut().final_union = Some(final_union);
 
-    let deferred = sema.inference[index].deferred.clone();
-    let tir = sema.results[index]
-        .as_mut()
-        .expect("inferred body must be emitted before finalization");
+    let deferred = sema
+        .units()
+        .get(decl)
+        .inference()
+        .expect("inferred declaration must have inference state")
+        .deferred
+        .clone();
+    let tir = sema.units_mut().get_mut(decl).result_mut();
     tir.return_type = final_union;
     for coercion in deferred {
         debug_assert!(tir.instructions[coercion.index()].tag == TirTag::ErrorUnionCoerce);
         tir.instructions[coercion.index()].ty = final_union;
     }
 
-    sema.signatures
-        .get_mut(&decl)
-        .expect("resolved signature")
-        .return_type = final_union;
+    sema.units_mut().get_mut(decl).signature_mut().return_type = final_union;
     final_union
 }
 
@@ -209,9 +242,10 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
                 "recursive call cycle involving {names} contains an inferred error union; declare an explicit error union for every inferred function in the cycle"
             ),
         ));
-        for decl in component {
-            if is_inferred(sema, sema.declaration_ids.functions[decl]) {
-                sema.decl_state[decl] = DeclState::Failed;
+        for body in component {
+            let decl = sema.declaration_ids.functions[body];
+            if is_inferred(sema, decl) {
+                sema.units_mut().get_mut(decl).mark_failed();
             }
         }
     }

@@ -118,10 +118,7 @@ pub(crate) fn prepare_call(sema: &mut Sema<'_>, view: &CallView<'_>, span: Span)
         .iter()
         .map(|p| p.mode)
         .collect();
-    let sig = sema
-        .signatures
-        .get(&callee)
-        .expect("signature must be present once decl exists");
+    let sig = sema.units().get(callee).signature();
     let expected: Vec<TypeId> = sig.params.clone();
     let return_type = sig.return_type;
     let modes: Vec<ParamMode> = if view.args.len() == callee_modes.len() {
