@@ -3,7 +3,7 @@
 //! the 2000-line CI gate. Astgen is the only producer (see
 //! `astgen.rs::lower_destructure_pattern`); sema is the only consumer.
 
-use super::{InstData, InstRef, InstTag, Span, Uir, UirBuilder};
+use super::{InstData, InstRef, InstTag, Span, Uir, UirBody, UirBuilder};
 use crate::types::StringId;
 
 /// Layout in `extra` for [`InstTag::Destructure`]:
@@ -134,5 +134,12 @@ impl Uir {
             _ => unreachable!("Destructure must carry InstData::Destructure"),
         };
         destructure_extra::decode(&self.extra[plan_range.as_range()], value, by_position)
+    }
+}
+
+impl UirBody<'_> {
+    pub fn destructure_view(&self, r: InstRef) -> UirDestructureView {
+        self.slot(r);
+        self.as_uir().destructure_view(r)
     }
 }

@@ -210,6 +210,31 @@ pub enum UirTypeExprKind {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UirTypeExprView<'a> {
+    nodes: &'a [UirTypeExpr],
+    lists: &'a [TypeExprId],
+    fields: &'a [(StringId, TypeExprId)],
+}
+
+impl UirTypeExprView<'_> {
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn type_expr(&self, id: TypeExprId) -> UirTypeExpr {
+        self.nodes[id.index()]
+    }
+
+    pub fn type_expr_list(&self, list: TypeExprList) -> &[TypeExprId] {
+        &self.lists[list.as_range()]
+    }
+
+    pub fn type_field_list(&self, list: TypeFieldList) -> &[(StringId, TypeExprId)] {
+        &self.fields[list.as_range()]
+    }
+}
+
 // ---------- ExtraRange ----------
 
 pub use crate::extra::{ExtraList, ExtraRange, ExtraValue};
@@ -685,6 +710,14 @@ impl Uir {
         self.spans[r.index()]
     }
 
+    pub fn type_expr_view(&self) -> UirTypeExprView<'_> {
+        UirTypeExprView {
+            nodes: &self.type_exprs,
+            lists: &self.type_expr_lists,
+            fields: &self.type_field_lists,
+        }
+    }
+
     pub fn type_expr(&self, id: TypeExprId) -> UirTypeExpr {
         self.type_exprs[id.index()]
     }
@@ -1154,7 +1187,7 @@ impl UirBuilder {
 }
 
 mod body_map;
-pub use body_map::{BodyMapError, BodySlot, UirBodyMap};
+pub use body_map::{BodyMapError, BodySlot, BodyViewError, UirBody, UirBodyMap};
 mod dump;
 pub use dump::UirDump;
 mod destructure;

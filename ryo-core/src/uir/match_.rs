@@ -71,7 +71,7 @@
 //! consumed the count word.
 
 use super::destructure_extra;
-use super::{ExtraRange, InstData, InstRef, InstTag, Span, Uir, UirBuilder};
+use super::{ExtraRange, InstData, InstRef, InstTag, Span, Uir, UirBody, UirBuilder};
 use crate::ast::LitPattern;
 use crate::types::StringId;
 
@@ -596,6 +596,18 @@ impl Uir {
         }
         debug_assert_eq!(pos, slice.len(), "match payload length mismatch");
         arms
+    }
+}
+
+impl UirBody<'_> {
+    pub fn match_view(&self, r: InstRef) -> UirMatchView<'_> {
+        self.slot(r);
+        self.as_uir().match_view(r)
+    }
+
+    pub fn catch_view(&self, r: InstRef) -> UirCatchView<'_> {
+        self.slot(r);
+        self.as_uir().catch_view(r)
     }
 }
 
