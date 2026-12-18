@@ -113,12 +113,8 @@ pub(crate) fn prepare_call(sema: &mut Sema<'_>, view: &CallView<'_>, span: Span)
         return CallPlan::Error;
     }
 
-    let callee_modes: Vec<ParamMode> = sema.uir.func_bodies[sema.body_index(callee)]
-        .params
-        .iter()
-        .map(|p| p.mode)
-        .collect();
     let sig = sema.units().get(callee).signature();
+    let callee_modes = sig.param_modes.clone();
     let expected: Vec<TypeId> = sig.params.clone();
     let return_type = sig.return_type;
     let modes: Vec<ParamMode> = if view.args.len() == callee_modes.len() {

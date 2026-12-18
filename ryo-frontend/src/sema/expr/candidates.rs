@@ -1,4 +1,4 @@
-use super::{Scope, Sema};
+use super::{FuncCtx, Scope, Sema};
 use ryo_core::diag::{Diag, DiagCode, ParseDiag};
 use ryo_core::extra::enum_lit_extra;
 use ryo_core::types::{StringId, TypeId, VariantKind};
@@ -176,7 +176,12 @@ pub(crate) fn resolve_variant(sema: &mut Sema<'_>, scope: &Scope, node: InstRef)
     Candidate::Recovery { analyze_args: true }
 }
 
-pub(crate) fn resolve_error(sema: &mut Sema<'_>, scope: &Scope, node: InstRef) -> Candidate {
+pub(crate) fn resolve_error(
+    sema: &mut Sema<'_>,
+    fcx: &mut FuncCtx,
+    scope: &Scope,
+    node: InstRef,
+) -> Candidate {
     let (name, family_root, family_member, view) = sema.uir.error_construct_view(node);
     if view.form.mixed_fields {
         return Candidate::Recovery { analyze_args: true };
@@ -239,7 +244,7 @@ pub(crate) fn resolve_error(sema: &mut Sema<'_>, scope: &Scope, node: InstRef) -
 
     if family_root.is_none() && view.form.positional {
         for (_, value) in view.fields() {
-            sema.call_arg_refs[value.index()] = true;
+            fcx.mark_call_arg(value);
         }
         return Candidate::Call;
     }

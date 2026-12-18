@@ -51,7 +51,7 @@ use ryo_core::tir::{
     TirParam, TirRef,
 };
 use ryo_core::types::{InternPool, StringId, TypeId};
-use ryo_core::uir::{FuncBody, InstRef, InstTag, Span, Uir, UirBodyMap};
+use ryo_core::uir::{InstRef, InstTag, Span, Uir, UirBody, UirBodyMap};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -438,40 +438,6 @@ pub struct Sema<'a> {
     /// the map's SipHash inserts dominated compile-fixed cost, which
     /// matters for tiny programs. Built once in `Sema::new`.
     builtin_by_id: Vec<(StringId, &'static crate::builtins::BuiltinFunction)>,
-    /// Refs that appear as direct arguments of some call anywhere in
-    /// the program. `&expr` (UIR `Borrow`) is only meaningful as a call
-    /// argument to an `inout` parameter; the `Borrow` arm in
-    /// `analyze_expr` rejects any `Borrow` inst outside this set. UIR
-    /// insts are unique per use, so a program-wide set is precise — a
-    /// `Borrow` that is a call arg in one function can never be a stray
-    /// `&` in another. Dense side table indexed by `InstRef::index()`;
-    /// slot 0 is the unused sentinel and stays `false`.
-    call_arg_refs: Vec<bool>,
-}
-
-/// Every direct call-argument `InstRef` in the program. Scans
-/// `Call` and `MethodCall` instructions (method-call args count; the
-/// receiver does not — `(&x).len()` is not a valid borrow position).
-fn collect_call_arg_refs(uir: &Uir, map: &UirBodyMap) -> Vec<bool> {
-    let mut set = vec![false; uir.instructions.len()];
-    for body in 0..uir.func_bodies.len() {
-        for &r in map.instructions(body) {
-            match uir.inst(r).tag {
-                InstTag::Call => {
-                    for arg in uir.call_view(r).args {
-                        set[arg.index()] = true;
-                    }
-                }
-                InstTag::MethodCall => {
-                    for arg in uir.method_call_view(r).args {
-                        set[arg.index()] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    set
 }
 
 impl<'a> Sema<'a> {
@@ -635,9 +601,6 @@ impl<'a> Sema<'a> {
             defined_layouts: HashSet::new(),
             names,
             builtin_by_id,
-            call_arg_refs: body_map
-                .as_ref()
-                .map_or_else(Vec::new, |map| collect_call_arg_refs(uir, map)),
             body_map,
         }
     }
@@ -663,6 +626,7 @@ impl<'a> Sema<'a> {
                 .iter()
                 .map(|param| self.resolve_type_expr(param.type_expr, false))
                 .collect();
+            let param_modes = body.params.iter().map(|param| param.mode).collect();
             let return_type =
                 return_expr.map_or(self.pool.void(), |id| self.resolve_type_expr(id, true));
             let decl = self.declaration_ids.functions[index];
@@ -670,6 +634,7 @@ impl<'a> Sema<'a> {
                 .get_mut(decl)
                 .install_signature(FunctionSig {
                     params,
+                    param_modes,
                     return_type,
                 });
         }
@@ -685,13 +650,6 @@ impl<'a> Sema<'a> {
         self.units
             .as_mut()
             .expect("validated Sema must have declaration units")
-    }
-
-    #[inline]
-    fn body_map(&self) -> &UirBodyMap {
-        self.body_map
-            .as_ref()
-            .expect("validated Sema must have a body map")
     }
 
     /// Return the current-UIR body slot for a declaration registered by this Sema.
@@ -717,21 +675,24 @@ impl<'a> Sema<'a> {
 fn analyze_function(
     sema: &mut Sema<'_>,
     decl: DeclId,
-    body: &FuncBody,
+    body: UirBody<'_>,
     signature: &FunctionSig,
 ) -> Tir {
-    let body_index = sema.body_index(decl);
-    let instruction_count = sema.body_map().instructions(body_index).len();
+    let metadata = body.metadata();
     let mut fcx = FuncCtx::new(
         decl,
-        u32::try_from(body_index).expect("UIR body index out of range"),
-        TirBuilder::new(body.name, Vec::new(), signature.return_type, body.span)
-            .with_decl(decl)
-            .with_layout_context(sema.pool),
-        instruction_count,
+        body,
+        TirBuilder::new(
+            metadata.name,
+            Vec::new(),
+            signature.return_type,
+            metadata.span,
+        )
+        .with_decl(decl)
+        .with_layout_context(sema.pool),
     );
     let mut scope = Scope::new(fcx.next_scope());
-    for (param, &param_type) in body.params.iter().zip(&signature.params) {
+    for (param, &param_type) in metadata.params.iter().zip(&signature.params) {
         // An `inout` parameter is mutable inside the callee body (like a
         // `mut` local); `move` and borrowed params are immutable.
         let is_mutable = param.mode == ParamMode::Inout;
@@ -774,7 +735,7 @@ fn analyze_function(
     // silent — that's the whole reason the keyword exists. `strview`
     // views are excluded here: `move`/`inout` on a view is an
     // *error* (see below), and the warning would only cascade.
-    for (param, &param_type) in body.params.iter().zip(&signature.params) {
+    for (param, &param_type) in metadata.params.iter().zip(&signature.params) {
         if param.mode == ParamMode::Move
             && sema.pool.is_copy(param_type)
             && !sema.pool.is_view(param_type)
@@ -795,7 +756,7 @@ fn analyze_function(
     // M8.4: `strview` is already a borrow, so `move` / `inout` on a view
     // parameter is meaningless (final spec §3.3 E2, §3.4); views
     // cannot be returned either (§3.3 E1 / Rule 5).
-    for (param, &param_type) in body.params.iter().zip(&signature.params) {
+    for (param, &param_type) in metadata.params.iter().zip(&signature.params) {
         if param.mode != ParamMode::Borrow && sema.pool.is_view(param_type) {
             let mode_str = match param.mode {
                 ParamMode::Move => "move",
@@ -813,7 +774,7 @@ fn analyze_function(
     }
     if sema.pool.is_view(signature.return_type) {
         sema.sink.emit(Diag::error(
-            body.span,
+            metadata.span,
             DiagCode::ReturnBorrowedValue,
             format!(
                 "functions cannot return views (`{}`) — return an owned value instead (Rule 5)",
@@ -822,8 +783,7 @@ fn analyze_function(
         ));
     }
 
-    let uir = sema.uir;
-    let body_stmts = uir.body_stmts(body);
+    let body_stmts = fcx.uir().statements();
     let mut stmt_refs: Vec<TirRef> = Vec::with_capacity(body_stmts.len());
     for stmt_ref in body_stmts {
         stmt_refs.push(analyze_stmt(sema, &mut fcx, &mut scope, stmt_ref));
@@ -836,11 +796,12 @@ fn analyze_function(
 /// Per-function emission state. Lives only for the duration of one
 /// `analyze_function` call; the `inst_map` and `TirBuilder` arenas
 /// are scoped to a single body.
-pub(crate) struct FuncCtx {
+pub(crate) struct FuncCtx<'a> {
     decl: DeclId,
-    body: u32,
+    uir: UirBody<'a>,
     builder: TirBuilder,
     inst_map: Vec<Option<TirRef>>,
+    call_arg_refs: Vec<bool>,
     chain_local_errors: Vec<InstRef>,
     return_type: TypeId,
     loop_depth: u32,
@@ -855,21 +816,36 @@ pub(crate) struct FuncCtx {
     variant_states: Vec<expr::walker::VariantState>,
 }
 
-impl FuncCtx {
-    pub(crate) fn new(
-        decl: DeclId,
-        body: u32,
-        builder: TirBuilder,
-        instruction_count: usize,
-    ) -> Self {
+impl<'a> FuncCtx<'a> {
+    pub(crate) fn new(decl: DeclId, uir: UirBody<'a>, builder: TirBuilder) -> Self {
         let return_type = builder.return_type();
         let next_binding = u32::try_from(builder.bindings().len())
             .expect("binding table exceeds the body-local ID space");
+        let instruction_count = uir.instructions().len();
+        let mut call_arg_refs = vec![false; instruction_count];
+        for &r in uir.instructions() {
+            match uir.inst(r).tag {
+                InstTag::Call => {
+                    for arg in uir.call_view(r).args {
+                        let local = uir.slot(arg).local as usize;
+                        call_arg_refs[local] = true;
+                    }
+                }
+                InstTag::MethodCall => {
+                    for arg in uir.method_call_view(r).args {
+                        let local = uir.slot(arg).local as usize;
+                        call_arg_refs[local] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             decl,
-            body,
+            uir,
             builder,
             inst_map: vec![None; instruction_count],
+            call_arg_refs,
             chain_local_errors: Vec::new(),
             return_type,
             loop_depth: 0,
@@ -879,6 +855,19 @@ impl FuncCtx {
             inferred_call_dependencies: HashMap::new(),
             variant_states: Vec::new(),
         }
+    }
+
+    pub(crate) fn uir(&self) -> &UirBody<'a> {
+        &self.uir
+    }
+
+    pub(crate) fn is_call_arg(&self, inst: InstRef) -> bool {
+        self.call_arg_refs[self.uir.slot(inst).local as usize]
+    }
+
+    pub(crate) fn mark_call_arg(&mut self, inst: InstRef) {
+        let local = self.uir.slot(inst).local as usize;
+        self.call_arg_refs[local] = true;
     }
 
     pub(crate) fn next_binding(&mut self) -> BindingId {
@@ -930,25 +919,21 @@ impl FuncCtx {
         self.destructure_temps.insert(name, TempBinding { id, ty });
     }
 
-    pub(crate) fn map_slot(&self, map: &UirBodyMap, inst: InstRef) -> usize {
-        let slot = map
-            .slot(inst)
-            .expect("analyzed instruction must have a body owner");
-        debug_assert_eq!(slot.body, self.body);
-        slot.local as usize
+    pub(crate) fn map_slot(&self, inst: InstRef) -> usize {
+        self.uir.slot(inst).local as usize
     }
 
-    fn get(&self, map: &UirBodyMap, inst: InstRef) -> Option<TirRef> {
-        self.inst_map[self.map_slot(map, inst)]
+    fn get(&self, inst: InstRef) -> Option<TirRef> {
+        self.inst_map[self.map_slot(inst)]
     }
 
-    fn set(&mut self, map: &UirBodyMap, inst: InstRef, value: TirRef) {
-        let slot = self.map_slot(map, inst);
+    fn set(&mut self, inst: InstRef, value: TirRef) {
+        let slot = self.map_slot(inst);
         self.inst_map[slot] = Some(value);
     }
 
-    fn clear(&mut self, map: &UirBodyMap, inst: InstRef) {
-        let slot = self.map_slot(map, inst);
+    fn clear(&mut self, inst: InstRef) {
+        let slot = self.map_slot(inst);
         self.inst_map[slot] = None;
     }
 }

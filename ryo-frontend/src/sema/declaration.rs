@@ -17,6 +17,7 @@ pub(super) enum DeclState {
 #[derive(Clone)]
 pub(super) struct FunctionSig {
     pub(super) params: Vec<TypeId>,
+    pub(super) param_modes: Vec<ryo_core::tir::ParamMode>,
     pub(super) return_type: TypeId,
 }
 
@@ -184,6 +185,7 @@ mod tests {
     fn signature(pool: &InternPool) -> FunctionSig {
         FunctionSig {
             params: vec![],
+            param_modes: vec![],
             return_type: pool.void(),
         }
     }

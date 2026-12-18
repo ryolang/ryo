@@ -269,3 +269,17 @@ fn inout_arguments_use_each_shadows_resolved_binding_id() {
     assert_eq!(arguments, vec![declarations[1].id, declarations[0].id]);
     assert_ne!(declarations[0].id, declarations[1].id);
 }
+
+#[test]
+fn uppercase_recovered_call_keeps_borrow_arguments_body_local() {
+    let src = "fn Bump(inout value: int):\n\tvalue += 1\n\nfn main():\n\tmut value = 1\n\tBump(&value)\n\nfn stray():\n\tmut value = 1\n\tx = &value\n";
+    let (_tirs, diags, _context) = run_with_errors(src);
+    let mismatches = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+        .collect::<Vec<_>>();
+
+    assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
+    let standalone_borrow = src.find("x = &value").expect("standalone borrow") + 4;
+    assert_eq!(mismatches[0].span.start, standalone_borrow);
+}

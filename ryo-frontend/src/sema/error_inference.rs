@@ -271,7 +271,9 @@ pub(super) fn inferred_dependencies(sema: &Sema<'_>, graph: &[Vec<u32>]) -> Vec<
         .collect()
 }
 
-pub(super) fn direct_named_call_graph(sema: &Sema<'_>) -> Vec<Vec<u32>> {
+pub(super) fn direct_named_call_graph(
+    sema: &super::preparation::PreparedSema<'_>,
+) -> Vec<Vec<u32>> {
     let mut graph = vec![Vec::new(); sema.uir.func_bodies.len()];
     for (index, edges) in graph.iter_mut().enumerate() {
         for &inst in sema.body_map().instructions(index) {
@@ -415,7 +417,9 @@ mod tests {
             "",
             Path::new("<test>"),
             &mut context,
-        );
+        )
+        .prepare()
+        .expect("preparation");
         assert_eq!(direct_named_call_graph(&sema), [vec![1], vec![0]]);
     }
 }

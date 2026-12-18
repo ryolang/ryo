@@ -85,10 +85,10 @@ pub(super) fn checkpoint(fcx: &FuncCtx) -> usize {
     fcx.chain_local_errors.len()
 }
 
-pub(super) fn rollback_to(sema: &Sema, fcx: &mut FuncCtx, checkpoint: usize) {
+pub(super) fn rollback_to(_sema: &Sema, fcx: &mut FuncCtx, checkpoint: usize) {
     for index in checkpoint..fcx.chain_local_errors.len() {
         let node = fcx.chain_local_errors[index];
-        fcx.clear(sema.body_map(), node);
+        fcx.clear(node);
     }
     fcx.chain_local_errors.truncate(checkpoint);
 }
@@ -112,7 +112,7 @@ pub(crate) fn analyze_expr_with(
     let t = analyze_expr_allow_never_with(sema, fcx, scope, r, context);
     let result = if mode == NeverMode::Reject {
         let rejected = reject_never(sema, fcx, r, t);
-        fcx.set(sema.body_map(), r, rejected);
+        fcx.set(r, rejected);
         rejected
     } else {
         t
@@ -149,7 +149,7 @@ fn analyze_expr_allow_never_with(
     r: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    if let Some(t) = fcx.get(sema.body_map(), r) {
+    if let Some(t) = fcx.get(r) {
         return t;
     }
 
@@ -356,7 +356,7 @@ fn analyze_expr_allow_never_with(
         ),
     };
 
-    fcx.set(sema.body_map(), r, emitted);
+    fcx.set(r, emitted);
     emitted
 }
 
@@ -479,8 +479,7 @@ fn analyze_binop_d(
     let InstData::BinOp { lhs, rhs } = inst.data else {
         unreachable!("chain tag must carry InstData::BinOp");
     };
-    let l = if is_chain_binop_tag(sema.uir.inst(lhs).tag) && fcx.get(sema.body_map(), lhs).is_none()
-    {
+    let l = if is_chain_binop_tag(sema.uir.inst(lhs).tag) && fcx.get(lhs).is_none() {
         if context.depth < context.limit {
             analyze_binop_d(sema, fcx, scope, lhs, context.child())
         } else {
@@ -501,7 +500,7 @@ fn analyze_binop_d(
         const_eval_int(sema.uir, rhs),
         sema.uir.span(node),
     );
-    fcx.set(sema.body_map(), node, emitted);
+    fcx.set(node, emitted);
     emitted
 }
 
@@ -532,7 +531,7 @@ fn analyze_unary_d(
     // Analyze the operand chain (the resulting TirRef is not needed
     // here — the operator call below reads the memoized analysis).
     if matches!(sema.uir.inst(operand).tag, InstTag::Neg | InstTag::Not)
-        && fcx.get(sema.body_map(), operand).is_none()
+        && fcx.get(operand).is_none()
     {
         if context.depth < context.limit {
             analyze_unary_d(sema, fcx, scope, operand, context.child());
@@ -562,7 +561,7 @@ fn analyze_unary_d(
             context,
         },
     );
-    fcx.set(sema.body_map(), node, emitted);
+    fcx.set(node, emitted);
     emitted
 }
 
@@ -602,7 +601,7 @@ fn analyze_borrow(
         InstData::Borrow(inner) => inner,
         _ => unreachable!("Borrow must carry InstData::Borrow"),
     };
-    if !sema.call_arg_refs[r.index()] {
+    if !fcx.is_call_arg(r) {
         // A `&` that is not a direct call argument marks no mutation
         // at all — reject it instead of silently discarding it.
         sema.sink.emit(Diag::error(
@@ -631,7 +630,7 @@ pub(crate) fn analyze_struct_lit_with_target_and_context(
     target: TypeId,
     context: SemaExprContext,
 ) -> TirRef {
-    if let Some(t) = fcx.get(sema.body_map(), r) {
+    if let Some(t) = fcx.get(r) {
         return t;
     }
     if context.depth >= context.limit {
@@ -639,7 +638,7 @@ pub(crate) fn analyze_struct_lit_with_target_and_context(
     }
     let span = sema.uir.span(r);
     let emitted = analyze_struct_lit(sema, fcx, scope, r, span, Some(target), context);
-    fcx.set(sema.body_map(), r, emitted);
+    fcx.set(r, emitted);
     emitted
 }
 

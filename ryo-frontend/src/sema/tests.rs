@@ -250,7 +250,12 @@ fn binding_ids_continue_after_builder_params() {
         sp(),
     )];
     let builder = TirBuilder::new(function, params, pool.void(), sp());
-    let mut fcx = FuncCtx::new(DeclId::NONE, 0, builder, 0);
+    let mut uir = ryo_core::uir::UirBuilder::new();
+    uir.add_function(function, vec![], None, &[], sp());
+    let uir = uir.finish();
+    let map = uir.compute_body_map().unwrap();
+    let body = map.body(&uir, 0).unwrap();
+    let mut fcx = FuncCtx::new(DeclId::NONE, body, builder);
 
     assert_eq!(fcx.next_binding(), BindingId::from_index(1));
 }
@@ -1796,22 +1801,22 @@ fn sema_inst_maps_use_body_local_slots() {
     let map = uir.compute_body_map().unwrap();
 
     for body_index in 0..uir.func_bodies.len() {
-        let body = &uir.func_bodies[body_index];
+        let metadata = &uir.func_bodies[body_index];
         let return_type = if body_index == 0 {
             pool.int()
         } else {
             pool.void()
         };
+        let body = map.body(&uir, body_index).unwrap();
         let fcx = FuncCtx::new(
             DeclId::NONE,
-            body_index as u32,
-            TirBuilder::new(body.name, vec![], return_type, body.span),
-            map.instructions(body_index).len(),
+            body,
+            TirBuilder::new(metadata.name, vec![], return_type, metadata.span),
         );
         assert_eq!(fcx.inst_map.len(), map.instructions(body_index).len());
         assert_ne!(fcx.inst_map.len(), uir.instructions.len());
         for (local, &inst) in map.instructions(body_index).iter().enumerate() {
-            assert_eq!(fcx.map_slot(&map, inst), local);
+            assert_eq!(fcx.map_slot(inst), local);
         }
     }
 }

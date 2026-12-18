@@ -7,6 +7,7 @@ use ryo_core::uir::Span;
 
 pub(super) struct PreparedSema<'a> {
     sema: Sema<'a>,
+    body_map: ryo_core::uir::UirBodyMap,
     driven: bool,
 }
 
@@ -19,8 +20,13 @@ impl<'a> Sema<'a> {
             return None;
         }
         self.resolve_signatures();
+        let body_map = self
+            .body_map
+            .take()
+            .expect("validated Sema must have a body map");
         Some(PreparedSema {
             sema: self,
+            body_map,
             driven: false,
         })
     }
@@ -41,6 +47,10 @@ impl<'a> std::ops::DerefMut for PreparedSema<'a> {
 }
 
 impl PreparedSema<'_> {
+    pub(super) fn body_map(&self) -> &ryo_core::uir::UirBodyMap {
+        &self.body_map
+    }
+
     pub(super) fn drive(&mut self) {
         assert!(!self.driven, "Sema bodies can only be driven once");
         let has_inferred = self
@@ -142,7 +152,12 @@ impl PreparedSema<'_> {
     }
 
     pub(super) fn resolve_decl(&mut self, decl: DeclId) {
-        if !self.units_mut().get_mut(decl).begin_body() {
+        let body_index = self.sema.body_index(decl);
+        let body = self
+            .body_map
+            .body(self.sema.uir, body_index)
+            .expect("validated Sema body must have a checked view");
+        if !self.sema.units_mut().get_mut(decl).begin_body() {
             return;
         }
         #[cfg(test)]
@@ -155,20 +170,19 @@ impl PreparedSema<'_> {
             active.set(Some(decl));
         });
 
-        let body = &self.uir.func_bodies[self.body_index(decl)];
-        let signature = self.units().get(decl).signature().clone();
+        let signature = self.sema.units().get(decl).signature().clone();
         let tir = super::analyze_function(&mut self.sema, decl, body, &signature);
 
-        if self.units().get(decl).state() != DeclState::Failed {
-            self.units_mut().get_mut(decl).store_result(tir);
-            if error_inference::is_inferred(self, decl) {
-                error_inference::finalize_inferred_function(self, decl);
+        if self.sema.units().get(decl).state() != DeclState::Failed {
+            self.sema.units_mut().get_mut(decl).store_result(tir);
+            if error_inference::is_inferred(&self.sema, decl) {
+                error_inference::finalize_inferred_function(&mut self.sema, decl);
             }
         }
-        if self.units().get(decl).state() == DeclState::Failed {
-            self.units_mut().get_mut(decl).mark_failed();
+        if self.sema.units().get(decl).state() == DeclState::Failed {
+            self.sema.units_mut().get_mut(decl).mark_failed();
         } else {
-            self.units_mut().get_mut(decl).mark_resolved();
+            self.sema.units_mut().get_mut(decl).mark_resolved();
         }
         #[cfg(test)]
         super::TEST_ACTIVE_BODY.with(|active| active.set(None));
@@ -218,6 +232,34 @@ mod tests {
             .map(|name| pool.str(name))
             .collect::<Vec<_>>();
         assert_eq!(names, ["answer", "main"]);
+    }
+
+    #[test]
+    fn prepare_preserves_parameter_modes() {
+        let src = "fn update(inout value: int, move delta: int, scale: int):\n\tvalue += delta\n";
+        let (uir, mut pool, astgen_diags) = lower(src);
+        assert!(astgen_diags.is_empty());
+        let mut sink = DiagSink::new();
+        let mut context = CompilationContext::new();
+        let sema = Sema::new(
+            &uir,
+            &mut pool,
+            &mut sink,
+            src,
+            Path::new("<test>"),
+            &mut context,
+        );
+        let update = sema.declaration_ids.functions[0];
+
+        let sema = sema.prepare().expect("preparation must succeed");
+        assert_eq!(
+            sema.units().get(update).signature().param_modes,
+            [
+                ryo_core::tir::ParamMode::Inout,
+                ryo_core::tir::ParamMode::Move,
+                ryo_core::tir::ParamMode::Borrow,
+            ]
+        );
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub(super) fn analyze_error_construct_with_skips(
     context: SemaExprContext,
     diagnosed: Option<std::collections::HashSet<usize>>,
 ) -> TirRef {
-    let candidate = super::expr::candidates::resolve_error(sema, scope, r);
+    let candidate = super::expr::candidates::resolve_error(sema, fcx, scope, r);
     analyze_error_candidate_with_skips(sema, fcx, scope, r, span, context, candidate, diagnosed)
 }
 

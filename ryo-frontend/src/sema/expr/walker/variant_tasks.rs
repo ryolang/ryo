@@ -67,10 +67,10 @@ impl VariantState {
     ) -> bool {
         let candidate = match sema.uir.inst(node).tag {
             InstTag::EnumLit => resolve_variant(sema, scope, node),
-            InstTag::ErrorConstruct => resolve_error(sema, scope, node),
+            InstTag::ErrorConstruct => resolve_error(sema, fcx, scope, node),
             _ => return false,
         };
-        let slot = fcx.map_slot(sema.body_map(), node);
+        let slot = fcx.map_slot(node);
         debug_assert!(!self.visited_slots[slot]);
         self.visited_slots[slot] = true;
         self.used_slots.push(slot);
@@ -153,7 +153,7 @@ impl VariantState {
         index: usize,
         scope_id: ScopeId,
     ) {
-        let Some(candidate) = self.candidates[fcx.map_slot(sema.body_map(), node)].as_ref() else {
+        let Some(candidate) = self.candidates[fcx.map_slot(node)].as_ref() else {
             return;
         };
         let Some((selector, child)) = (match candidate {
@@ -239,7 +239,7 @@ impl VariantState {
         node: InstRef,
         index: usize,
     ) {
-        let Some(candidate) = self.candidates[fcx.map_slot(sema.body_map(), node)].as_ref() else {
+        let Some(candidate) = self.candidates[fcx.map_slot(node)].as_ref() else {
             return;
         };
         match candidate {
@@ -404,7 +404,7 @@ impl VariantState {
         context: SemaExprContext,
     ) -> TirRef {
         let diagnosed = self.diagnosed.remove(&node);
-        let slot = fcx.map_slot(sema.body_map(), node);
+        let slot = fcx.map_slot(node);
         let candidate = self.candidates[slot]
             .take()
             .expect("variant candidate resolved before scheduling");
