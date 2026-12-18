@@ -201,6 +201,15 @@ inferred-signature, or result order. This separates per-declaration analysis own
 claiming parallel execution. Splitting registration/type resolution from read-mostly body analysis
 and choosing borrowed or physical UIR input partitions remain I-299 work.
 
+`sema/preparation.rs` produces `PreparedSema` only after registration/body-map validation,
+nominal resolution, and signature resolution succeed. Raw Sema has no body-driving or
+report-publication operations. `drive` runs once and completes body analysis, inferred
+finalization, unresolved-body handling, and dependent recovery before marking analysis as driven.
+`finish` requires driven analysis and consumes it to publish source-ordered TIR, inferred
+signatures, and buffered warnings. Existing expression helpers and lazy `Utf8Error` behavior are
+unchanged; the pool is not read-only. Deeper read-mostly body-context and pool separation remain
+I-299 work.
+
 Each TIR body owns a `BindingTable` (`ryo-core/src/binding.rs`). `BindingId` and semantic `ScopeId`
 are dense body-local `u32` handles. The enclosing body, its `DeclId`, and the artifact boundary give
 those handles provenance; a raw ID is not a compilation-wide identity. Each entry records name, type,
@@ -828,10 +837,11 @@ The remaining structural work uses small PRs in this dependency order:
 
 1. Compilation-owned source, declaration, binding, nominal, and semantic-type identities are complete.
 2. Address I-299's remaining representation boundaries: partition UIR compilation inputs and
-   separate signature/type registration from read-mostly body analysis. Declaration units own
-   per-function Sema signatures, lifecycle, optional inference state, and TIR by `DeclId`.
-   Cleanup artifacts are keyed by `DeclId` and checked for complete batches and exact
-   content/Flow identity at publication and raw backend input. TIR order still determines
+   introduce deeper read-mostly body/pool boundaries. Declaration units own per-function Sema
+   signatures, lifecycle, optional inference state, and TIR by `DeclId`. `PreparedSema`
+   enforces registration/nominal/signature preparation before body analysis and driven analysis
+   before publication. Cleanup artifacts are keyed by `DeclId` and checked for complete batches
+   and exact content/Flow identity at publication and raw backend input. TIR order still determines
    output order; parallel execution is a later consumer, not a requirement of the migration.
 3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
 4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
