@@ -155,7 +155,9 @@ fn utf8_error_registration_is_lazy_and_idempotent() {
         input,
         Path::new("test.ryo"),
         declarations,
-    );
+    )
+    .prepare()
+    .expect("preparation");
     assert_eq!(sema.context.declarations().len(), 1);
 
     let first_type = resolution::utf8_error(&mut sema);

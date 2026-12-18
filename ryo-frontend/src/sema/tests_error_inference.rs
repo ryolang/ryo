@@ -204,7 +204,7 @@ fn failed_inferred_component_preserves_caller_recovery() {
         assert!(astgen_diags.is_empty(), "got {astgen_diags:?}");
         let mut sink = DiagSink::new();
         let mut context = CompilationContext::new();
-        let mut sema = Sema::new(
+        let sema = Sema::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -212,8 +212,7 @@ fn failed_inferred_component_preserves_caller_recovery() {
             Path::new("<test>"),
             &mut context,
         );
-        resolution::declare_and_define(&mut sema);
-        sema.resolve_signatures();
+        let mut sema = sema.prepare().expect("preparation");
         sema.drive();
 
         for name in ["a", "b"] {
@@ -438,7 +437,9 @@ fn inference_rejects_conflicting_family_revisions() {
         "",
         std::path::Path::new("test.ryo"),
         &mut context,
-    );
+    )
+    .prepare()
+    .expect("preparation");
     let decl = sema.declaration_ids.functions[0];
     sema.units_mut().get_mut(decl).initialize_inference();
 
@@ -510,7 +511,7 @@ fn dependency_merge_failure_preserves_failed_inference() {
         );
     }
     let uir = builder.finish().with_layout_context(&pool);
-    let mut sema = Sema::new(
+    let sema = Sema::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -520,7 +521,7 @@ fn dependency_merge_failure_preserves_failed_inference() {
     );
     let f = sema.declaration_ids.functions[0];
     let g = sema.declaration_ids.functions[1];
-    sema.resolve_signatures();
+    let mut sema = sema.prepare().expect("preparation");
     let g_index = sema.body_index(g);
     sema.units_mut().get_mut(f).initialize_inference();
     sema.units_mut().get_mut(g).initialize_inference();
@@ -587,7 +588,7 @@ fn non_inferred_drive_leaves_inference_uninitialized() {
     assert!(astgen_diags.is_empty(), "got {astgen_diags:?}");
     let mut sink = DiagSink::new();
     let mut context = CompilationContext::new();
-    let mut sema = Sema::new(
+    let sema = Sema::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -595,8 +596,7 @@ fn non_inferred_drive_leaves_inference_uninitialized() {
         Path::new("<test>"),
         &mut context,
     );
-    resolution::declare_and_define(&mut sema);
-    sema.resolve_signatures();
+    let mut sema = sema.prepare().expect("preparation");
     sema.drive();
 
     for unit in sema.units().iter() {
@@ -651,7 +651,7 @@ fn finalization_failure_releases_dependent_recovery() {
     let caller_stmt = builder.unary(InstTag::ExprStmt, call_f, Span::EMPTY);
     builder.add_function(caller_name, vec![], None, &[caller_stmt], Span::EMPTY);
     let uir = builder.finish().with_layout_context(&pool);
-    let mut sema = Sema::new(
+    let sema = Sema::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -662,7 +662,7 @@ fn finalization_failure_releases_dependent_recovery() {
     let f = sema.declaration_ids.functions[0];
     let g = sema.declaration_ids.functions[1];
     let caller = sema.declaration_ids.functions[2];
-    sema.resolve_signatures();
+    let mut sema = sema.prepare().expect("preparation");
     sema.units_mut().get_mut(f).initialize_inference();
     sema.units_mut().get_mut(g).initialize_inference();
     sema.units_mut()
@@ -714,7 +714,21 @@ fn finalization_failure_releases_dependent_recovery() {
             .any(|inst| inst.tag == TirTag::Unreachable),
         "dependent must retain diagnostic-only recovery TIR"
     );
-    drop(sema);
+    let report = sema.finish();
+    assert!(
+        report.tirs.iter().any(|tir| {
+            tir.name == caller_name
+                && tir
+                    .instructions
+                    .iter()
+                    .any(|inst| inst.tag == TirTag::Unreachable)
+        }),
+        "publication must retain dependent recovery TIR"
+    );
+    assert!(
+        !report.tirs.iter().any(|tir| tir.name == f_name),
+        "failed declaration must not be published"
+    );
     let diags = sink.into_diags();
     assert!(
         diags
