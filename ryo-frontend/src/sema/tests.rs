@@ -736,8 +736,9 @@ fn require_decl_reports_cycle_when_in_progress() {
         "test",
         Path::new("<test>"),
         &mut context,
-    );
-    sema.resolve_signatures();
+    )
+    .prepare()
+    .expect("preparation");
     let decl = sema.declaration_ids.functions[0];
     // Pretend we're mid-resolving `main`.
     assert!(sema.units_mut().get_mut(decl).begin_body());

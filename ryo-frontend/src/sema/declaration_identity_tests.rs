@@ -1113,8 +1113,9 @@ fn same_named_declarations_have_independent_units() {
         input,
         Path::new("test.ryo"),
         &mut context,
-    );
-    sema.resolve_signatures();
+    )
+    .prepare()
+    .expect("preparation");
 
     let first = sema.declaration_ids.functions[0];
     let second = sema.declaration_ids.functions[1];

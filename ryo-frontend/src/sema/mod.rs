@@ -68,6 +68,7 @@ mod expr;
 pub(crate) use expr::*;
 mod match_;
 pub(crate) use match_::*;
+mod preparation;
 mod resolution;
 mod scheduler;
 mod stmt;
@@ -510,32 +511,17 @@ impl<'a> Sema<'a> {
         file_path: &'a Path,
         context: DeclarationContext<'a>,
     ) -> SemaReport {
-        let mut sema = Sema::from_declaration_context(uir, pool, sink, source, file_path, context);
-        if sema.body_map.is_none() || sema.units.is_none() {
+        let Some(mut sema) =
+            Sema::from_declaration_context(uir, pool, sink, source, file_path, context).prepare()
+        else {
             return SemaReport {
                 tirs: Vec::new(),
                 warnings: Vec::new(),
                 inferred: Vec::new(),
             };
-        }
-        if !resolution::declare_and_define(&mut sema) {
-            return SemaReport {
-                tirs: Vec::new(),
-                warnings: Vec::new(),
-                inferred: Vec::new(),
-            };
-        }
-        sema.resolve_signatures();
+        };
         sema.drive();
-        let inferred = sema.inferred_signatures();
-        // Take the warnings before `collect_results`, which consumes
-        // `sema`.
-        let warnings = std::mem::take(&mut sema.warnings);
-        SemaReport {
-            tirs: sema.collect_results(),
-            warnings,
-            inferred,
-        }
+        sema.finish()
     }
 
     #[cfg(test)]
@@ -689,76 +675,6 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn drive(&mut self) {
-        let has_inferred = self
-            .units()
-            .iter()
-            .any(|unit| error_inference::is_inferred(self, unit.decl()));
-        if !has_inferred {
-            for index in 0..self.units().len() {
-                let decl = self.units().at_body(index).decl();
-                self.resolve_decl(decl);
-            }
-            return;
-        }
-
-        for unit in self.units_mut().iter_mut() {
-            unit.initialize_inference();
-        }
-        let graph = error_inference::direct_named_call_graph(self);
-        error_inference::reject_recursive_inferred_components(self, &graph);
-        let dependencies = error_inference::inferred_dependencies(self, &graph);
-        let failed: Vec<bool> = self
-            .units()
-            .iter()
-            .map(|unit| unit.state() == DeclState::Failed)
-            .collect();
-        let mut scheduler = scheduler::DeclarationScheduler::new(&dependencies, &failed);
-        while let Some(body) = scheduler.next() {
-            let decl = self.units().at_body(body as usize).decl();
-            self.resolve_decl(decl);
-            scheduler.complete(body);
-        }
-
-        for index in 0..self.units().len() {
-            let decl = self.units().at_body(index).decl();
-            if self.units().get(decl).state() == DeclState::Unresolved {
-                self.sink.emit(Diag::error(
-                    self.uir.func_bodies[index].span,
-                    DiagCode::InternalError,
-                    format!(
-                        "declaration scheduler stalled before analyzing '{}'",
-                        self.pool.str(self.uir.func_bodies[index].name)
-                    ),
-                ));
-                self.units_mut().get_mut(decl).mark_failed();
-            }
-        }
-    }
-
-    fn inferred_signatures(&self) -> Vec<InferredSignature> {
-        self.units()
-            .iter()
-            .filter_map(|unit| {
-                unit.inference()
-                    .and_then(|state| state.final_union)
-                    .map(|return_type| InferredSignature {
-                        name: self.uir.func_bodies[unit.body() as usize].name,
-                        return_type,
-                    })
-            })
-            .collect()
-    }
-
-    /// Pull every resolved TIR out of the declaration units in current-UIR
-    /// source order. Failed declarations produce no TIR; their diagnostics
-    /// already live in the sink.
-    fn collect_results(self) -> Vec<Tir> {
-        self.units
-            .expect("validated Sema must have declaration units")
-            .into_results()
-    }
-
     fn units(&self) -> &declaration::DeclarationUnits {
         self.units
             .as_ref()
@@ -793,74 +709,6 @@ impl<'a> Sema<'a> {
         self.pool
             .find_str(name)
             .expect("declaration name must be interned in the producer pool")
-    }
-
-    /// Ensure a callee's analysis state is consistent with its use
-    /// from the currently-analyzing body. Today this only matters
-    /// for cycle detection: callee *signatures* are eagerly
-    /// resolved, so the check is "is this decl currently
-    /// `InProgress`?" — which is the cycle sentinel.
-    ///
-    /// Returns `false` and emits a [`DiagCode::CycleInResolution`]
-    /// diagnostic when a cycle is detected. The caller should fall
-    /// back to the error type for whatever it was trying to
-    /// compute.
-    /// Reserved for the comptime / lazy-resolution era: the cycle
-    /// sentinel for on-demand decl resolution. Production never calls
-    /// it today (signatures resolve eagerly instead); it is exercised
-    /// by the `require_decl_reports_cycle_when_in_progress` substrate
-    /// test, which the comptime milestones will lean on. Private, so
-    /// the lib-target dead-code analysis needs the allow.
-    #[allow(dead_code)]
-    fn require_decl(&mut self, callee: DeclId, span: Span, name: StringId) -> bool {
-        match self.units().get(callee).state() {
-            DeclState::Unresolved | DeclState::Resolved => true,
-            DeclState::Failed => true, // cascade-suppress; the original error is already in the sink
-            DeclState::InProgress => {
-                self.sink.emit(Diag::error(
-                    span,
-                    DiagCode::CycleInResolution,
-                    format!(
-                        "cyclic dependency while resolving '{}'",
-                        self.pool.str(name),
-                    ),
-                ));
-                false
-            }
-        }
-    }
-
-    fn resolve_decl(&mut self, decl: DeclId) {
-        if !self.units_mut().get_mut(decl).begin_body() {
-            return;
-        }
-        #[cfg(test)]
-        TEST_ACTIVE_BODY.with(|active| {
-            assert_eq!(
-                active.get(),
-                None,
-                "body analysis entered a second declaration"
-            );
-            active.set(Some(decl));
-        });
-
-        let body = &self.uir.func_bodies[self.body_index(decl)];
-        let signature = self.units().get(decl).signature().clone();
-        let tir = analyze_function(self, decl, body, &signature);
-
-        if self.units().get(decl).state() != DeclState::Failed {
-            self.units_mut().get_mut(decl).store_result(tir);
-            if error_inference::is_inferred(self, decl) {
-                error_inference::finalize_inferred_function(self, decl);
-            }
-        }
-        if self.units().get(decl).state() == DeclState::Failed {
-            self.units_mut().get_mut(decl).mark_failed();
-        } else {
-            self.units_mut().get_mut(decl).mark_resolved();
-        }
-        #[cfg(test)]
-        TEST_ACTIVE_BODY.with(|active| active.set(None));
     }
 }
 
