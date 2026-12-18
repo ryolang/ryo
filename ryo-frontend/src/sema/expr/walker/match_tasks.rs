@@ -110,8 +110,8 @@ impl<'a> MatchState<'a> {
         scope_id: ScopeId,
     ) {
         let scope = self.scopes.get(scope_id);
-        let catch = sema.uir.inst(node).tag == InstTag::Catch;
-        let scrutinee_ref = match_scrutinee(sema, node);
+        let catch = fcx.uir().inst(node).tag == InstTag::Catch;
+        let scrutinee_ref = match_scrutinee(fcx, node);
         let (scrutinee, borrowed) =
             analyze_scrutinee(sema, fcx, scope, scrutinee_ref, SemaExprContext::root());
         let plan = prepare_match(sema, fcx, node, catch, scrutinee, borrowed);
@@ -138,7 +138,7 @@ impl<'a> MatchState<'a> {
             return;
         }
         let parent = self.scopes.take_parent(scope_id);
-        let uir_arms = match_arms(sema, node);
+        let uir_arms = match_arms(fcx, node);
         let (expr_body, stmt_bodies) = match uir_arms[index].body {
             UirArmBodyView::Expr(body) => (Some(body), None),
             UirArmBodyView::Stmts(stmts) => (
@@ -153,7 +153,7 @@ impl<'a> MatchState<'a> {
         };
         let direct_catch_body = matches!(
             uir_arms[index].body,
-            UirArmBodyView::Expr(body) if sema.uir.is_direct_catch_match(body)
+            UirArmBodyView::Expr(body) if fcx.uir().is_direct_catch_match(body)
         );
         drop(uir_arms);
         let plan = &self.plans[&node];
@@ -238,18 +238,18 @@ impl<'a> MatchState<'a> {
     ) {
         let stmt = state.statement;
         let scope_id = state.scope_id;
-        let tag = sema.uir.inst(stmt).tag;
+        let tag = fcx.uir().inst(stmt).tag;
         let expression = match tag {
-            InstTag::ExprStmt | InstTag::Return => match sema.uir.inst(stmt).data {
+            InstTag::ExprStmt | InstTag::Return => match fcx.uir().inst(stmt).data {
                 InstData::UnOp(operand) => Some(operand),
                 _ => unreachable!(),
             },
-            InstTag::VarDecl => Some(sema.uir.var_decl_view(stmt).initializer),
-            InstTag::AssignOrDecl => Some(sema.uir.assign_or_decl_view(stmt).value),
-            InstTag::CompoundAssign => Some(sema.uir.compound_assign_view(stmt).value),
-            InstTag::Destructure => Some(sema.uir.destructure_view(stmt).value),
-            InstTag::IfStmt => Some(sema.uir.if_stmt_view(stmt).cond),
-            InstTag::WhileLoop => Some(sema.uir.while_loop_view(stmt).cond),
+            InstTag::VarDecl => Some(fcx.uir().var_decl_view(stmt).initializer),
+            InstTag::AssignOrDecl => Some(fcx.uir().assign_or_decl_view(stmt).value),
+            InstTag::CompoundAssign => Some(fcx.uir().compound_assign_view(stmt).value),
+            InstTag::Destructure => Some(fcx.uir().destructure_view(stmt).value),
+            InstTag::IfStmt => Some(fcx.uir().if_stmt_view(stmt).cond),
+            InstTag::WhileLoop => Some(fcx.uir().while_loop_view(stmt).cond),
             _ => None,
         };
         if let Some(expression) = expression {
@@ -265,16 +265,16 @@ impl<'a> MatchState<'a> {
             } else {
                 NeverMode::Reject
             };
-            if sema.uir.inst(expression).tag == InstTag::StructLit {
+            if fcx.uir().inst(expression).tag == InstTag::StructLit {
                 let target = match tag {
                     InstTag::Return => Some(fcx.return_type),
-                    InstTag::VarDecl => sema
-                        .uir
+                    InstTag::VarDecl => fcx
+                        .uir()
                         .var_decl_view(stmt)
                         .type_expr
                         .map(|id| sema.resolve_type_expr(id, false)),
                     InstTag::AssignOrDecl => {
-                        let name = sema.uir.assign_or_decl_view(stmt).name;
+                        let name = fcx.uir().assign_or_decl_view(stmt).name;
                         match self.scopes.get(scope_id).lookup_full(name) {
                             Some(binding) if binding.mutable => Some(binding.ty),
                             _ => None,
@@ -291,21 +291,21 @@ impl<'a> MatchState<'a> {
             return;
         }
         if tag == InstTag::ForRange {
-            let start = sema.uir.for_range_view(stmt).start;
+            let start = fcx.uir().for_range_view(stmt).start;
             tasks.push(Task::ForStart(state));
             tasks.push(Task::Enter(start, scope_id, NeverMode::Reject));
             return;
         }
         if matches!(tag, InstTag::FieldAssign | InstTag::CompoundFieldAssign) {
             let target = if tag == InstTag::FieldAssign {
-                sema.uir.field_assign_view(stmt).target
+                fcx.uir().field_assign_view(stmt).target
             } else {
-                sema.uir.compound_field_assign_view(stmt).target
+                fcx.uir().compound_field_assign_view(stmt).target
             };
-            if !check_field_assignment_root(sema, self.scopes.get(scope_id), target) {
+            if !check_field_assignment_root(sema, fcx, self.scopes.get(scope_id), target) {
                 let value = fcx
                     .builder
-                    .unreachable(sema.pool.error_type(), sema.uir.span(stmt));
+                    .unreachable(sema.pool.error_type(), fcx.uir().span(stmt));
                 statement_done(tasks, state, value);
                 return;
             }
@@ -329,9 +329,9 @@ impl<'a> MatchState<'a> {
     ) {
         let stmt = state.statement;
         let scope_id = state.scope_id;
-        match sema.uir.inst(stmt).tag {
+        match fcx.uir().inst(stmt).tag {
             InstTag::IfStmt => {
-                let view = sema.uir.if_stmt_view(stmt);
+                let view = fcx.uir().if_stmt_view(stmt);
                 let condition = analyzed[&view.cond];
                 check_condition_bool(sema, fcx, condition, view.cond);
                 state.condition = Some(condition);
@@ -341,7 +341,7 @@ impl<'a> MatchState<'a> {
                 tasks.push(Task::BlockEnter(block));
             }
             InstTag::WhileLoop => {
-                let view = sema.uir.while_loop_view(stmt);
+                let view = fcx.uir().while_loop_view(stmt);
                 let condition = analyzed[&view.cond];
                 check_condition_bool(sema, fcx, condition, view.cond);
                 state.condition = Some(condition);
@@ -352,7 +352,7 @@ impl<'a> MatchState<'a> {
                 tasks.push(Task::BlockEnter(block));
             }
             InstTag::ForRange => {
-                let view = sema.uir.for_range_view(stmt);
+                let view = fcx.uir().for_range_view(stmt);
                 let start_tir = state.condition.take().expect("range start analyzed");
                 let end_tir = analyzed[&view.end];
                 check_range_args(sema, fcx, view.start, start_tir, view.end, end_tir);
@@ -360,7 +360,7 @@ impl<'a> MatchState<'a> {
                 state.value = Some(end_tir);
                 let var_name = view.var_name;
                 let body = view.body.iter().collect::<Vec<_>>();
-                let span = sema.uir.span(stmt);
+                let span = fcx.uir().span(stmt);
                 let is_reserved = check_reserved_name(
                     sema,
                     var_name,
@@ -398,25 +398,24 @@ impl<'a> MatchState<'a> {
     pub(super) fn finish_target(
         &mut self,
         tasks: &mut ChainSpine<Task>,
-        sema: &mut Sema<'_>,
         fcx: &FuncCtx,
         struct_state: &mut StructState,
         analyzed: &HashMap<InstRef, TirRef>,
         state: StmtState,
     ) {
-        let (target, value) = match sema.uir.inst(state.statement).tag {
+        let (target, value) = match fcx.uir().inst(state.statement).tag {
             InstTag::FieldAssign => {
-                let view = sema.uir.field_assign_view(state.statement);
+                let view = fcx.uir().field_assign_view(state.statement);
                 (view.target, view.value)
             }
             InstTag::CompoundFieldAssign => {
-                let view = sema.uir.compound_field_assign_view(state.statement);
+                let view = fcx.uir().compound_field_assign_view(state.statement);
                 (view.target, view.value)
             }
             _ => unreachable!("target continuation for non-field assignment"),
         };
-        if sema.uir.inst(state.statement).tag == InstTag::FieldAssign
-            && sema.uir.inst(value).tag == InstTag::StructLit
+        if fcx.uir().inst(state.statement).tag == InstTag::FieldAssign
+            && fcx.uir().inst(value).tag == InstTag::StructLit
         {
             struct_state.expect(value, fcx.builder.ty_of(analyzed[&target]));
         }
@@ -428,11 +427,11 @@ impl<'a> MatchState<'a> {
     pub(super) fn for_start(
         &mut self,
         tasks: &mut ChainSpine<Task>,
-        sema: &mut Sema<'_>,
+        fcx: &FuncCtx,
         analyzed: &HashMap<InstRef, TirRef>,
         mut state: StmtState,
     ) {
-        let view = sema.uir.for_range_view(state.statement);
+        let view = fcx.uir().for_range_view(state.statement);
         state.condition = Some(analyzed[&view.start]);
         let end = view.end;
         let scope_id = state.scope_id;
@@ -449,7 +448,7 @@ impl<'a> MatchState<'a> {
         mut state: StmtState,
     ) {
         let body = block_results.pop().expect("statement body analyzed");
-        match sema.uir.inst(state.statement).tag {
+        match fcx.uir().inst(state.statement).tag {
             InstTag::IfStmt => {
                 state.then_tirs = Some(body);
                 self.schedule_if_branches(tasks, sema, fcx, state);
@@ -489,7 +488,7 @@ impl<'a> MatchState<'a> {
         fcx: &mut FuncCtx,
         mut state: StmtState,
     ) {
-        let mut view = sema.uir.if_stmt_view(state.statement);
+        let mut view = fcx.uir().if_stmt_view(state.statement);
         let scope_id = state.scope_id;
         if let Some(elif) = view.elif_branches.nth(state.next_elif) {
             tasks.push(Task::ElifCond(state));
@@ -521,7 +520,7 @@ impl<'a> MatchState<'a> {
         analyzed: &HashMap<InstRef, TirRef>,
         mut state: StmtState,
     ) {
-        let mut view = sema.uir.if_stmt_view(state.statement);
+        let mut view = fcx.uir().if_stmt_view(state.statement);
         let elif = view
             .elif_branches
             .nth(state.next_elif)
@@ -582,7 +581,7 @@ impl<'a> MatchState<'a> {
         index: usize,
         parent_scope_id: ScopeId,
     ) {
-        let uir_arms = match_arms(sema, node);
+        let uir_arms = match_arms(fcx, node);
         let PendingArm {
             scope_id,
             bindings,
@@ -636,7 +635,7 @@ impl<'a> MatchState<'a> {
             .collect();
         let owners = self.owner_tokens.remove(&node).expect("owner list");
         let next = finish_typed_match(sema, fcx, plan.analysis, arms, owners, plan.span, plan.mode);
-        if sema.uir.is_direct_catch_match(node) {
+        if fcx.uir().is_direct_catch_match(node) {
             fcx.builder.mark_direct_catch_match(next);
         }
         next
@@ -648,18 +647,18 @@ fn statement_done(tasks: &mut ChainSpine<Task>, mut state: StmtState, value: Tir
     tasks.push(Task::BlockNext(state.block));
 }
 
-pub(super) fn match_scrutinee(sema: &Sema<'_>, node: InstRef) -> InstRef {
-    if sema.uir.inst(node).tag == InstTag::Catch {
-        sema.uir.catch_view(node).scrutinee
+pub(super) fn match_scrutinee(fcx: &FuncCtx, node: InstRef) -> InstRef {
+    if fcx.uir().inst(node).tag == InstTag::Catch {
+        fcx.uir().catch_view(node).scrutinee
     } else {
-        sema.uir.match_view(node).scrutinee
+        fcx.uir().match_view(node).scrutinee
     }
 }
 
-fn match_arms<'a>(sema: &'a Sema<'a>, node: InstRef) -> Vec<UirMatchArmView<'a>> {
-    if sema.uir.inst(node).tag == InstTag::Catch {
-        sema.uir.catch_view(node).arms
+fn match_arms<'a>(fcx: &FuncCtx<'a>, node: InstRef) -> Vec<UirMatchArmView<'a>> {
+    if fcx.uir().inst(node).tag == InstTag::Catch {
+        fcx.uir().catch_view(node).arms
     } else {
-        sema.uir.match_view(node).arms
+        fcx.uir().match_view(node).arms
     }
 }

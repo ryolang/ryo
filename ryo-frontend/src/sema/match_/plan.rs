@@ -21,7 +21,7 @@ pub(crate) fn prepare_match(
     scrutinee: TirRef,
     scrutinee_borrowed: bool,
 ) -> MatchPlan {
-    let uir = sema.uir;
+    let uir = fcx.uir();
     let span = uir.span(r);
     let (scrutinee_ref, uir_arms, catch_binding) = if catch {
         let view = uir.catch_view(r);

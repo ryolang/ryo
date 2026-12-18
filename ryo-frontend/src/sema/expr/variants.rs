@@ -17,7 +17,7 @@ pub(super) fn analyze_variant_construct(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let candidate = resolve_variant(sema, scope, r);
+    let candidate = resolve_variant(sema, fcx, scope, r);
     analyze_variant_candidate_with_skips(sema, fcx, scope, r, span, context, candidate, None, None)
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn analyze_variant_candidate_with_skips(
             sema, fcx, scope, span, context, error, diagnosed,
         ),
         Candidate::Method => {
-            let view = sema.uir.enum_lit_view(r);
+            let view = fcx.uir().enum_lit_view(r);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
             methods::analyze_uppercase_candidate(
                 sema,
@@ -58,8 +58,8 @@ pub(crate) fn analyze_variant_candidate_with_skips(
         }
         Candidate::Recovery { analyze_args } => {
             if analyze_args {
-                let values: Vec<_> = sema
-                    .uir
+                let values: Vec<_> = fcx
+                    .uir()
                     .enum_lit_view(r)
                     .fields()
                     .map(|(_, value)| value)
@@ -87,7 +87,7 @@ fn analyze_resolved_enum(
     resolved: ResolvedEnumLit,
     diagnosed: Option<std::collections::HashSet<usize>>,
 ) -> TirRef {
-    let view = sema.uir.enum_lit_view(r);
+    let view = fcx.uir().enum_lit_view(r);
     let ety = resolved.ty;
     let (ename, vname, kind, fields) = {
         let eview = sema.pool.enum_view(ety);
@@ -142,7 +142,7 @@ fn analyze_resolved_enum(
         let skip = diagnosed
             .as_ref()
             .is_some_and(|fields| fields.contains(&index));
-        let fspan = sema.uir.span(value_ref);
+        let fspan = fcx.uir().span(value_ref);
         if fidx == enum_lit_extra::ORPHANED_FIELD {
             field_errored = true;
             analyze_expr_with(

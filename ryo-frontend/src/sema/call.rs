@@ -50,7 +50,7 @@ fn analyze_call_args(
         .enumerate()
         .map(|(index, arg)| {
             if let Some(target) = expected.and_then(|types| types.get(index))
-                && sema.uir.inst(arg).tag == InstTag::StructLit
+                && fcx.uir().inst(arg).tag == InstTag::StructLit
             {
                 super::analyze_struct_lit_with_target_and_context(
                     sema,
@@ -251,7 +251,7 @@ pub(crate) fn finish_call(
             // warning-free.
             if modes[idx] == ParamMode::Borrow
                 && fcx.builder.ty_of(*arg_tir) == exp_ty
-                && let Some(owner_name) = materialize_name(sema, arg_uir)
+                && let Some(owner_name) = materialize_name(sema, fcx, arg_uir)
             {
                 let owner_ty = match owner_name {
                     "str" => sema.pool.str_(),
@@ -259,7 +259,7 @@ pub(crate) fn finish_call(
                 };
                 if exp_ty == owner_ty {
                     sema.warnings.push(Diag::warning(
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                         DiagCode::RedundantMaterialize,
                         format!(
                             "redundant `{owner_name}(...)` — views pass to `{owner_name}` parameters via the re-borrow with no allocation (drop the `{owner_name}(...)` call)"
@@ -275,7 +275,7 @@ pub(crate) fn finish_call(
                         fcx,
                         *arg_tir,
                         exp_ty,
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                     );
                     converted[idx] = v;
                     v
@@ -290,7 +290,7 @@ pub(crate) fn finish_call(
                     // `inout` param is rejected by the `&` check below.
                     let v = fcx
                         .builder
-                        .view_as_owner(*arg_tir, exp_ty, sema.uir.span(arg_uir));
+                        .view_as_owner(*arg_tir, exp_ty, fcx.uir().span(arg_uir));
                     converted[idx] = v;
                     v
                 } else if sema.pool.owner_view(actual) == Some(exp_ty) {
@@ -300,7 +300,7 @@ pub(crate) fn finish_call(
                     // pool's owner → view table, not a bare kind comparison.
                     let v = fcx
                         .builder
-                        .to_view(*arg_tir, exp_ty, sema.uir.span(arg_uir));
+                        .to_view(*arg_tir, exp_ty, fcx.uir().span(arg_uir));
                     converted[idx] = v;
                     v
                 } else {
@@ -311,7 +311,7 @@ pub(crate) fn finish_call(
             if !sema.pool.compatible(actual, exp_ty) {
                 sema.sink.emit(with_struct_shape_notes(
                     Diag::error(
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                         DiagCode::TypeMismatch,
                         format!(
                             "call to '{}': argument {} has type '{}', expected '{}'",
@@ -339,12 +339,12 @@ pub(crate) fn finish_call(
             }
 
             // --- M8.3: `&`/`inout` agreement + mutable-lvalue validation ---
-            let arg_is_borrow = matches!(sema.uir.inst(arg_uir).tag, InstTag::Borrow);
+            let arg_is_borrow = matches!(fcx.uir().inst(arg_uir).tag, InstTag::Borrow);
             let param_is_inout = modes[idx] == ParamMode::Inout;
             if arg_is_borrow && !param_is_inout {
                 sema.sink.emit(
                     Diag::error(
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                         DiagCode::BorrowMismatch,
                         format!(
                             "argument {} is passed by `&` but parameter is not `inout`",
@@ -356,7 +356,7 @@ pub(crate) fn finish_call(
             } else if !arg_is_borrow && param_is_inout {
                 sema.sink.emit(
                     Diag::error(
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                         DiagCode::BorrowMismatch,
                         format!(
                             "`inout` parameter {} requires `&` at the call site",
@@ -368,13 +368,13 @@ pub(crate) fn finish_call(
             } else if arg_is_borrow {
                 // Parameter is `inout` and arg is `&expr`: validate the
                 // borrow target is an assignable lvalue.
-                let inner = match sema.uir.inst(arg_uir).data {
+                let inner = match fcx.uir().inst(arg_uir).data {
                     InstData::Borrow(inner) => inner,
                     _ => unreachable!("Borrow must carry InstData::Borrow"),
                 };
-                if let Some(reason) = borrow_target_reason(sema, scope, inner) {
+                if let Some(reason) = borrow_target_reason(sema, fcx, scope, inner) {
                     sema.sink.emit(Diag::error(
-                        sema.uir.span(arg_uir),
+                        fcx.uir().span(arg_uir),
                         DiagCode::BorrowMismatch,
                         format!("cannot borrow this expression as mutable: {}", reason),
                     ));
@@ -403,12 +403,13 @@ pub(crate) fn finish_call(
 /// root's mutability.
 pub(crate) fn borrow_target_reason(
     sema: &Sema<'_>,
+    fcx: &FuncCtx,
     scope: &Scope,
     inner: InstRef,
 ) -> Option<String> {
     let mut root = inner;
     loop {
-        match sema.uir.inst(root).data {
+        match fcx.uir().inst(root).data {
             InstData::FieldAccess { object, .. } => root = object,
             InstData::Var(name) => {
                 return match scope.lookup_full(name) {

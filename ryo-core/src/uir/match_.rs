@@ -599,13 +599,13 @@ impl Uir {
     }
 }
 
-impl UirBody<'_> {
-    pub fn match_view(&self, r: InstRef) -> UirMatchView<'_> {
+impl<'a> UirBody<'a> {
+    pub fn match_view(&self, r: InstRef) -> UirMatchView<'a> {
         self.slot(r);
         self.as_uir().match_view(r)
     }
 
-    pub fn catch_view(&self, r: InstRef) -> UirCatchView<'_> {
+    pub fn catch_view(&self, r: InstRef) -> UirCatchView<'a> {
         self.slot(r);
         self.as_uir().catch_view(r)
     }

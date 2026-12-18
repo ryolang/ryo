@@ -160,8 +160,8 @@ impl Uir {
     }
 }
 
-impl UirBody<'_> {
-    pub fn call_view(&self, r: InstRef) -> CallView<'_> {
+impl<'a> UirBody<'a> {
+    pub fn call_view(&self, r: InstRef) -> CallView<'a> {
         self.slot(r);
         self.as_uir().call_view(r)
     }
@@ -191,27 +191,27 @@ impl UirBody<'_> {
         self.as_uir().compound_field_assign_view(r)
     }
 
-    pub fn while_loop_view(&self, r: InstRef) -> WhileLoopView<'_> {
+    pub fn while_loop_view(&self, r: InstRef) -> WhileLoopView<'a> {
         self.slot(r);
         self.as_uir().while_loop_view(r)
     }
 
-    pub fn for_range_view(&self, r: InstRef) -> ForRangeView<'_> {
+    pub fn for_range_view(&self, r: InstRef) -> ForRangeView<'a> {
         self.slot(r);
         self.as_uir().for_range_view(r)
     }
 
-    pub fn method_call_view(&self, r: InstRef) -> MethodCallView<'_> {
+    pub fn method_call_view(&self, r: InstRef) -> MethodCallView<'a> {
         self.slot(r);
         self.as_uir().method_call_view(r)
     }
 
-    pub fn struct_lit_view(&self, r: InstRef) -> StructLitView<'_> {
+    pub fn struct_lit_view(&self, r: InstRef) -> StructLitView<'a> {
         self.slot(r);
         self.as_uir().struct_lit_view(r)
     }
 
-    pub fn enum_lit_view(&self, r: InstRef) -> EnumLitView<'_> {
+    pub fn enum_lit_view(&self, r: InstRef) -> EnumLitView<'a> {
         self.slot(r);
         self.as_uir().enum_lit_view(r)
     }
@@ -223,13 +223,13 @@ impl UirBody<'_> {
         StringId,
         Option<StringId>,
         Option<StringId>,
-        VariantArgsView<'_>,
+        VariantArgsView<'a>,
     ) {
         self.slot(r);
         self.as_uir().error_construct_view(r)
     }
 
-    pub fn if_stmt_view(&self, r: InstRef) -> IfStmtView<'_> {
+    pub fn if_stmt_view(&self, r: InstRef) -> IfStmtView<'a> {
         self.slot(r);
         self.as_uir().if_stmt_view(r)
     }

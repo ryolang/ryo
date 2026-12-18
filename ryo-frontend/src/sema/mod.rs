@@ -403,6 +403,7 @@ pub struct Sema<'a> {
     source: &'a str,
     file_path: &'a Path,
     declaration_ids: DeclarationIds,
+    error_declaration_ranks: Vec<(usize, usize)>,
     units: Option<declaration::DeclarationUnits>,
     body_map: Option<UirBodyMap>,
     /// Function name → decl id. Built once at the top of `run` and
@@ -576,6 +577,19 @@ impl<'a> Sema<'a> {
                 .iter()
                 .map(|b| (pool.intern_str(b.name), b))
                 .collect();
+        let error_declaration_ranks = uir
+            .error_decls
+            .iter()
+            .enumerate()
+            .map(|(index, declaration)| {
+                (
+                    declaration.source_index as usize,
+                    declaration
+                        .family
+                        .map_or(index, |link| link.member as usize),
+                )
+            })
+            .collect();
         Sema {
             uir,
             pool,
@@ -585,6 +599,7 @@ impl<'a> Sema<'a> {
             source,
             file_path,
             declaration_ids,
+            error_declaration_ranks,
             units,
             name_to_decl,
             type_names,
@@ -857,8 +872,8 @@ impl<'a> FuncCtx<'a> {
         }
     }
 
-    pub(crate) fn uir(&self) -> &UirBody<'a> {
-        &self.uir
+    pub(crate) fn uir(&self) -> UirBody<'a> {
+        self.uir
     }
 
     pub(crate) fn is_call_arg(&self, inst: InstRef) -> bool {

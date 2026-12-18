@@ -276,11 +276,15 @@ pub(super) fn direct_named_call_graph(
 ) -> Vec<Vec<u32>> {
     let mut graph = vec![Vec::new(); sema.uir.func_bodies.len()];
     for (index, edges) in graph.iter_mut().enumerate() {
-        for &inst in sema.body_map().instructions(index) {
-            let name = match sema.uir.inst(inst).tag {
-                InstTag::Call => Some(sema.uir.call_view(inst).name),
+        let body = sema
+            .body_map()
+            .body(sema.uir, index)
+            .expect("validated graph body must have a checked view");
+        for &inst in body.instructions() {
+            let name = match body.inst(inst).tag {
+                InstTag::Call => Some(body.call_view(inst).name),
                 InstTag::ErrorConstruct => {
-                    super::expr::candidates::unqualified_call_candidate_name(sema, inst)
+                    super::expr::candidates::unqualified_call_candidate_name(sema, &body, inst)
                 }
                 _ => None,
             };

@@ -45,25 +45,25 @@ fn analyze_stmt_with_context_inner(
     r: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    let inst = sema.uir.inst(r);
-    let span = sema.uir.span(r);
+    let inst = fcx.uir().inst(r);
+    let span = fcx.uir().span(r);
     let nested_statement = matches!(
         inst.tag,
         InstTag::IfStmt | InstTag::WhileLoop | InstTag::ForRange
     );
     let generic_condition = match inst.tag {
         InstTag::IfStmt => {
-            let cond = sema.uir.if_stmt_view(r).cond;
-            is_generic_expr_tag(sema.uir.inst(cond).tag)
+            let cond = fcx.uir().if_stmt_view(r).cond;
+            is_generic_expr_tag(fcx.uir().inst(cond).tag)
         }
         InstTag::WhileLoop => {
-            let cond = sema.uir.while_loop_view(r).cond;
-            is_generic_expr_tag(sema.uir.inst(cond).tag)
+            let cond = fcx.uir().while_loop_view(r).cond;
+            is_generic_expr_tag(fcx.uir().inst(cond).tag)
         }
         InstTag::ForRange => {
-            let view = sema.uir.for_range_view(r);
-            is_generic_expr_tag(sema.uir.inst(view.start).tag)
-                || is_generic_expr_tag(sema.uir.inst(view.end).tag)
+            let view = fcx.uir().for_range_view(r);
+            is_generic_expr_tag(fcx.uir().inst(view.start).tag)
+                || is_generic_expr_tag(fcx.uir().inst(view.end).tag)
         }
         _ => false,
     };
@@ -75,10 +75,10 @@ fn analyze_stmt_with_context_inner(
     }
     match inst.tag {
         InstTag::VarDecl => {
-            let view = sema.uir.var_decl_view(r);
+            let view = fcx.uir().var_decl_view(r);
             let annotated = view.type_expr.map(|id| sema.resolve_type_expr(id, false));
             let mut init_tir = if let Some(target) = annotated
-                && sema.uir.inst(view.initializer).tag == InstTag::StructLit
+                && fcx.uir().inst(view.initializer).tag == InstTag::StructLit
             {
                 analyze_struct_lit_with_target_and_context(
                     sema,
@@ -101,13 +101,16 @@ fn analyze_stmt_with_context_inner(
             let mut inferred = fcx.builder.ty_of(init_tir);
             // Reject void/never RHS and recover with the error
             // sentinel so downstream uses don't cascade.
-            inferred =
-                if check_bindable_value(sema, view.name, inferred, sema.uir.span(view.initializer))
-                {
-                    sema.pool.error_type()
-                } else {
-                    inferred
-                };
+            inferred = if check_bindable_value(
+                sema,
+                view.name,
+                inferred,
+                fcx.uir().span(view.initializer),
+            ) {
+                sema.pool.error_type()
+            } else {
+                inferred
+            };
             if let Some(target) = annotated
                 && super::errors::is_error_union(sema, target)
             {
@@ -116,11 +119,11 @@ fn analyze_stmt_with_context_inner(
                     fcx,
                     init_tir,
                     target,
-                    sema.uir.span(view.initializer),
+                    fcx.uir().span(view.initializer),
                 );
                 inferred = fcx.builder.ty_of(init_tir);
             }
-            let resolved = resolve_var_decl_type(&view, annotated, inferred, sema);
+            let resolved = resolve_var_decl_type(&view, annotated, inferred, sema, fcx);
 
             let (id, binding_ty) = if scope.contains_in_current(view.name) {
                 sema.sink.emit(Diag::error(
@@ -165,7 +168,7 @@ fn analyze_stmt_with_context_inner(
                 InstData::UnOp(o) => o,
                 _ => unreachable!("Return must carry InstData::UnOp"),
             };
-            let mut val_tir = if sema.uir.inst(operand).tag == InstTag::StructLit {
+            let mut val_tir = if fcx.uir().inst(operand).tag == InstTag::StructLit {
                 analyze_struct_lit_with_target_and_context(
                     sema,
                     fcx,
@@ -270,10 +273,10 @@ fn analyze_stmt_with_context_inner(
         }
         InstTag::IfStmt => analyze_if_stmt(sema, fcx, scope, r, context),
         InstTag::AssignOrDecl => {
-            let view = sema.uir.assign_or_decl_view(r);
+            let view = fcx.uir().assign_or_decl_view(r);
             let mut value_tir = if let Some(binding) = scope.lookup_full(view.name)
                 && binding.mutable
-                && sema.uir.inst(view.value).tag == InstTag::StructLit
+                && fcx.uir().inst(view.value).tag == InstTag::StructLit
             {
                 analyze_struct_lit_with_target_and_context(
                     sema,
@@ -298,7 +301,7 @@ fn analyze_stmt_with_context_inner(
             match scope.lookup_full(view.name) {
                 Some(binding) if binding.mutable => {
                     let existing_ty = binding.ty;
-                    if check_bindable_value(sema, view.name, value_ty, sema.uir.span(view.value)) {
+                    if check_bindable_value(sema, view.name, value_ty, fcx.uir().span(view.value)) {
                         return fcx.builder.unreachable(sema.pool.error_type(), span);
                     }
                     if super::errors::is_error_union(sema, existing_ty) {
@@ -307,14 +310,14 @@ fn analyze_stmt_with_context_inner(
                             fcx,
                             value_tir,
                             existing_ty,
-                            sema.uir.span(view.value),
+                            fcx.uir().span(view.value),
                         );
                     } else if !sema.pool.is_error(value_ty)
                         && !sema.pool.is_error(existing_ty)
                         && !sema.pool.compatible(existing_ty, value_ty)
                     {
                         sema.sink.emit(Diag::error(
-                            sema.uir.span(view.value),
+                            fcx.uir().span(view.value),
                             DiagCode::TypeMismatch,
                             format!(
                                 "type mismatch: '{}' is '{}', got '{}'",
@@ -342,7 +345,7 @@ fn analyze_stmt_with_context_inner(
                         sema,
                         view.name,
                         value_ty,
-                        sema.uir.span(view.value),
+                        fcx.uir().span(view.value),
                     ) {
                         sema.pool.error_type()
                     } else {
@@ -375,7 +378,7 @@ fn analyze_stmt_with_context_inner(
         }
         InstTag::Destructure => analyze_destructure(sema, fcx, scope, r, span, context),
         InstTag::WhileLoop => {
-            let view = sema.uir.while_loop_view(r);
+            let view = fcx.uir().while_loop_view(r);
             let cond_tir = analyze_expr_with(
                 sema,
                 fcx,
@@ -399,7 +402,7 @@ fn analyze_stmt_with_context_inner(
             finish_while_loop(sema, fcx, r, cond_tir, &body_tirs)
         }
         InstTag::ForRange => {
-            let view = sema.uir.for_range_view(r);
+            let view = fcx.uir().for_range_view(r);
             let start_tir = analyze_expr_with(
                 sema,
                 fcx,
@@ -502,7 +505,7 @@ pub(crate) fn finish_while_loop(
     body_tirs: &[TirRef],
 ) -> TirRef {
     fcx.builder
-        .while_loop(cond_tir, body_tirs, sema.pool.void(), sema.uir.span(r))
+        .while_loop(cond_tir, body_tirs, sema.pool.void(), fcx.uir().span(r))
 }
 
 pub(crate) fn check_range_args(
@@ -517,7 +520,7 @@ pub(crate) fn check_range_args(
     let end_ty = fcx.builder.ty_of(end_tir);
     if !sema.pool.is_error(start_ty) && start_ty != sema.pool.int() {
         sema.sink.emit(Diag::error(
-            sema.uir.span(start),
+            fcx.uir().span(start),
             DiagCode::RangeArgType,
             format!(
                 "range() start must be 'int', got '{}'",
@@ -527,7 +530,7 @@ pub(crate) fn check_range_args(
     }
     if !sema.pool.is_error(end_ty) && end_ty != sema.pool.int() {
         sema.sink.emit(Diag::error(
-            sema.uir.span(end),
+            fcx.uir().span(end),
             DiagCode::RangeArgType,
             format!(
                 "range() end must be 'int', got '{}'",
@@ -552,7 +555,7 @@ pub(crate) fn finish_for_range(
         end_tir,
         body_tirs,
         sema.pool.void(),
-        sema.uir.span(r),
+        fcx.uir().span(r),
     )
 }
 
@@ -563,7 +566,7 @@ fn analyze_if_stmt(
     r: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    let view = sema.uir.if_stmt_view(r);
+    let view = fcx.uir().if_stmt_view(r);
     let cond_tir = analyze_expr_with(
         sema,
         fcx,
@@ -630,7 +633,7 @@ pub(crate) fn finish_if_stmt(
         elif_tirs,
         else_tirs,
         sema.pool.void(),
-        sema.uir.span(r),
+        fcx.uir().span(r),
     )
 }
 
@@ -667,8 +670,8 @@ fn analyze_block_iter_with_context(
 /// The final field name of a field-assign target chain, for
 /// diagnostics (M9). The parser only produces `FieldAccess`-topped
 /// chains.
-fn field_assign_target_name(sema: &Sema<'_>, target: InstRef) -> StringId {
-    match sema.uir.inst(target).data {
+fn field_assign_target_name(fcx: &FuncCtx, target: InstRef) -> StringId {
+    match fcx.uir().inst(target).data {
         InstData::FieldAccess { field, .. } => field,
         _ => unreachable!("field-assign target must be a FieldAccess chain"),
     }
@@ -685,7 +688,7 @@ fn analyze_compound_assign(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let view = sema.uir.compound_assign_view(r);
+    let view = fcx.uir().compound_assign_view(r);
     let value_tir = analyze_expr_with(
         sema,
         fcx,
@@ -731,7 +734,7 @@ fn analyze_compound_assign(
     let is_int = existing_ty == sema.pool.int();
     let is_float = existing_ty == sema.pool.float();
 
-    if check_bindable_value(sema, view.name, value_ty, sema.uir.span(view.value)) {
+    if check_bindable_value(sema, view.name, value_ty, fcx.uir().span(view.value)) {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
 
@@ -761,7 +764,7 @@ fn analyze_compound_assign(
         && !sema.pool.compatible(existing_ty, value_ty)
     {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.value),
+            fcx.uir().span(view.value),
             DiagCode::TypeMismatch,
             format!(
                 "type mismatch in compound assignment: '{}' is '{}', got '{}'",
@@ -776,7 +779,7 @@ fn analyze_compound_assign(
     // always panics at runtime, so reject it here.
     if matches!(op, CompoundOp::Div | CompoundOp::Mod)
         && is_int
-        && matches!(const_eval_int(sema.uir, view.value), ConstInt::Value(0))
+        && matches!(const_eval_int(&fcx.uir(), view.value), ConstInt::Value(0))
     {
         sema.sink.emit(Diag::error(
             span,
@@ -803,13 +806,13 @@ fn analyze_field_assign(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let view = sema.uir.field_assign_view(r);
-    let field_name = field_assign_target_name(sema, view.target);
+    let view = fcx.uir().field_assign_view(r);
+    let field_name = field_assign_target_name(fcx, view.target);
     let Some((target_tir, field_ty)) = check_field_chain(sema, fcx, scope, view.target, context)
     else {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     };
-    let mut value_tir = if sema.uir.inst(view.value).tag == InstTag::StructLit {
+    let mut value_tir = if fcx.uir().inst(view.value).tag == InstTag::StructLit {
         analyze_struct_lit_with_target_and_context(
             sema,
             fcx,
@@ -829,7 +832,7 @@ fn analyze_field_assign(
         )
     };
     let value_ty = fcx.builder.ty_of(value_tir);
-    if check_bindable_value(sema, field_name, value_ty, sema.uir.span(view.value)) {
+    if check_bindable_value(sema, field_name, value_ty, fcx.uir().span(view.value)) {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
     if super::errors::is_error_union(sema, field_ty) {
@@ -838,14 +841,14 @@ fn analyze_field_assign(
             fcx,
             value_tir,
             field_ty,
-            sema.uir.span(view.value),
+            fcx.uir().span(view.value),
         );
     } else if !sema.pool.is_error(value_ty)
         && !sema.pool.is_error(field_ty)
         && !sema.pool.compatible(field_ty, value_ty)
     {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.value),
+            fcx.uir().span(view.value),
             DiagCode::TypeMismatch,
             format!(
                 "type mismatch: '{}' is '{}', got '{}'",
@@ -870,8 +873,8 @@ fn analyze_compound_field_assign(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let view = sema.uir.compound_field_assign_view(r);
-    let field_name = field_assign_target_name(sema, view.target);
+    let view = fcx.uir().compound_field_assign_view(r);
+    let field_name = field_assign_target_name(fcx, view.target);
     let Some((target_tir, field_ty)) = check_field_chain(sema, fcx, scope, view.target, context)
     else {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
@@ -890,7 +893,7 @@ fn analyze_compound_field_assign(
     if field_ty == sema.pool.error_type() {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
-    if check_bindable_value(sema, field_name, value_ty, sema.uir.span(view.value)) {
+    if check_bindable_value(sema, field_name, value_ty, fcx.uir().span(view.value)) {
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
 
@@ -920,7 +923,7 @@ fn analyze_compound_field_assign(
 
     if !sema.pool.is_error(value_ty) && !sema.pool.compatible(field_ty, value_ty) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.value),
+            fcx.uir().span(view.value),
             DiagCode::TypeMismatch,
             format!(
                 "type mismatch in compound assignment: '{}' is '{}', got '{}'",
@@ -934,7 +937,7 @@ fn analyze_compound_field_assign(
     // Same constant-zero-divisor rule as binary `x / 0`.
     if matches!(op, CompoundOp::Div | CompoundOp::Mod)
         && is_int
-        && matches!(const_eval_int(sema.uir, view.value), ConstInt::Value(0))
+        && matches!(const_eval_int(&fcx.uir(), view.value), ConstInt::Value(0))
     {
         sema.sink.emit(Diag::error(
             span,
@@ -965,7 +968,7 @@ fn check_field_chain(
     target: InstRef,
     context: SemaExprContext,
 ) -> Option<(TirRef, TypeId)> {
-    if !check_field_assignment_root(sema, scope, target) {
+    if !check_field_assignment_root(sema, fcx, scope, target) {
         return None;
     }
     let target_tir =
@@ -976,15 +979,16 @@ fn check_field_chain(
 
 pub(crate) fn check_field_assignment_root(
     sema: &mut Sema<'_>,
+    fcx: &FuncCtx,
     scope: &Scope,
     target: InstRef,
 ) -> bool {
     let mut root = target;
     loop {
-        match sema.uir.inst(root).data {
+        match fcx.uir().inst(root).data {
             InstData::FieldAccess { object, .. } => root = object,
             InstData::Var(name) => {
-                let root_span = sema.uir.span(root);
+                let root_span = fcx.uir().span(root);
                 match scope.lookup_full(name) {
                     Some(binding) if binding.mutable => return true,
                     Some(_) => {
@@ -1264,7 +1268,7 @@ fn analyze_destructure(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let view = sema.uir.destructure_view(r);
+    let view = fcx.uir().destructure_view(r);
     let value_tir = analyze_expr_with(
         sema,
         fcx,
@@ -1294,7 +1298,7 @@ fn analyze_destructure(
         .iter()
         .find_map(|(_, bind)| bind.filter(|b| !fcx_temp_name(sema, *b)))
         .unwrap_or_else(|| sema.pool.intern_str("_"));
-    if check_bindable_value(sema, first_bind, value_ty, sema.uir.span(view.value)) {
+    if check_bindable_value(sema, first_bind, value_ty, fcx.uir().span(view.value)) {
         return fail_destructure_registered(
             sema,
             fcx,
@@ -1311,7 +1315,7 @@ fn analyze_destructure(
         ryo_core::types::TypeKind::Struct | ryo_core::types::TypeKind::AnonStruct
     ) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.value),
+            fcx.uir().span(view.value),
             DiagCode::NotAStruct,
             format!(
                 "cannot destructure `{}` — destructuring works on structs and tuples",
@@ -1548,14 +1552,14 @@ pub(crate) fn check_condition_bool(
     if super::errors::is_error_union(sema, cond_ty) {
         sema.sink.emit(super::errors::direct_use_diag(
             sema,
-            sema.uir.span(cond_uir),
+            fcx.uir().span(cond_uir),
             DiagCode::ConditionNotBool,
             cond_ty,
             "test",
         ));
     } else if !sema.pool.is_error(cond_ty) && cond_ty != sema.pool.bool_() {
         sema.sink.emit(Diag::error(
-            sema.uir.span(cond_uir),
+            fcx.uir().span(cond_uir),
             DiagCode::ConditionNotBool,
             format!(
                 "condition must be 'bool', got '{}'",
@@ -1570,6 +1574,7 @@ pub(crate) fn resolve_var_decl_type(
     annotated: Option<TypeId>,
     inferred: TypeId,
     sema: &mut Sema<'_>,
+    fcx: &FuncCtx,
 ) -> TypeId {
     match annotated {
         Some(annotated) if super::errors::is_error_union(sema, annotated) => annotated,
@@ -1581,7 +1586,7 @@ pub(crate) fn resolve_var_decl_type(
             // fault.
             sema.sink.emit(with_struct_shape_notes(
                 Diag::error(
-                    sema.uir.span(view.initializer),
+                    fcx.uir().span(view.initializer),
                     DiagCode::TypeMismatch,
                     format!(
                         "type mismatch: '{}' annotated '{}', initializer is '{}'",

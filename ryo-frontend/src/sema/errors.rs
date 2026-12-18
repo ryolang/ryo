@@ -67,7 +67,7 @@ pub(super) fn analyze_try(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let operand_ref = match sema.uir.inst(r).data {
+    let operand_ref = match fcx.uir().inst(r).data {
         InstData::UnOp(operand) => operand,
         _ => unreachable!("Try must carry InstData::UnOp"),
     };
@@ -287,7 +287,7 @@ pub(super) fn analyze_error_candidate_with_skips(
             analyze_resolved_error_construct(sema, fcx, scope, span, context, error, diagnosed)
         }
         Candidate::Call => {
-            let (name, _, _, view) = sema.uir.error_construct_view(r);
+            let (name, _, _, view) = fcx.uir().error_construct_view(r);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
             let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
@@ -299,8 +299,8 @@ pub(super) fn analyze_error_candidate_with_skips(
         Candidate::Variable(name) => super::expr::resolve_var_read(sema, fcx, scope, name, span),
         Candidate::Recovery { analyze_args } => {
             if analyze_args {
-                let values: Vec<_> = sema
-                    .uir
+                let values: Vec<_> = fcx
+                    .uir()
                     .error_construct_view(r)
                     .3
                     .fields()
@@ -534,7 +534,7 @@ pub(super) fn analyze_resolved_error_construct(
             field_errored = true;
             if !skip {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(value_ref),
+                    fcx.uir().span(value_ref),
                     DiagCode::DuplicateVariantField,
                     format!(
                         "field '{}' is specified more than once in error '{}'",
@@ -549,7 +549,7 @@ pub(super) fn analyze_resolved_error_construct(
         let mismatched = !sema.pool.compatible(actual, field.ty);
         if !skip && mismatched {
             sema.sink.emit(Diag::error(
-                sema.uir.span(value_ref),
+                fcx.uir().span(value_ref),
                 DiagCode::TypeMismatch,
                 format!(
                     "field '{}' of error '{}': expected '{}', found '{}'",
@@ -562,7 +562,7 @@ pub(super) fn analyze_resolved_error_construct(
         }
         by_index[index] = Some(if mismatched {
             fcx.builder
-                .unreachable(sema.pool.error_type(), sema.uir.span(value_ref))
+                .unreachable(sema.pool.error_type(), fcx.uir().span(value_ref))
         } else {
             value
         });

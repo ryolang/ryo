@@ -217,7 +217,7 @@ pub struct UirTypeExprView<'a> {
     fields: &'a [(StringId, TypeExprId)],
 }
 
-impl UirTypeExprView<'_> {
+impl<'a> UirTypeExprView<'a> {
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -226,11 +226,11 @@ impl UirTypeExprView<'_> {
         self.nodes[id.index()]
     }
 
-    pub fn type_expr_list(&self, list: TypeExprList) -> &[TypeExprId] {
+    pub fn type_expr_list(&self, list: TypeExprList) -> &'a [TypeExprId] {
         &self.lists[list.as_range()]
     }
 
-    pub fn type_field_list(&self, list: TypeFieldList) -> &[(StringId, TypeExprId)] {
+    pub fn type_field_list(&self, list: TypeFieldList) -> &'a [(StringId, TypeExprId)] {
         &self.fields[list.as_range()]
     }
 }
