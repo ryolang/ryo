@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Sema bodies must be driven before publication")]
     fn finish_before_drive_is_rejected() {
         let src = "fn main():\n\tpass\n";
         let (uir, mut pool, astgen_diags) = lower(src);
@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Sema bodies can only be driven once")]
     fn repeated_drive_is_rejected() {
         let src = "fn main():\n\tpass\n";
         let (uir, mut pool, astgen_diags) = lower(src);
