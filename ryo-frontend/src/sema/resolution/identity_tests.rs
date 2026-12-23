@@ -1,3 +1,4 @@
+use super::super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use ryo_core::compilation::CompilationContext;
@@ -28,7 +29,7 @@ fn resolver_progress_and_cycles_use_declaration_ids() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -62,7 +63,7 @@ fn error_family_revision_uses_new_member_declaration() {
     let old_source = context.register_source(PathBuf::from("test.ryo"), first_input.into());
     let mut pool = InternPool::new();
     let (first_uir, mut first_sink) = lower_source_with_pool(&context, old_source, &mut pool);
-    let mut first_sema = Sema::new(
+    let mut first_sema = SemaPreparation::new(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -99,7 +100,7 @@ fn error_family_revision_uses_new_member_declaration() {
         .replace_source(old_source, second_input.into())
         .unwrap();
     let (second_uir, mut second_sink) = lower_source_with_pool(&context, new_source, &mut pool);
-    let mut second_sema = Sema::new(
+    let mut second_sema = SemaPreparation::new(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -262,7 +263,7 @@ fn resolver_storage_is_bounded_by_current_revision() {
     builder.add_function(pool.intern_str("added"), vec![], None, &[], added_span);
     let current_uir = builder.finish().with_layout_context(&pool);
     let mut current_sink = DiagSink::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &current_uir,
         &mut pool,
         &mut current_sink,
@@ -370,7 +371,7 @@ fn mixed_source_dependency_gets_a_fresh_layout() {
         .unwrap();
     let family_name = pool.intern_str("Failures");
     let mut first_sink = DiagSink::new();
-    let mut first_sema = Sema::new(
+    let mut first_sema = SemaPreparation::new(
         &first_uir,
         &mut pool,
         &mut first_sink,
@@ -401,7 +402,7 @@ fn mixed_source_dependency_gets_a_fresh_layout() {
         .register_declarations(&second_uir, &pool)
         .unwrap();
     let mut second_sink = DiagSink::new();
-    let mut second_sema = Sema::new(
+    let mut second_sema = SemaPreparation::new(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -475,7 +476,7 @@ fn failed_dependency_replay_does_not_publish_stale_family_layout() {
         .register_declarations(&second_uir, &pool)
         .unwrap();
     let mut second_sink = DiagSink::new();
-    let mut second_sema = Sema::new(
+    let mut second_sema = SemaPreparation::new(
         &second_uir,
         &mut pool,
         &mut second_sink,
@@ -510,7 +511,7 @@ fn in_progress_family_cycle_marks_family_failed() {
     let mut pool = InternPool::new();
     let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
     let family_name = pool.intern_str("Net");
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -998,7 +999,7 @@ fn composite_family_snapshots_survive_equal_flattened_members() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let mut pool = InternPool::new();
     let (uir, mut sink) = lower_source_with_pool(&context, source, &mut pool);
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -1128,7 +1129,7 @@ fn composite_dependency_uses_selected_family_declaration() {
     );
     let uir = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -1192,7 +1193,7 @@ fn family_with_no_accepted_members_fails_without_panicking() {
     });
     let uir = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

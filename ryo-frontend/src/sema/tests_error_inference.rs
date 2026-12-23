@@ -1,3 +1,4 @@
+use super::preparation::SemaPreparation;
 use super::tests::*;
 use super::*;
 use ryo_core::tir::TirTag;
@@ -204,7 +205,7 @@ fn failed_inferred_component_preserves_caller_recovery() {
         assert!(astgen_diags.is_empty(), "got {astgen_diags:?}");
         let mut sink = DiagSink::new();
         let mut context = CompilationContext::new();
-        let sema = Sema::new(
+        let sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -430,7 +431,7 @@ fn inference_rejects_conflicting_family_revisions() {
         Span::EMPTY,
     );
     let uir = builder.finish().with_layout_context(&pool);
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -511,7 +512,7 @@ fn dependency_merge_failure_preserves_failed_inference() {
         );
     }
     let uir = builder.finish().with_layout_context(&pool);
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -588,7 +589,7 @@ fn non_inferred_drive_leaves_inference_uninitialized() {
     assert!(astgen_diags.is_empty(), "got {astgen_diags:?}");
     let mut sink = DiagSink::new();
     let mut context = CompilationContext::new();
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -651,7 +652,7 @@ fn finalization_failure_releases_dependent_recovery() {
     let caller_stmt = builder.unary(InstTag::ExprStmt, call_f, Span::EMPTY);
     builder.add_function(caller_name, vec![], None, &[caller_stmt], Span::EMPTY);
     let uir = builder.finish().with_layout_context(&pool);
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

@@ -35,7 +35,6 @@ fn record_family_dependencies(
     decl: DeclId,
     dependencies: &[ErrorFamilyDependency],
 ) {
-    let body = sema.body_index(decl);
     for dependency in dependencies {
         let family_name = sema.pool.display(dependency.revision).to_string();
         let conflict = {
@@ -58,7 +57,7 @@ fn record_family_dependencies(
         };
         if conflict {
             sema.sink.emit(Diag::error(
-                sema.uir.func_bodies[body].span,
+                sema.units().get(decl).span(),
                 DiagCode::InternalError,
                 format!(
                     "inference received conflicting revisions of error family '{}'",
@@ -117,7 +116,6 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
     if !is_inferred(sema, callee) {
         return true;
     }
-    let index = sema.body_index(callee);
     match sema.units().get(callee).state() {
         DeclState::Resolved => sema
             .units()
@@ -133,7 +131,7 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
                 DiagCode::InternalError,
                 format!(
                     "inferred callee '{}' was not finalized before its caller",
-                    sema.pool.str(sema.uir.func_bodies[index].name)
+                    sema.pool.str(sema.units().get(callee).name())
                 ),
             ));
             false
@@ -232,11 +230,11 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
             .expect("cyclic component has an inferred member");
         let names = component
             .iter()
-            .map(|&decl| sema.pool.str(sema.uir.func_bodies[decl].name))
+            .map(|&body| sema.pool.str(sema.units().at_body(body).name()))
             .collect::<Vec<_>>()
             .join(" -> ");
         sema.sink.emit(Diag::error(
-            sema.uir.func_bodies[inferred].span,
+            sema.units().at_body(inferred).span(),
             DiagCode::CycleInResolution,
             format!(
                 "recursive call cycle involving {names} contains an inferred error union; declare an explicit error union for every inferred function in the cycle"
@@ -365,6 +363,7 @@ fn strongly_connected_components(graph: &[Vec<u32>]) -> Vec<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::preparation::SemaPreparation;
     use super::*;
     use ryo_core::compilation::CompilationContext;
     use ryo_core::diag::DiagSink;
@@ -414,7 +413,7 @@ mod tests {
 
         let mut sink = DiagSink::new();
         let mut context = CompilationContext::new();
-        let sema = Sema::new(
+        let sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,

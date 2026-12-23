@@ -1,3 +1,4 @@
+use super::super::preparation::SemaPreparation;
 use super::*;
 use ryo_core::compilation::CompilationContext;
 use ryo_core::declaration::DeclId;
@@ -26,7 +27,7 @@ fn same_named_error_members_resolve_by_type_identity() {
     let uir = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
     let mut context = CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

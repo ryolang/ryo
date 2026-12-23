@@ -44,14 +44,14 @@
 //! stage.
 
 use ryo_core::compilation::{CompilationContext, DeclarationContext};
-use ryo_core::declaration::{DeclId, DeclarationError, DeclarationIds};
+use ryo_core::declaration::{DeclId, DeclarationIds};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::tir::{
     BindingId, BindingInfo, BindingKind, BindingTable, ParamMode, ScopeId, Tir, TirBuilder,
     TirParam, TirRef,
 };
 use ryo_core::types::{InternPool, StringId, TypeId};
-use ryo_core::uir::{InstRef, InstTag, Span, Uir, UirBody, UirBodyMap};
+use ryo_core::uir::{InstRef, InstTag, Span, Uir, UirBody};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -390,7 +390,7 @@ pub fn analyze_buffered_report(
 /// Worklist-driven sema state. Lives only for the duration of one
 /// `Sema::run` call.
 pub struct Sema<'a> {
-    uir: &'a Uir,
+    type_exprs: ryo_core::uir::UirTypeExprView<'a>,
     pool: &'a mut InternPool,
     sink: &'a mut DiagSink,
     context: DeclarationContext<'a>,
@@ -405,7 +405,6 @@ pub struct Sema<'a> {
     declaration_ids: DeclarationIds,
     error_declaration_ranks: Vec<(usize, usize)>,
     units: Option<declaration::DeclarationUnits>,
-    body_map: Option<UirBodyMap>,
     /// Function name → decl id. Built once at the top of `run` and
     /// shared with `check_call`. A duplicate definition keeps the
     /// first one seen and emits a hard redefinition error.
@@ -430,14 +429,14 @@ pub struct Sema<'a> {
     defined_layouts: HashSet<TypeId>,
     /// Interned ids for the names compared on hot paths (builtin
     /// dispatch, materialize intercepts, reserved names). Built once
-    /// in `Sema::new`.
+    /// in `SemaPreparation::new`.
     names: crate::builtins::BuiltinNameIds,
     /// `BUILTINS` as (interned name id, builtin) pairs, so `check_call`
     /// resolves a builtin callee by `StringId` equality instead of a
     /// `pool.str` + table scan. A `Vec` scan of integer compares beats
     /// a per-`Sema` hash-map build at this table size (~20 entries) —
     /// the map's SipHash inserts dominated compile-fixed cost, which
-    /// matters for tiny programs. Built once in `Sema::new`.
+    /// matters for tiny programs. Built once in `SemaPreparation::new`.
     builtin_by_id: Vec<(StringId, &'static crate::builtins::BuiltinFunction)>,
 }
 
@@ -478,9 +477,10 @@ impl<'a> Sema<'a> {
         file_path: &'a Path,
         context: DeclarationContext<'a>,
     ) -> SemaReport {
-        let Some(mut sema) =
-            Sema::from_declaration_context(uir, pool, sink, source, file_path, context).prepare()
-        else {
+        let Some(mut sema) = preparation::SemaPreparation::from_declaration_context(
+            uir, pool, sink, source, file_path, context,
+        )
+        .prepare() else {
             return SemaReport {
                 tirs: Vec::new(),
                 warnings: Vec::new(),
@@ -489,170 +489,6 @@ impl<'a> Sema<'a> {
         };
         sema.drive();
         sema.finish()
-    }
-
-    #[cfg(test)]
-    fn new(
-        uir: &'a Uir,
-        pool: &'a mut InternPool,
-        sink: &'a mut DiagSink,
-        source: &'a str,
-        file_path: &'a Path,
-        context: &'a mut CompilationContext,
-    ) -> Self {
-        let (_owned_pool, context) = context.semantic_parts();
-        Self::from_declaration_context(uir, pool, sink, source, file_path, context)
-    }
-
-    fn from_declaration_context(
-        uir: &'a Uir,
-        pool: &'a mut InternPool,
-        sink: &'a mut DiagSink,
-        source: &'a str,
-        file_path: &'a Path,
-        mut context: DeclarationContext<'a>,
-    ) -> Self {
-        let n = uir.func_bodies.len();
-        let (body_map, declaration_ids, units) =
-            if resolution::check_nominal_sources(uir, &context, sink).is_some() {
-                (None, DeclarationIds::default(), None)
-            } else {
-                match context.register_declarations(uir, pool) {
-                    Ok(registration) => {
-                        match declaration::DeclarationUnits::new(&registration.ids.functions) {
-                            Ok(units) => {
-                                (Some(registration.body_map), registration.ids, Some(units))
-                            }
-                            Err(duplicate) => {
-                                let body = &uir.func_bodies[duplicate];
-                                sink.emit(Diag::error(
-                                    body.span,
-                                    DiagCode::InternalError,
-                                    format!(
-                                        "duplicate declaration identity for '{}'",
-                                        pool.str(body.name)
-                                    ),
-                                ));
-                                (Some(registration.body_map), registration.ids, None)
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        let message = if matches!(error, DeclarationError::InvalidUir(_)) {
-                            error.to_string()
-                        } else {
-                            format!("declaration registration failed: {error}")
-                        };
-                        sink.emit(Diag::error(Span::EMPTY, DiagCode::InternalError, message));
-                        (None, DeclarationIds::default(), None)
-                    }
-                }
-            };
-        let mut name_to_decl = HashMap::with_capacity(n);
-        for (body, &decl) in uir.func_bodies.iter().zip(&declaration_ids.functions) {
-            // First definition wins on duplicates: calls bind to the
-            // first declaration and the duplicate still gets analyzed
-            // (so its own errors surface), but the redefinition itself
-            // is a hard error.
-            match name_to_decl.entry(body.name) {
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    sink.emit(Diag::error(
-                        body.span,
-                        DiagCode::DuplicateDeclaration,
-                        format!(
-                            "function '{}' is defined more than once",
-                            pool.str(body.name)
-                        ),
-                    ));
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(decl);
-                }
-            }
-        }
-        let names = crate::builtins::BuiltinNameIds::intern(pool);
-        let type_names = TypeNames::intern(pool);
-        let builtin_by_id: Vec<(StringId, &'static crate::builtins::BuiltinFunction)> =
-            crate::builtins::BUILTINS
-                .iter()
-                .map(|b| (pool.intern_str(b.name), b))
-                .collect();
-        let error_declaration_ranks = uir
-            .error_decls
-            .iter()
-            .enumerate()
-            .map(|(index, declaration)| {
-                (
-                    declaration.source_index as usize,
-                    declaration
-                        .family
-                        .map_or(index, |link| link.member as usize),
-                )
-            })
-            .collect();
-        Sema {
-            uir,
-            pool,
-            sink,
-            context,
-            warnings: Vec::new(),
-            source,
-            file_path,
-            declaration_ids,
-            error_declaration_ranks,
-            units,
-            name_to_decl,
-            type_names,
-            type_expr_cache: None,
-            struct_types: HashMap::new(),
-            enum_types: HashMap::new(),
-            error_types: HashMap::new(),
-            error_families: HashMap::new(),
-            error_family_types: HashMap::new(),
-            failed_error_families: HashSet::new(),
-            error_family_members: HashMap::new(),
-            error_family_owners: HashMap::new(),
-            error_family_member_decls: HashMap::new(),
-            defined_layouts: HashSet::new(),
-            names,
-            builtin_by_id,
-            body_map,
-        }
-    }
-
-    /// Populate parameter metadata and explicit return types up front.
-    /// Inferred returns start as placeholders and are replaced when their
-    /// declaration finalizes; calls never clone the unresolved placeholder.
-    fn resolve_signatures(&mut self) {
-        let uir = self.uir;
-        for index in 0..uir.func_bodies.len() {
-            let body = &uir.func_bodies[index];
-            let name = body.name;
-            let span = body.span;
-            let return_expr = body.return_type;
-            check_reserved_name(
-                self,
-                name,
-                span,
-                "is a reserved builtin and cannot be used as a function name",
-            );
-            let params = body
-                .params
-                .iter()
-                .map(|param| self.resolve_type_expr(param.type_expr, false))
-                .collect();
-            let param_modes = body.params.iter().map(|param| param.mode).collect();
-            let return_type =
-                return_expr.map_or(self.pool.void(), |id| self.resolve_type_expr(id, true));
-            let decl = self.declaration_ids.functions[index];
-            self.units_mut()
-                .get_mut(decl)
-                .install_signature(FunctionSig {
-                    params,
-                    param_modes,
-                    return_type,
-                });
-        }
     }
 
     fn units(&self) -> &declaration::DeclarationUnits {

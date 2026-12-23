@@ -1,3 +1,4 @@
+use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use crate::grammar::{ParseState, program_parser};
@@ -720,7 +721,7 @@ fn mutual_recursion_does_not_trigger_cycle() {
 /// source code.
 #[test]
 fn require_decl_reports_cycle_when_in_progress() {
-    // Build a minimal valid UIR with one function so Sema::new
+    // Build a minimal valid UIR with one function so SemaPreparation::new
     // is happy.
     let mut pool = InternPool::new();
     let mut sink = DiagSink::new();
@@ -734,7 +735,7 @@ fn require_decl_reports_cycle_when_in_progress() {
     let uir = b.finish().with_layout_context(&pool);
 
     let mut context = CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -1856,7 +1857,7 @@ fn invalid_body_map_blocks_declaration_registration() {
     builder.add_function(main, vec![], None, &[ret], Span::EMPTY);
     let valid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &valid,
         &mut pool,
         &mut sink,
@@ -1918,7 +1919,7 @@ fn invalid_type_expr_blocks_declaration_registration() {
     builder.add_function(main, vec![], None, &[], Span::EMPTY);
     let valid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &valid,
         &mut pool,
         &mut sink,

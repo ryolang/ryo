@@ -6,8 +6,9 @@
 //! - `codegen/structs.rs`, `match_.rs`, `control.rs`: aggregates and Flow barriers.
 //! - `codegen/mod.rs`, `decls.rs`: statement/declaration roots.
 
+use super::super::preparation::SemaPreparation;
 use super::super::tests::{RunOk, run, run_with_errors, tir_named};
-use super::super::{DeclId, FuncCtx, Scope, Sema};
+use super::super::{DeclId, FuncCtx, Scope};
 use super::walker::with_expr_limit;
 use super::{NeverMode, SemaExprContext, analyze_expr_with};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
@@ -60,7 +61,7 @@ fn shared_division_by_zero_is_scoped_to_analysis_root() {
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -132,7 +133,7 @@ fn later_body_rollback_clears_only_mapped_error() {
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -169,7 +170,7 @@ fn shared_constant_overflow_is_scoped_to_analysis_root() {
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -229,7 +230,7 @@ fn nested_machine_rollback_preserves_outer_early_errors() {
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -286,7 +287,7 @@ fn nested_machine_early_error_root_is_scoped_to_expression_root() {
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -343,7 +344,7 @@ fn statement_root_removes_early_error_before_direct_reanalysis() {
     let mut scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -384,7 +385,7 @@ fn successful_binop_result_stays_memoized() {
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -1546,7 +1547,7 @@ fn variant_state_pool_reuses_body_storage_across_walks() {
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

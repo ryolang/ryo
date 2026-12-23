@@ -1,3 +1,4 @@
+use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use ryo_core::compilation::CompilationContext;
@@ -37,7 +38,7 @@ fn direct_call_resolution_uses_declaration_identity() {
     let input = "fn fact(n: int) -> int:\n\tif n <= 1:\n\t\treturn 1\n\treturn n * fact(n - 1)\nfn main():\n\tprint(fact(3))\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -69,7 +70,7 @@ fn same_name_in_separate_contexts_is_not_conflated() {
     let input = "fn same() -> int:\n\treturn 1\nfn main():\n\tprint(same())\n";
     let mut first = CompilationContext::new();
     let (first_uir, mut first_pool, mut first_sink) = lower(&mut first, input);
-    let first_sema = Sema::new(
+    let first_sema = SemaPreparation::new(
         &first_uir,
         &mut first_pool,
         &mut first_sink,
@@ -79,7 +80,7 @@ fn same_name_in_separate_contexts_is_not_conflated() {
     );
     let mut second = CompilationContext::new();
     let (second_uir, mut second_pool, mut second_sink) = lower(&mut second, input);
-    let second_sema = Sema::new(
+    let second_sema = SemaPreparation::new(
         &second_uir,
         &mut second_pool,
         &mut second_sink,
@@ -1106,7 +1107,7 @@ fn same_named_declarations_have_independent_units() {
     let input = "fn same() -> int:\n\treturn 1\n\nfn same() -> str:\n\treturn \"second\"\n";
     let mut context = CompilationContext::new();
     let (uir, mut pool, mut sink) = lower(&mut context, input);
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

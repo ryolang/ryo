@@ -1,3 +1,4 @@
+use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use ryo_core::source::SourceId;
@@ -148,7 +149,7 @@ fn utf8_error_registration_is_lazy_and_idempotent() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let (uir, mut sink) = lower_source(&mut context, source);
     let (pool, declarations) = context.semantic_parts();
-    let mut sema = Sema::from_declaration_context(
+    let mut sema = SemaPreparation::from_declaration_context(
         &uir,
         pool,
         &mut sink,
@@ -174,7 +175,7 @@ fn utf8_error_registration_is_lazy_and_idempotent() {
 
     let mut replay_sink = DiagSink::new();
     let (pool, declarations) = context.semantic_parts();
-    let mut replay = Sema::from_declaration_context(
+    let mut replay = SemaPreparation::from_declaration_context(
         &uir,
         pool,
         &mut replay_sink,
@@ -196,7 +197,7 @@ fn utf8_error_union_rejects_registration_recovery_sentinel() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let (uir, mut sink) = lower_source(&mut context, source);
     let (pool, declarations) = context.semantic_parts();
-    let mut sema = Sema::from_declaration_context(
+    let mut sema = SemaPreparation::from_declaration_context(
         &uir,
         pool,
         &mut sink,
@@ -252,7 +253,7 @@ fn inferred_body_mapping_ignores_nominal_declaration_ids() {
     let source = context.register_source(PathBuf::from("test.ryo"), input.into());
     let (uir, mut sink) = lower_source(&mut context, source);
     let (pool, declarations) = context.semantic_parts();
-    let mut sema = Sema::from_declaration_context(
+    let mut sema = SemaPreparation::from_declaration_context(
         &uir,
         pool,
         &mut sink,

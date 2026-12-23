@@ -430,7 +430,7 @@ pub(crate) fn check_reserved_name(
     message: &str,
 ) -> bool {
     // `RESERVED_NAMES` is exactly `["range"]`; the comparison is a
-    // `StringId` equality against the id interned at `Sema::new`.
+    // `StringId` equality against the id interned during preparation.
     // `pool.str` is only reached on the diagnostic paths.
     if name_id == sema.names.range {
         sema.sink.emit(Diag::error(

@@ -79,12 +79,12 @@ impl NominalEntry {
         }
     }
 
-    fn name(self, sema: &Sema<'_>) -> StringId {
+    fn name(self, uir: &ryo_core::uir::Uir) -> StringId {
         match self {
-            Self::Struct(_, index) => sema.uir.struct_decls[index].name,
-            Self::Enum(_, index) => sema.uir.enum_decls[index].name,
-            Self::Error(_, index) => sema.uir.error_decls[index].name,
-            Self::Family(_, index) => sema.uir.error_families[index].name,
+            Self::Struct(_, index) => uir.struct_decls[index].name,
+            Self::Enum(_, index) => uir.enum_decls[index].name,
+            Self::Error(_, index) => uir.error_decls[index].name,
+            Self::Family(_, index) => uir.error_families[index].name,
         }
     }
 }
@@ -99,6 +99,7 @@ struct FieldProgress {
 
 struct NominalResolver<'a, 'b> {
     sema: &'a mut Sema<'b>,
+    uir: &'b ryo_core::uir::Uir,
     entries: HashMap<StringId, NominalEntry>,
     by_id: Vec<Option<NominalEntry>>,
     states: Vec<Option<DefState>>,
@@ -169,14 +170,15 @@ pub(super) fn check_nominal_sources(
     stale
 }
 
-pub(super) fn declare_and_define(sema: &mut Sema<'_>) -> bool {
+pub(super) fn declare_and_define(sema: &mut super::preparation::SemaPreparation<'_>) -> bool {
     if sema.units.is_none() {
         return false;
     }
-    if sema.uir.struct_decls.is_empty()
-        && sema.uir.enum_decls.is_empty()
-        && sema.uir.error_decls.is_empty()
-        && sema.uir.error_families.is_empty()
+    let uir = sema.uir;
+    if uir.struct_decls.is_empty()
+        && uir.enum_decls.is_empty()
+        && uir.error_decls.is_empty()
+        && uir.error_families.is_empty()
     {
         return true;
     }
@@ -229,9 +231,11 @@ pub(super) fn error_type(sema: &mut Sema<'_>, name: StringId) -> Option<TypeId> 
 }
 
 impl<'a, 'b> NominalResolver<'a, 'b> {
-    fn new(sema: &'a mut Sema<'b>) -> Self {
+    fn new(sema: &'a mut super::preparation::SemaPreparation<'b>) -> Self {
+        let uir = sema.uir;
+        let sema: &'a mut Sema<'b> = sema;
         let utf8_name = sema.type_names.utf8_error;
-        let family_count = sema.uir.error_families.len();
+        let family_count = uir.error_families.len();
         let declaration_count = sema.declaration_ids.structs.len()
             + sema.declaration_ids.enums.len()
             + sema.declaration_ids.errors.len()
@@ -260,6 +264,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         };
         Self {
             sema,
+            uir,
             entries: HashMap::new(),
             by_id: vec![None; declaration_count],
             states: vec![None; declaration_count],
@@ -305,7 +310,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         if state == DefState::Failed
             && let Some(NominalEntry::Family(_, index)) = self.by_id[slot]
         {
-            let name = self.sema.uir.error_families[index].name;
+            let name = self.uir.error_families[index].name;
             self.sema.failed_error_families.insert(name);
         }
         self.states[slot] = Some(state);
@@ -313,26 +318,26 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
 
     fn declare_all(&mut self) {
         let mut declarations = Vec::new();
-        let mut family_error_decls = vec![Vec::new(); self.sema.uir.error_families.len()];
-        for (index, decl) in self.sema.uir.struct_decls.iter().enumerate() {
+        let mut family_error_decls = vec![Vec::new(); self.uir.error_families.len()];
+        for (index, decl) in self.uir.struct_decls.iter().enumerate() {
             declarations.push((
                 decl.source_index,
                 NominalEntry::Struct(self.sema.declaration_ids.structs[index], index),
             ));
         }
-        for (index, decl) in self.sema.uir.enum_decls.iter().enumerate() {
+        for (index, decl) in self.uir.enum_decls.iter().enumerate() {
             declarations.push((
                 decl.source_index,
                 NominalEntry::Enum(self.sema.declaration_ids.enums[index], index),
             ));
         }
-        for (index, decl) in self.sema.uir.error_families.iter().enumerate() {
+        for (index, decl) in self.uir.error_families.iter().enumerate() {
             declarations.push((
                 decl.source_index,
                 NominalEntry::Family(self.sema.declaration_ids.error_families[index], index),
             ));
         }
-        for (index, decl) in self.sema.uir.error_decls.iter().enumerate() {
+        for (index, decl) in self.uir.error_decls.iter().enumerate() {
             let Some(link) = decl.family else {
                 declarations.push((
                     decl.source_index,
@@ -356,7 +361,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 NominalEntry::Family(_, index) => {
                     self.declare_family(index);
                     for &error_index in &family_error_decls[index] {
-                        let link = self.sema.uir.error_decls[error_index]
+                        let link = self.uir.error_decls[error_index]
                             .family
                             .expect("indexed family member must retain its link");
                         self.declare_family_member(error_index, link);
@@ -364,18 +369,18 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                 }
             }
         }
-        for index in 0..self.sema.uir.error_families.len() {
+        for index in 0..self.uir.error_families.len() {
             if !self.family_accepted[index] {
                 continue;
             }
-            let name = self.sema.uir.error_families[index].name;
+            let name = self.uir.error_families[index].name;
             let members = self.accepted_family_members[index].clone();
             self.sema.error_family_member_decls.insert(name, members);
         }
     }
 
     fn declare_struct(&mut self, index: usize) {
-        let decl = self.sema.uir.struct_decls[index].clone();
+        let decl = self.uir.struct_decls[index].clone();
         let name = decl.name;
         if self.reject_utf8_name(name, decl.name_span) {
             return;
@@ -403,7 +408,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn declare_enum(&mut self, index: usize) {
-        let decl = self.sema.uir.enum_decls[index].clone();
+        let decl = self.uir.enum_decls[index].clone();
         let name = decl.name;
         if self.reject_utf8_name(name, decl.name_span) {
             return;
@@ -428,7 +433,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn declare_family(&mut self, index: usize) {
-        let decl = &self.sema.uir.error_families[index];
+        let decl = &self.uir.error_families[index];
         let name = decl.name;
         let name_span = decl.name_span;
         let has_members = !decl.members.is_empty();
@@ -460,7 +465,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         self.insert_entry(name, NominalEntry::Family(decl_id, index));
         self.set_state(decl_id, DefState::Pending);
         self.sema.error_families.insert(name, Vec::new());
-        let member_names = self.sema.uir.error_families[index].member_names.clone();
+        let member_names = self.uir.error_families[index].member_names.clone();
         self.sema
             .error_family_members
             .insert(name, member_names.clone());
@@ -475,11 +480,11 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn declare_error(&mut self, index: usize) {
-        if let Some(link) = self.sema.uir.error_decls[index].family {
+        if let Some(link) = self.uir.error_decls[index].family {
             self.declare_family_member(index, link);
             return;
         }
-        let decl = &self.sema.uir.error_decls[index];
+        let decl = &self.uir.error_decls[index];
         let name = decl.name;
         let name_span = decl.payload.span;
         if self.reject_utf8_name(name, name_span) {
@@ -505,7 +510,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn declare_family_member(&mut self, index: usize, link: ryo_core::uir::UirErrorMemberLink) {
         let family_index = usize::try_from(link.family).expect("family index fits usize");
         let member_index = usize::try_from(link.member).expect("member index fits usize");
-        let Some(family) = self.sema.uir.error_families.get(family_index) else {
+        let Some(family) = self.uir.error_families.get(family_index) else {
             return;
         };
         let Some((&short_name, &qualified)) = family
@@ -515,7 +520,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         else {
             return;
         };
-        let name = self.sema.uir.error_decls[index].name;
+        let name = self.uir.error_decls[index].name;
         if qualified != name {
             return;
         }
@@ -523,7 +528,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         if !self.family_accepted[family_index] {
             return;
         }
-        let name_span = self.sema.uir.error_decls[index].payload.span;
+        let name_span = self.uir.error_decls[index].payload.span;
         if !self.family_seen[family_index].insert(short_name) {
             self.sema.sink.emit(Diag::error(
                 name_span,
@@ -583,25 +588,25 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
 
     fn define_all(&mut self) {
         let mut order = Vec::new();
-        for (index, decl) in self.sema.uir.struct_decls.iter().enumerate() {
+        for (index, decl) in self.uir.struct_decls.iter().enumerate() {
             let decl_id = self.sema.declaration_ids.structs[index];
             if self.entries.get(&decl.name).map(NominalEntry::id) == Some(decl_id) {
                 order.push(decl_id);
             }
         }
-        for (index, decl) in self.sema.uir.enum_decls.iter().enumerate() {
+        for (index, decl) in self.uir.enum_decls.iter().enumerate() {
             let decl_id = self.sema.declaration_ids.enums[index];
             if self.entries.get(&decl.name).map(NominalEntry::id) == Some(decl_id) {
                 order.push(decl_id);
             }
         }
-        for (index, decl) in self.sema.uir.error_families.iter().enumerate() {
+        for (index, decl) in self.uir.error_families.iter().enumerate() {
             let decl_id = self.sema.declaration_ids.error_families[index];
             if self.entries.get(&decl.name).map(NominalEntry::id) == Some(decl_id) {
                 order.push(decl_id);
             }
         }
-        for (index, decl) in self.sema.uir.error_decls.iter().enumerate() {
+        for (index, decl) in self.uir.error_decls.iter().enumerate() {
             let decl_id = self.sema.declaration_ids.errors[index];
             if self.entries.get(&decl.name).map(NominalEntry::id) == Some(decl_id) {
                 order.push(decl_id);
@@ -618,15 +623,15 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
             }
             match self.by_id[index].expect("nominal declaration must be registered") {
                 NominalEntry::Struct(_, index) => {
-                    let name = self.sema.uir.struct_decls[index].name;
+                    let name = self.uir.struct_decls[index].name;
                     self.sema.struct_types.insert(name, error);
                 }
                 NominalEntry::Enum(_, index) => {
-                    let name = self.sema.uir.enum_decls[index].name;
+                    let name = self.uir.enum_decls[index].name;
                     self.sema.enum_types.insert(name, error);
                 }
                 NominalEntry::Error(_, index) => {
-                    let name = self.sema.uir.error_decls[index].name;
+                    let name = self.uir.error_decls[index].name;
                     self.sema.error_types.insert(name, error);
                 }
                 NominalEntry::Family(..) => {}
@@ -694,21 +699,18 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn has_duplicate_nominal_fields(&self, decl_id: DeclId) -> bool {
         match self.entry(decl_id) {
             NominalEntry::Struct(_, index) => {
-                let fields = &self.sema.uir.struct_decls[index].fields;
+                let fields = &self.uir.struct_decls[index].fields;
                 let mut seen = HashSet::with_capacity(fields.len());
                 fields.iter().any(|field| !seen.insert(field.name))
             }
             NominalEntry::Enum(_, index) => {
-                self.sema.uir.enum_decls[index]
-                    .variants
-                    .iter()
-                    .any(|variant| {
-                        let mut seen = HashSet::with_capacity(variant.fields.len());
-                        variant.fields.iter().any(|field| !seen.insert(field.name))
-                    })
+                self.uir.enum_decls[index].variants.iter().any(|variant| {
+                    let mut seen = HashSet::with_capacity(variant.fields.len());
+                    variant.fields.iter().any(|field| !seen.insert(field.name))
+                })
             }
             NominalEntry::Error(_, index) => {
-                let fields = &self.sema.uir.error_decls[index].payload.fields;
+                let fields = &self.uir.error_decls[index].payload.fields;
                 let mut seen = HashSet::with_capacity(fields.len());
                 fields.iter().any(|field| !seen.insert(field.name))
             }
@@ -724,19 +726,19 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
         let mut refs = Vec::new();
         match entry {
             NominalEntry::Struct(_, index) => {
-                for field in &self.sema.uir.struct_decls[index].fields {
+                for field in &self.uir.struct_decls[index].fields {
                     named_refs_in(self.sema, field.type_expr, &mut refs);
                 }
             }
             NominalEntry::Enum(_, index) => {
-                for variant in &self.sema.uir.enum_decls[index].variants {
+                for variant in &self.uir.enum_decls[index].variants {
                     for field in &variant.fields {
                         named_refs_in(self.sema, field.type_expr, &mut refs);
                     }
                 }
             }
             NominalEntry::Error(_, index) => {
-                for field in &self.sema.uir.error_decls[index].payload.fields {
+                for field in &self.uir.error_decls[index].payload.fields {
                     named_refs_in(self.sema, field.type_expr, &mut refs);
                 }
             }
@@ -935,7 +937,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     fn define_struct(&mut self, index: usize, work: &mut Vec<DeclId>) -> Option<()> {
         #[cfg(test)]
         DefineDepth::note_struct_define();
-        let decl = self.sema.uir.struct_decls[index].clone();
+        let decl = self.uir.struct_decls[index].clone();
         let name = decl.name;
         let decl_id = self.sema.declaration_ids.structs[index];
         let source_fields = decl
@@ -988,7 +990,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn define_enum(&mut self, index: usize, work: &mut Vec<DeclId>) -> Option<()> {
-        let decl = self.sema.uir.enum_decls[index].clone();
+        let decl = self.uir.enum_decls[index].clone();
         let name = decl.name;
         let decl_id = self.sema.declaration_ids.enums[index];
         if decl.variants.is_empty() {
@@ -1087,7 +1089,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn define_error(&mut self, index: usize, work: &mut Vec<DeclId>) -> Option<()> {
-        let decl = self.sema.uir.error_decls[index].clone();
+        let decl = self.uir.error_decls[index].clone();
         let name = decl.name;
         let decl_id = self.sema.declaration_ids.errors[index];
         let mut seen = Vec::with_capacity(decl.payload.fields.len());
@@ -1151,7 +1153,7 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
     }
 
     fn define_error_family(&mut self, index: usize, work: &mut Vec<DeclId>) -> Option<()> {
-        let name = self.sema.uir.error_families[index].name;
+        let name = self.uir.error_families[index].name;
         let decl_id = self.sema.declaration_ids.error_families[index];
         if self.accepted_family_members[index].is_empty() {
             self.set_state(decl_id, DefState::Failed);
@@ -1169,9 +1171,9 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
                     return None;
                 }
                 DefState::InProgress => {
-                    let member_name = self.entry(member).name(self.sema);
+                    let member_name = self.entry(member).name(self.uir);
                     self.sema.sink.emit(Diag::error(
-                        self.sema.uir.error_families[index].name_span,
+                        self.uir.error_families[index].name_span,
                         DiagCode::InfiniteSize,
                         format!(
                             "error set '{}' cannot contain itself by value: member '{}' has type '{}', which would make its size infinite",
@@ -1216,16 +1218,16 @@ impl<'a, 'b> NominalResolver<'a, 'b> {
 fn named_refs_in(sema: &Sema<'_>, id: TypeExprId, out: &mut Vec<(StringId, bool, Span)>) {
     let mut pending = vec![id];
     while let Some(id) = pending.pop() {
-        let expr = sema.uir.type_expr(id);
+        let expr = sema.type_exprs.type_expr(id);
         match expr.kind {
             UirTypeExprKind::Name { name, is_view } => out.push((name, is_view, expr.span)),
             UirTypeExprKind::Anon { fields } => {
-                for &(_, field) in sema.uir.type_field_list(fields).iter().rev() {
+                for &(_, field) in sema.type_exprs.type_field_list(fields).iter().rev() {
                     pending.push(field);
                 }
             }
             UirTypeExprKind::Positional(elements) => {
-                for &element in sema.uir.type_expr_list(elements).iter().rev() {
+                for &element in sema.type_exprs.type_expr_list(elements).iter().rev() {
                     pending.push(element);
                 }
             }
@@ -1233,7 +1235,7 @@ fn named_refs_in(sema: &Sema<'_>, id: TypeExprId, out: &mut Vec<(StringId, bool,
                 error_set, success, ..
             } => {
                 pending.push(success);
-                for &member in sema.uir.type_expr_list(error_set).iter().rev() {
+                for &member in sema.type_exprs.type_expr_list(error_set).iter().rev() {
                     pending.push(member);
                 }
             }
@@ -1270,7 +1272,7 @@ impl Sema<'_> {
 
     fn ensure_type_expr_cache(&mut self) {
         if self.type_expr_cache.is_none() {
-            self.type_expr_cache = Some(vec![[None, None]; self.uir.type_exprs.len()]);
+            self.type_expr_cache = Some(vec![[None, None]; self.type_exprs.len()]);
         }
     }
 
@@ -1299,7 +1301,7 @@ impl Sema<'_> {
         if let Some(resolved) = self.cached_type_expr(id, cache_slot) {
             return resolved;
         }
-        let expr = self.uir.type_expr(id);
+        let expr = self.type_exprs.type_expr(id);
         if let UirTypeExprKind::Name { name, is_view } = expr.kind {
             let resolved = self.resolve_named_type_expr(name, is_view, expr.span, allow_inferred);
             if self.pool.is_error(resolved) {
@@ -1329,7 +1331,7 @@ impl Sema<'_> {
                         results.push(resolved);
                         continue;
                     }
-                    let expr = self.uir.type_expr(id);
+                    let expr = self.type_exprs.type_expr(id);
                     match expr.kind {
                         UirTypeExprKind::Name { name, is_view } => {
                             let resolved = self.resolve_named_type_expr(
@@ -1343,14 +1345,15 @@ impl Sema<'_> {
                         }
                         UirTypeExprKind::Anon { fields } => {
                             tasks.push(Task::Finish(id, allow_inferred));
-                            for &(_, field) in self.uir.type_field_list(fields).iter().rev() {
+                            for &(_, field) in self.type_exprs.type_field_list(fields).iter().rev()
+                            {
                                 tasks.push(Task::CheckField(field));
                                 tasks.push(Task::Enter(field, false));
                             }
                         }
                         UirTypeExprKind::Positional(elements) => {
                             tasks.push(Task::Finish(id, allow_inferred));
-                            for &element in self.uir.type_expr_list(elements).iter().rev() {
+                            for &element in self.type_exprs.type_expr_list(elements).iter().rev() {
                                 tasks.push(Task::CheckField(element));
                                 tasks.push(Task::Enter(element, false));
                             }
@@ -1367,7 +1370,7 @@ impl Sema<'_> {
                                 results.push(resolved);
                                 continue;
                             }
-                            if !inferred && self.uir.type_expr_list(error_set).is_empty() {
+                            if !inferred && self.type_exprs.type_expr_list(error_set).is_empty() {
                                 self.emit_empty_union(expr.span);
                                 let resolved = self.pool.error_type();
                                 self.cache_type_expr(id, cache_slot, resolved);
@@ -1377,7 +1380,9 @@ impl Sema<'_> {
                             tasks.push(Task::Finish(id, allow_inferred));
                             tasks.push(Task::EnterSuccess(success));
                             if !inferred {
-                                for &member in self.uir.type_expr_list(error_set).iter().rev() {
+                                for &member in
+                                    self.type_exprs.type_expr_list(error_set).iter().rev()
+                                {
                                     tasks.push(Task::CheckErrorMember(member));
                                     tasks.push(Task::Enter(member, false));
                                 }
@@ -1386,7 +1391,7 @@ impl Sema<'_> {
                     }
                 }
                 Task::EnterSuccess(id) => {
-                    let expr = self.uir.type_expr(id);
+                    let expr = self.type_exprs.type_expr(id);
                     match expr.kind {
                         UirTypeExprKind::Name {
                             name,
@@ -1408,7 +1413,7 @@ impl Sema<'_> {
                 Task::CheckField(id) => {
                     let ty = *results.last().expect("field type resolved before checking");
                     if self.pool.is_view(ty) {
-                        self.emit_view_field(self.uir.type_expr(id).span, ty);
+                        self.emit_view_field(self.type_exprs.type_expr(id).span, ty);
                     }
                 }
                 Task::CheckErrorMember(id) => {
@@ -1421,7 +1426,7 @@ impl Sema<'_> {
                             TypeKind::DeclaredError | TypeKind::ErrorSet
                         )
                     {
-                        self.emit_error_member(self.uir.type_expr(id).span);
+                        self.emit_error_member(self.type_exprs.type_expr(id).span);
                     }
                 }
                 Task::FinishSuccess(id) => {
@@ -1433,13 +1438,14 @@ impl Sema<'_> {
                 }
                 Task::Finish(id, allow_inferred) => {
                     let cache_slot = usize::from(allow_inferred);
-                    let expr = self.uir.type_expr(id);
+                    let expr = self.type_exprs.type_expr(id);
                     let resolved = match expr.kind {
                         UirTypeExprKind::Anon { fields } => {
-                            let values = results
-                                .split_off(results.len() - self.uir.type_field_list(fields).len());
+                            let values = results.split_off(
+                                results.len() - self.type_exprs.type_field_list(fields).len(),
+                            );
                             let fields = self
-                                .uir
+                                .type_exprs
                                 .type_field_list(fields)
                                 .iter()
                                 .zip(values)
@@ -1448,10 +1454,11 @@ impl Sema<'_> {
                             self.resolve_anon_fields(&fields)
                         }
                         UirTypeExprKind::Positional(elements) => {
-                            let values = results
-                                .split_off(results.len() - self.uir.type_expr_list(elements).len());
+                            let values = results.split_off(
+                                results.len() - self.type_exprs.type_expr_list(elements).len(),
+                            );
                             let fields = self
-                                .uir
+                                .type_exprs
                                 .type_expr_list(elements)
                                 .iter()
                                 .copied()
@@ -1473,10 +1480,10 @@ impl Sema<'_> {
                                 Vec::new()
                             } else {
                                 results.split_off(
-                                    results.len() - self.uir.type_expr_list(error_set).len(),
+                                    results.len() - self.type_exprs.type_expr_list(error_set).len(),
                                 )
                             };
-                            let error_set = self.uir.type_expr_list(error_set).to_vec();
+                            let error_set = self.type_exprs.type_expr_list(error_set).to_vec();
                             self.resolve_error_union(&error_set, members, success, inferred)
                         }
                         UirTypeExprKind::Name { .. } => unreachable!("names finish during entry"),
@@ -1612,7 +1619,7 @@ impl Sema<'_> {
         for &(name, field, _) in fields {
             if seen.contains(&name) {
                 self.sink.emit(Diag::error(
-                    self.uir.type_expr(field).span,
+                    self.type_exprs.type_expr(field).span,
                     DiagCode::DuplicateStructField,
                     format!(
                         "field '{}' is specified more than once",
@@ -1674,7 +1681,7 @@ impl Sema<'_> {
                     if let UirTypeExprKind::Name {
                         name,
                         is_view: false,
-                    } = self.uir.type_expr(*input).kind
+                    } = self.type_exprs.type_expr(*input).kind
                         && self.error_family_types.get(&name) == Some(&ty)
                     {
                         let declaration = self
@@ -1719,7 +1726,7 @@ impl Sema<'_> {
         };
         if let Some(message) = invalid {
             self.sink.emit(Diag::error(
-                self.uir.type_expr(id).span,
+                self.type_exprs.type_expr(id).span,
                 DiagCode::TypeMismatch,
                 message,
             ));
