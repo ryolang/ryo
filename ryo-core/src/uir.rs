@@ -222,6 +222,10 @@ impl<'a> UirTypeExprView<'a> {
         self.nodes.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     pub fn type_expr(&self, id: TypeExprId) -> UirTypeExpr {
         self.nodes[id.index()]
     }

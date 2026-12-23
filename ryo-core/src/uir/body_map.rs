@@ -1234,6 +1234,7 @@ mod body_view_tests {
         let view = uir.type_expr_view();
 
         assert_eq!(view.len(), uir.type_exprs.len());
+        assert!(!view.is_empty());
         for id in [int, anonymous, positional] {
             assert_eq!(view.type_expr(id), uir.type_expr(id));
         }
