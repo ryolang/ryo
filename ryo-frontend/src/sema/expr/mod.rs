@@ -149,11 +149,19 @@ fn analyze_expr_allow_never_with(
     r: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
+    let inst = fcx.uir().inst(r);
+    if inst.tag == InstTag::Borrow && !context.direct_call_arg {
+        let span = fcx.uir().span(r);
+        sema.sink.emit(Diag::error(
+            span,
+            DiagCode::BorrowMismatch,
+            "`&` is only valid as an argument to an `inout` parameter".to_string(),
+        ));
+    }
     if let Some(t) = fcx.get(r) {
         return t;
     }
 
-    let inst = fcx.uir().inst(r);
     if context.depth >= context.limit && is_generic_expr_tag(inst.tag) {
         return analyze_expr_machine(sema, fcx, scope, r, context);
     }
@@ -329,7 +337,7 @@ fn analyze_expr_allow_never_with(
                 span,
             )
         }
-        InstTag::Borrow => analyze_borrow(sema, fcx, scope, r, inst.data, span, context),
+        InstTag::Borrow => analyze_borrow(sema, fcx, scope, inst.data, context),
         InstTag::StructLit => analyze_struct_lit(sema, fcx, scope, r, span, None, context),
         InstTag::EnumLit => analyze_variant_construct(sema, fcx, scope, r, span, context),
         InstTag::ErrorConstruct => {
@@ -592,24 +600,13 @@ fn analyze_borrow(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
     scope: &Scope,
-    r: InstRef,
     data: InstData,
-    span: Span,
     context: SemaExprContext,
 ) -> TirRef {
     let inner = match data {
         InstData::Borrow(inner) => inner,
         _ => unreachable!("Borrow must carry InstData::Borrow"),
     };
-    if !fcx.is_call_arg(r) {
-        // A `&` that is not a direct call argument marks no mutation
-        // at all — reject it instead of silently discarding it.
-        sema.sink.emit(Diag::error(
-            span,
-            DiagCode::BorrowMismatch,
-            "`&` is only valid as an argument to an `inout` parameter".to_string(),
-        ));
-    }
     analyze_expr_with(sema, fcx, scope, inner, NeverMode::Reject, context.child())
 }
 

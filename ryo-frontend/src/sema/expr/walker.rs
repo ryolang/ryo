@@ -15,17 +15,23 @@ use std::collections::HashMap;
 pub(crate) struct SemaExprContext {
     pub(crate) depth: u32,
     pub(crate) limit: u32,
+    pub(crate) direct_call_arg: bool,
 }
 
 impl SemaExprContext {
     pub(crate) fn root() -> Self {
         #[cfg(test)]
         if let Some(limit) = TEST_EXPR_LIMIT.with(|limit| limit.get()) {
-            return Self { depth: 0, limit };
+            return Self {
+                depth: 0,
+                limit,
+                direct_call_arg: false,
+            };
         }
         Self {
             depth: 0,
             limit: CHAIN_RECURSION_LIMIT,
+            direct_call_arg: false,
         }
     }
 
@@ -33,6 +39,22 @@ impl SemaExprContext {
         Self {
             depth: self.depth.saturating_add(1),
             limit: self.limit,
+            direct_call_arg: false,
+        }
+    }
+
+    pub(crate) fn call_arg(self) -> Self {
+        Self {
+            depth: self.depth.saturating_add(1),
+            limit: self.limit,
+            direct_call_arg: true,
+        }
+    }
+
+    pub(crate) fn with_direct_call_arg(self, direct_call_arg: bool) -> Self {
+        Self {
+            direct_call_arg,
+            ..self
         }
     }
 }
@@ -423,6 +445,7 @@ fn analyze_machine_inner(
                             SemaExprContext {
                                 depth: 0,
                                 limit: u32::MAX,
+                            direct_call_arg: false,
                             },
                         );
                         analyzed.insert(node, value);
@@ -672,6 +695,7 @@ fn analyze_machine_inner(
                         let leaf_context = SemaExprContext {
                             depth: 0,
                             limit: u32::MAX,
+                            direct_call_arg: false,
                         };
                         let next = if inst.tag == InstTag::StructLit {
                             struct_state.finish(sema, fcx, scope, node, leaf_context)

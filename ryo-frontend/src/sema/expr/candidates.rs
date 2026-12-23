@@ -248,9 +248,6 @@ pub(crate) fn resolve_error(
     }
 
     if family_root.is_none() && view.form.positional {
-        for (_, value) in view.fields() {
-            fcx.mark_call_arg(value);
-        }
         return Candidate::Call;
     }
     if family_root.is_none() && view.fields().next().is_none() && !view.form.named_parens {

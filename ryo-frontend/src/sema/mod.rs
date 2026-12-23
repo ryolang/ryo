@@ -652,7 +652,6 @@ pub(crate) struct FuncCtx<'a> {
     uir: UirBody<'a>,
     builder: TirBuilder,
     inst_map: Vec<Option<TirRef>>,
-    call_arg_refs: Vec<bool>,
     chain_local_errors: Vec<InstRef>,
     return_type: TypeId,
     loop_depth: u32,
@@ -673,30 +672,11 @@ impl<'a> FuncCtx<'a> {
         let next_binding = u32::try_from(builder.bindings().len())
             .expect("binding table exceeds the body-local ID space");
         let instruction_count = uir.instructions().len();
-        let mut call_arg_refs = vec![false; instruction_count];
-        for &r in uir.instructions() {
-            match uir.inst(r).tag {
-                InstTag::Call => {
-                    for arg in uir.call_view(r).args {
-                        let local = uir.slot(arg).local as usize;
-                        call_arg_refs[local] = true;
-                    }
-                }
-                InstTag::MethodCall => {
-                    for arg in uir.method_call_view(r).args {
-                        let local = uir.slot(arg).local as usize;
-                        call_arg_refs[local] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
         Self {
             decl,
             uir,
             builder,
             inst_map: vec![None; instruction_count],
-            call_arg_refs,
             chain_local_errors: Vec::new(),
             return_type,
             loop_depth: 0,
@@ -710,15 +690,6 @@ impl<'a> FuncCtx<'a> {
 
     pub(crate) fn uir(&self) -> UirBody<'a> {
         self.uir
-    }
-
-    pub(crate) fn is_call_arg(&self, inst: InstRef) -> bool {
-        self.call_arg_refs[self.uir.slot(inst).local as usize]
-    }
-
-    pub(crate) fn mark_call_arg(&mut self, inst: InstRef) {
-        let local = self.uir.slot(inst).local as usize;
-        self.call_arg_refs[local] = true;
     }
 
     pub(crate) fn next_binding(&mut self) -> BindingId {

@@ -58,10 +58,10 @@ fn analyze_call_args(
                     scope,
                     arg,
                     *target,
-                    context.child(),
+                    context.call_arg(),
                 )
             } else {
-                analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.child())
+                analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.call_arg())
             }
         })
         .collect()
