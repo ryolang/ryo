@@ -105,9 +105,10 @@ body. Same-body revisits reuse their original slot, orphans remain unowned, and 
 references or malformed children return an error. Any invalid type expression or instruction
 ownership emits an internal diagnostic and prevents declaration registration and TIR emission.
 Sema sizes each `FuncCtx` instruction map to its body and indexes it by the dense local slot. The
-direct named-call graph and call-argument collection scan exact body membership, not arena-order
-ranges. Adding a UIR child shape requires extending this checked traversal and its regression
-coverage.
+identity-bound `UirBody` view checks body and instruction membership before decoding. Recovered
+call-argument facts live in a dense `FuncCtx` table for the current body. The direct named-call
+graph scans exact body membership through prepared views, not arena-order ranges. Adding a UIR
+child shape requires extending this checked traversal and its regression coverage.
 
 `CompilationContext::register_declarations` registers functions, structs, enums, declared errors,
 and error families in one atomic batch before name resolution. A `DeclId` combines the context
@@ -193,22 +194,25 @@ recursively enters another declaration. Completed results return in current-UIR 
 unresolved or failed artifacts cannot reach backend publication.
 
 `sema/declaration.rs` owns source-ordered declaration units with a private `DeclId` lookup.
-Each unit owns its current-UIR body locator, signature, lifecycle, optional inference state, and
-optional TIR result. Signature installation precedes body entry; successful resolution requires a
-stored result, and failure clears provisional TIR before dependent recovery. Programs without
-inferred unions leave inference storage unallocated. Identity lookup never determines diagnostic,
+Each unit owns its current-UIR body locator, source name, span, signature, lifecycle, optional
+inference state, and optional TIR result. Signatures include parameter types, parameter modes, and
+return types. Signature installation precedes body entry; successful resolution requires a stored
+result, and failure clears provisional TIR before dependent recovery. Programs without inferred
+unions leave inference storage unallocated. Identity lookup never determines diagnostic,
 inferred-signature, or result order. This separates per-declaration analysis ownership without
-claiming parallel execution. Splitting registration/type resolution from read-mostly body analysis
-and choosing borrowed or physical UIR input partitions remain I-299 work.
+claiming parallel execution. Deeper pool separation and physical UIR partitions required by
+incremental contracts remain I-299 work.
 
-`sema/preparation.rs` produces `PreparedSema` only after registration/body-map validation,
-nominal resolution, and signature resolution succeed. Raw Sema has no body-driving or
-report-publication operations. `drive` runs once and completes body analysis, inferred
-finalization, unresolved-body handling, and dependent recovery before marking analysis as driven.
-`finish` requires driven analysis and consumes it to publish source-ordered TIR, inferred
-signatures, and buffered warnings. Existing expression helpers and lazy `Utf8Error` behavior are
-unchanged; the pool is not read-only. Deeper read-mostly body-context and pool separation remain
-I-299 work.
+`sema/preparation.rs` gives `SemaPreparation` ownership of whole UIR, its optional body map, and
+body `Sema`. Body `Sema` reads annotations through a restricted `UirTypeExprView` and has no
+whole-UIR or body-map storage. `prepare` consumes `SemaPreparation` and produces `PreparedSema`
+only after registration/body-map validation, nominal resolution, and signature resolution succeed.
+`PreparedSema` owns the exact UIR/map pair and creates checked `UirBody` views for body analysis
+and graph construction. `drive` runs once and completes body analysis, inferred finalization,
+unresolved-body handling, and dependent recovery before marking analysis as driven. `finish`
+requires driven analysis and consumes it to publish source-ordered TIR, inferred signatures, and
+buffered warnings. Existing expression helpers and lazy `Utf8Error` behavior are unchanged; the
+pool is not read-only. Deeper read-mostly body-context and pool separation remain I-299 work.
 
 Each TIR body owns a `BindingTable` (`ryo-core/src/binding.rs`). `BindingId` and semantic `ScopeId`
 are dense body-local `u32` handles. The enclosing body, its `DeclId`, and the artifact boundary give
@@ -836,13 +840,15 @@ and optional native modules. Feature sequencing remains owned by the roadmap.
 The remaining structural work uses small PRs in this dependency order:
 
 1. Compilation-owned source, declaration, binding, nominal, and semantic-type identities are complete.
-2. Address I-299's remaining representation boundaries: partition UIR compilation inputs and
-   introduce deeper read-mostly body/pool boundaries. Declaration units own per-function Sema
-   signatures, lifecycle, optional inference state, and TIR by `DeclId`. `PreparedSema`
-   enforces registration/nominal/signature preparation before body analysis and driven analysis
-   before publication. Cleanup artifacts are keyed by `DeclId` and checked for complete batches
-   and exact content/Flow identity at publication and raw backend input. TIR order still determines
-   output order; parallel execution is a later consumer, not a requirement of the migration.
+2. Address I-299's remaining representation boundaries: introduce deeper read-mostly body/pool
+   boundaries and add physical UIR or module partitions where incremental contracts require them.
+   Borrowed body views, declaration contracts, and body-local call facts are complete. Declaration
+   units own per-function Sema signatures, lifecycle, optional inference state, and TIR by `DeclId`.
+   `PreparedSema` enforces registration/nominal/signature preparation before body analysis and
+   driven analysis before publication. Cleanup artifacts are keyed by `DeclId` and checked for
+   complete batches and exact content/Flow identity at publication and raw backend input. TIR order
+   still determines output order; parallel execution is a later consumer, not a migration
+   requirement.
 3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
 4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
    where the executable representation makes them unnecessary.

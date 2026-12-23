@@ -42,15 +42,11 @@ pub(super) fn emit_non_exhaustive(
                 .collect();
             if error_pattern {
                 let mut ranks = std::collections::HashMap::new();
-                for (index, declaration) in sema.uir.error_decls.iter().enumerate() {
-                    let member = sema.declaration_ids.errors[index];
+                for (index, &member) in sema.declaration_ids.errors.iter().enumerate() {
                     if let Some(ty) = sema.pool.nominal_type(member) {
-                        let member_order = declaration
-                            .family
-                            .map_or(index, |link| link.member as usize);
                         ranks
                             .entry(ty)
-                            .or_insert((declaration.source_index as usize, member_order));
+                            .or_insert(sema.error_declaration_ranks[index]);
                     }
                 }
                 let members = sema.pool.error_set_view(scrutinee_ty).members;

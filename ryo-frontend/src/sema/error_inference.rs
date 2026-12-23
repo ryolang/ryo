@@ -35,7 +35,6 @@ fn record_family_dependencies(
     decl: DeclId,
     dependencies: &[ErrorFamilyDependency],
 ) {
-    let body = sema.body_index(decl);
     for dependency in dependencies {
         let family_name = sema.pool.display(dependency.revision).to_string();
         let conflict = {
@@ -58,7 +57,7 @@ fn record_family_dependencies(
         };
         if conflict {
             sema.sink.emit(Diag::error(
-                sema.uir.func_bodies[body].span,
+                sema.units().get(decl).span(),
                 DiagCode::InternalError,
                 format!(
                     "inference received conflicting revisions of error family '{}'",
@@ -117,7 +116,6 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
     if !is_inferred(sema, callee) {
         return true;
     }
-    let index = sema.body_index(callee);
     match sema.units().get(callee).state() {
         DeclState::Resolved => sema
             .units()
@@ -133,7 +131,7 @@ pub(super) fn inferred_callee_is_ready(sema: &mut Sema<'_>, callee: DeclId, span
                 DiagCode::InternalError,
                 format!(
                     "inferred callee '{}' was not finalized before its caller",
-                    sema.pool.str(sema.uir.func_bodies[index].name)
+                    sema.pool.str(sema.units().get(callee).name())
                 ),
             ));
             false
@@ -232,11 +230,11 @@ pub(super) fn reject_recursive_inferred_components(sema: &mut Sema<'_>, graph: &
             .expect("cyclic component has an inferred member");
         let names = component
             .iter()
-            .map(|&decl| sema.pool.str(sema.uir.func_bodies[decl].name))
+            .map(|&body| sema.pool.str(sema.units().at_body(body).name()))
             .collect::<Vec<_>>()
             .join(" -> ");
         sema.sink.emit(Diag::error(
-            sema.uir.func_bodies[inferred].span,
+            sema.units().at_body(inferred).span(),
             DiagCode::CycleInResolution,
             format!(
                 "recursive call cycle involving {names} contains an inferred error union; declare an explicit error union for every inferred function in the cycle"
@@ -271,14 +269,20 @@ pub(super) fn inferred_dependencies(sema: &Sema<'_>, graph: &[Vec<u32>]) -> Vec<
         .collect()
 }
 
-pub(super) fn direct_named_call_graph(sema: &Sema<'_>) -> Vec<Vec<u32>> {
+pub(super) fn direct_named_call_graph(
+    sema: &super::preparation::PreparedSema<'_>,
+) -> Vec<Vec<u32>> {
     let mut graph = vec![Vec::new(); sema.uir.func_bodies.len()];
     for (index, edges) in graph.iter_mut().enumerate() {
-        for &inst in sema.body_map().instructions(index) {
-            let name = match sema.uir.inst(inst).tag {
-                InstTag::Call => Some(sema.uir.call_view(inst).name),
+        let body = sema
+            .body_map()
+            .body(sema.uir, index)
+            .expect("validated graph body must have a checked view");
+        for &inst in body.instructions() {
+            let name = match body.inst(inst).tag {
+                InstTag::Call => Some(body.call_view(inst).name),
                 InstTag::ErrorConstruct => {
-                    super::expr::candidates::unqualified_call_candidate_name(sema, inst)
+                    super::expr::candidates::unqualified_call_candidate_name(sema, &body, inst)
                 }
                 _ => None,
             };
@@ -359,6 +363,7 @@ fn strongly_connected_components(graph: &[Vec<u32>]) -> Vec<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::preparation::SemaPreparation;
     use super::*;
     use ryo_core::compilation::CompilationContext;
     use ryo_core::diag::DiagSink;
@@ -408,14 +413,16 @@ mod tests {
 
         let mut sink = DiagSink::new();
         let mut context = CompilationContext::new();
-        let sema = Sema::new(
+        let sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
             "",
             Path::new("<test>"),
             &mut context,
-        );
+        )
+        .prepare()
+        .expect("preparation");
         assert_eq!(direct_named_call_graph(&sema), [vec![1], vec![0]]);
     }
 }

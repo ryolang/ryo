@@ -30,7 +30,7 @@ pub(crate) fn emit_builtin_call(
     let modes = vec![ParamMode::Borrow; arg_tirs.len()];
     // Builtins bypass `check_call`, so check explicit `&` arguments
     // before dispatching to their validation group.
-    check_builtin_borrow_modes(sema, view.name, &view.args);
+    check_builtin_borrow_modes(sema, fcx, view.name, &view.args);
     if view.name == ids.process_exit
         || view.name == ids.process_argc
         || view.name == ids.process_argv
@@ -92,7 +92,7 @@ fn emit_process_builtin(
             }
             if !matches!(sema.pool.kind(arg_ty), TypeKind::Int) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "process_exit() argument must be int, got {}",
@@ -140,7 +140,7 @@ fn emit_process_builtin(
             }
             if !matches!(sema.pool.kind(arg_ty), TypeKind::Int) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "process_argv() argument must be int, got {}",
@@ -178,7 +178,7 @@ fn emit_process_builtin(
                 TypeKind::Str | TypeKind::View(ViewKind::Str)
             ) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "process_env() argument must be str, got {}",
@@ -244,7 +244,7 @@ fn emit_conversion_builtin(
             }
             if !matches!(sema.pool.kind(arg_ty), TypeKind::Int) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "int_to_str() argument must be int, got {}",
@@ -275,7 +275,7 @@ fn emit_conversion_builtin(
             }
             if !matches!(sema.pool.kind(arg_ty), TypeKind::Float) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "float_to_str() argument must be float, got {}",
@@ -306,7 +306,7 @@ fn emit_conversion_builtin(
             }
             if !matches!(sema.pool.kind(arg_ty), TypeKind::Bool) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(view.args.at(0)),
+                    fcx.uir().span(view.args.at(0)),
                     DiagCode::TypeMismatch,
                     format!(
                         "bool_to_str() argument must be bool, got {}",
@@ -362,7 +362,7 @@ fn emit_push_builtin(
                 || !matches!(sema.pool.kind(t1), TypeKind::Str | TypeKind::View(_))
             {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(a0),
+                    fcx.uir().span(a0),
                     DiagCode::TypeMismatch,
                     "str_push(s: inout str, suffix: strview): first argument must be str, suffix must be str or strview".to_string(),
                 ));
@@ -370,20 +370,20 @@ fn emit_push_builtin(
             }
             // arg 0 must be `&<mut str>`: a Borrow whose target is an
             // assignable lvalue (Task 6's helper).
-            let inner = match sema.uir.inst(a0).data {
+            let inner = match fcx.uir().inst(a0).data {
                 InstData::Borrow(i) => i,
                 _ => {
                     sema.sink.emit(Diag::error(
-                        sema.uir.span(a0),
+                        fcx.uir().span(a0),
                         DiagCode::BorrowMismatch,
                         "str_push's first argument is `inout str` and requires `&`".to_string(),
                     ));
                     return fcx.builder.unreachable(sema.pool.error_type(), span);
                 }
             };
-            if let Some(reason) = borrow_target_reason(sema, scope, inner) {
+            if let Some(reason) = borrow_target_reason(sema, fcx, scope, inner) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(a0),
+                    fcx.uir().span(a0),
                     DiagCode::BorrowMismatch,
                     format!("cannot borrow this expression as mutable: {}", reason),
                 ));
@@ -426,7 +426,7 @@ fn emit_push_builtin(
                 || !matches!(sema.pool.kind(t1), TypeKind::Int)
             {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(a0),
+                    fcx.uir().span(a0),
                     DiagCode::TypeMismatch,
                     "bytes_push(b: inout bytes, x: int): first argument must be bytes, second must be int".to_string(),
                 ));
@@ -434,20 +434,20 @@ fn emit_push_builtin(
             }
             // arg 0 must be `&<mut bytes>`: a Borrow whose target is an
             // assignable lvalue.
-            let inner = match sema.uir.inst(a0).data {
+            let inner = match fcx.uir().inst(a0).data {
                 InstData::Borrow(i) => i,
                 _ => {
                     sema.sink.emit(Diag::error(
-                        sema.uir.span(a0),
+                        fcx.uir().span(a0),
                         DiagCode::BorrowMismatch,
                         "bytes_push's first argument is `inout bytes` and requires `&`".to_string(),
                     ));
                     return fcx.builder.unreachable(sema.pool.error_type(), span);
                 }
             };
-            if let Some(reason) = borrow_target_reason(sema, scope, inner) {
+            if let Some(reason) = borrow_target_reason(sema, fcx, scope, inner) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(a0),
+                    fcx.uir().span(a0),
                     DiagCode::BorrowMismatch,
                     format!("cannot borrow this expression as mutable: {}", reason),
                 ));
@@ -462,15 +462,20 @@ fn emit_push_builtin(
     }
 }
 
-fn check_builtin_borrow_modes(sema: &mut Sema<'_>, name: StringId, args: &ExtraList<'_, InstRef>) {
+fn check_builtin_borrow_modes(
+    sema: &mut Sema<'_>,
+    fcx: &FuncCtx,
+    name: StringId,
+    args: &ExtraList<'_, InstRef>,
+) {
     let push_modes = name == sema.names.str_push || name == sema.names.bytes_push;
     for (idx, arg_uir) in args.iter().enumerate() {
-        let arg_is_borrow = matches!(sema.uir.inst(arg_uir).tag, InstTag::Borrow);
+        let arg_is_borrow = matches!(fcx.uir().inst(arg_uir).tag, InstTag::Borrow);
         let param_is_inout = push_modes && idx == 0;
         if arg_is_borrow && !param_is_inout {
             sema.sink.emit(
                 Diag::error(
-                    sema.uir.span(arg_uir),
+                    fcx.uir().span(arg_uir),
                     DiagCode::BorrowMismatch,
                     format!(
                         "argument {} is passed by `&` but parameter is not `inout`",
@@ -489,11 +494,15 @@ fn check_builtin_borrow_modes(sema: &mut Sema<'_>, name: StringId, args: &ExtraL
 /// `check_call` — a call-form type name with no user declaration
 /// carrying it (a user-defined `fn str`/`fn bytes` shadows the
 /// intercept, so its calls never warn).
-pub(crate) fn materialize_name(sema: &Sema<'_>, arg_uir: InstRef) -> Option<&'static str> {
-    if sema.uir.inst(arg_uir).tag != InstTag::Call {
+pub(crate) fn materialize_name(
+    sema: &Sema<'_>,
+    fcx: &FuncCtx,
+    arg_uir: InstRef,
+) -> Option<&'static str> {
+    if fcx.uir().inst(arg_uir).tag != InstTag::Call {
         return None;
     }
-    let name = sema.uir.call_view(arg_uir).name;
+    let name = fcx.uir().call_view(arg_uir).name;
     let owner_name = if name == sema.names.str_ {
         "str"
     } else if name == sema.names.bytes {
@@ -518,7 +527,7 @@ pub(crate) fn warn_redundant_materialize_builtin_arg(
     arg_tir: TirRef,
     builtin: &str,
 ) {
-    let Some(owner_name) = materialize_name(sema, arg_uir) else {
+    let Some(owner_name) = materialize_name(sema, fcx, arg_uir) else {
         return;
     };
     let (owner_ty, view_name) = match owner_name {
@@ -527,7 +536,7 @@ pub(crate) fn warn_redundant_materialize_builtin_arg(
     };
     if fcx.builder.ty_of(arg_tir) == owner_ty {
         sema.warnings.push(Diag::warning(
-            sema.uir.span(arg_uir),
+            fcx.uir().span(arg_uir),
             DiagCode::RedundantMaterialize,
             format!(
                 "redundant `{owner_name}(...)` — `{builtin}` accepts `{view_name}` arguments directly, with no allocation (drop the `{owner_name}(...)` call)"
@@ -559,10 +568,10 @@ pub(crate) fn emit_str_materialize(
     }
     // Builtins never take `inout`: `&` is rejected exactly like the
     // table builtins (mirrors `int_to_str(&c)`).
-    if matches!(sema.uir.inst(view.args.at(0)).tag, InstTag::Borrow) {
+    if matches!(fcx.uir().inst(view.args.at(0)).tag, InstTag::Borrow) {
         sema.sink.emit(
             Diag::error(
-                sema.uir.span(view.args.at(0)),
+                fcx.uir().span(view.args.at(0)),
                 DiagCode::BorrowMismatch,
                 "argument 1 is passed by `&` but parameter is not `inout`".to_string(),
             )
@@ -579,7 +588,7 @@ pub(crate) fn emit_str_materialize(
     // valid UTF-8 by construction".
     if !matches!(sema.pool.kind(arg_ty), TypeKind::View(ViewKind::Str)) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::TypeMismatch,
             format!(
                 "str() argument must be strview, got {}",
@@ -626,10 +635,10 @@ pub(crate) fn emit_bytes_materialize(
     }
     // Builtins never take `inout`: `&` is rejected exactly like the
     // table builtins.
-    if matches!(sema.uir.inst(view.args.at(0)).tag, InstTag::Borrow) {
+    if matches!(fcx.uir().inst(view.args.at(0)).tag, InstTag::Borrow) {
         sema.sink.emit(
             Diag::error(
-                sema.uir.span(view.args.at(0)),
+                fcx.uir().span(view.args.at(0)),
                 DiagCode::BorrowMismatch,
                 "argument 1 is passed by `&` but parameter is not `inout`".to_string(),
             )
@@ -643,7 +652,7 @@ pub(crate) fn emit_bytes_materialize(
     }
     if !matches!(sema.pool.kind(arg_ty), TypeKind::View(ViewKind::Bytes)) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::TypeMismatch,
             format!(
                 "bytes() argument must be bytesview, got {}",
@@ -679,15 +688,15 @@ pub(crate) fn emit_panic(
         ));
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
-    if !matches!(sema.uir.inst(view.args.at(0)).tag, InstTag::StrLiteral) {
+    if !matches!(fcx.uir().inst(view.args.at(0)).tag, InstTag::StrLiteral) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::BuiltinArgKind,
             "panic() argument must be a string literal",
         ));
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
-    let user_msg_id = match sema.uir.inst(view.args.at(0)).data {
+    let user_msg_id = match fcx.uir().inst(view.args.at(0)).data {
         InstData::Str(id) => id,
         _ => unreachable!("StrLiteral tag implies Str data"),
     };
@@ -716,7 +725,7 @@ pub(crate) fn emit_assert(
     let cond_ty = fcx.builder.ty_of(arg_tirs[0]);
     if !sema.pool.compatible(cond_ty, sema.pool.bool_()) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::TypeMismatch,
             format!(
                 "assert() condition must be 'bool', got '{}'",
@@ -726,16 +735,16 @@ pub(crate) fn emit_assert(
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
 
-    if !matches!(sema.uir.inst(view.args.at(1)).tag, InstTag::StrLiteral) {
+    if !matches!(fcx.uir().inst(view.args.at(1)).tag, InstTag::StrLiteral) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(1)),
+            fcx.uir().span(view.args.at(1)),
             DiagCode::BuiltinArgKind,
             "assert() message must be a string literal",
         ));
         return fcx.builder.unreachable(sema.pool.error_type(), span);
     }
 
-    let user_msg_id = match sema.uir.inst(view.args.at(1)).data {
+    let user_msg_id = match fcx.uir().inst(view.args.at(1)).data {
         InstData::Str(id) => id,
         _ => unreachable!("StrLiteral tag implies Str data"),
     };
@@ -810,7 +819,7 @@ pub(crate) fn check_print_args(
     if super::errors::is_error_union(sema, arg_ty) {
         sema.sink.emit(super::errors::direct_use_diag(
             sema,
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::TypeMismatch,
             arg_ty,
             "print",
@@ -833,7 +842,7 @@ pub(crate) fn check_print_args(
             | TypeKind::Enum
     ) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(view.args.at(0)),
+            fcx.uir().span(view.args.at(0)),
             DiagCode::TypeMismatch,
             format!(
                 "{builtin}() argument must be str, strview, bytes, bytesview, int, float, bool, struct, enum, or tuple, got {}",

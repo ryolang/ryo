@@ -129,7 +129,7 @@ pub(crate) fn is_statement_step(tag: TirTag) -> bool {
 /// `io_read_line`), the codegen-inlined builtin exclusion, the push
 /// mutation scan — is
 /// a `StringId` equality check instead of `pool.str(id) == "..."`.
-/// The BUILTINS-name probes always resolve to `Some`: `Sema::new`
+/// The BUILTINS-name probes always resolve to `Some`: Sema preparation
 /// interns every BUILTINS name up front, and astgen interns `main`.
 /// Only the `__ryo_*` synthesis names can stay `None` — sema interns
 /// each lazily, only when it emits the corresponding rewrite, so a

@@ -5,7 +5,7 @@ use ryo_core::diag::{Diag, DiagCode};
 use ryo_core::spine::ChainSpine;
 use ryo_core::tir::{TirData, TirRef, TirTag};
 use ryo_core::types::{StringId, StructField, TypeId, TypeKind, VariantKind, ViewKind};
-use ryo_core::uir::{InstData, InstRef, InstTag, Span, StructLitView, Uir};
+use ryo_core::uir::{InstData, InstRef, InstTag, Span, StructLitView, UirBody};
 
 pub(crate) mod candidates;
 mod methods;
@@ -85,10 +85,10 @@ pub(super) fn checkpoint(fcx: &FuncCtx) -> usize {
     fcx.chain_local_errors.len()
 }
 
-pub(super) fn rollback_to(sema: &Sema, fcx: &mut FuncCtx, checkpoint: usize) {
+pub(super) fn rollback_to(_sema: &Sema, fcx: &mut FuncCtx, checkpoint: usize) {
     for index in checkpoint..fcx.chain_local_errors.len() {
         let node = fcx.chain_local_errors[index];
-        fcx.clear(sema.body_map(), node);
+        fcx.clear(node);
     }
     fcx.chain_local_errors.truncate(checkpoint);
 }
@@ -112,7 +112,7 @@ pub(crate) fn analyze_expr_with(
     let t = analyze_expr_allow_never_with(sema, fcx, scope, r, context);
     let result = if mode == NeverMode::Reject {
         let rejected = reject_never(sema, fcx, r, t);
-        fcx.set(sema.body_map(), r, rejected);
+        fcx.set(r, rejected);
         rejected
     } else {
         t
@@ -131,13 +131,13 @@ pub(crate) fn reject_never(
 ) -> TirRef {
     if sema.pool.is_never(fcx.builder.ty_of(value)) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(r),
+            fcx.uir().span(r),
             DiagCode::VoidValueInExpression,
             "a 'never' value (e.g. `panic(...)`) can only be used as a statement".to_string(),
         ));
         return fcx
             .builder
-            .unreachable(sema.pool.error_type(), sema.uir.span(r));
+            .unreachable(sema.pool.error_type(), fcx.uir().span(r));
     }
     value
 }
@@ -149,15 +149,15 @@ fn analyze_expr_allow_never_with(
     r: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    if let Some(t) = fcx.get(sema.body_map(), r) {
+    if let Some(t) = fcx.get(r) {
         return t;
     }
 
-    let inst = sema.uir.inst(r);
+    let inst = fcx.uir().inst(r);
     if context.depth >= context.limit && is_generic_expr_tag(inst.tag) {
         return analyze_expr_machine(sema, fcx, scope, r, context);
     }
-    let span = sema.uir.span(r);
+    let span = fcx.uir().span(r);
     let emitted = match inst.tag {
         InstTag::IntLiteral => match inst.data {
             InstData::Int(v) => fcx.builder.int_const(v, sema.pool.int(), span),
@@ -208,11 +208,11 @@ fn analyze_expr_allow_never_with(
         | InstTag::Or => analyze_binop_d(sema, fcx, scope, r, context),
         InstTag::Neg | InstTag::Not => analyze_unary_chain(sema, fcx, scope, r, context),
         InstTag::Call => {
-            let view = sema.uir.call_view(r);
+            let view = fcx.uir().call_view(r);
             check_call(sema, fcx, scope, &view, span, context)
         }
         InstTag::MethodCall => {
-            let view = sema.uir.method_call_view(r);
+            let view = fcx.uir().method_call_view(r);
             methods::analyze_method_call(sema, fcx, scope, &view, span, context)
         }
         InstTag::Slice => {
@@ -316,7 +316,7 @@ fn analyze_expr_allow_never_with(
             let index_ty = fcx.builder.ty_of(index_tir);
             if sema.pool.kind(index_ty) != TypeKind::Int && !sema.pool.is_error(index_ty) {
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(index_uir),
+                    fcx.uir().span(index_uir),
                     DiagCode::TypeMismatch,
                     format!("index must be int, got '{}'", sema.pool.display(index_ty)),
                 ));
@@ -337,7 +337,7 @@ fn analyze_expr_allow_never_with(
         }
         InstTag::Match => {
             let emitted = analyze_match(sema, fcx, scope, r, context);
-            if sema.uir.is_direct_catch_match(r) {
+            if fcx.uir().is_direct_catch_match(r) {
                 fcx.builder.mark_direct_catch_match(emitted);
             }
             emitted
@@ -356,7 +356,7 @@ fn analyze_expr_allow_never_with(
         ),
     };
 
-    fcx.set(sema.body_map(), r, emitted);
+    fcx.set(r, emitted);
     emitted
 }
 
@@ -475,12 +475,11 @@ fn analyze_binop_d(
     node: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    let inst = sema.uir.inst(node);
+    let inst = fcx.uir().inst(node);
     let InstData::BinOp { lhs, rhs } = inst.data else {
         unreachable!("chain tag must carry InstData::BinOp");
     };
-    let l = if is_chain_binop_tag(sema.uir.inst(lhs).tag) && fcx.get(sema.body_map(), lhs).is_none()
-    {
+    let l = if is_chain_binop_tag(fcx.uir().inst(lhs).tag) && fcx.get(lhs).is_none() {
         if context.depth < context.limit {
             analyze_binop_d(sema, fcx, scope, lhs, context.child())
         } else {
@@ -496,12 +495,12 @@ fn analyze_binop_d(
         node,
         inst.tag,
         l,
-        const_eval_int(sema.uir, lhs),
+        const_eval_int(&fcx.uir(), lhs),
         r2,
-        const_eval_int(sema.uir, rhs),
-        sema.uir.span(node),
+        const_eval_int(&fcx.uir(), rhs),
+        fcx.uir().span(node),
     );
-    fcx.set(sema.body_map(), node, emitted);
+    fcx.set(node, emitted);
     emitted
 }
 
@@ -525,14 +524,14 @@ fn analyze_unary_d(
     node: InstRef,
     context: SemaExprContext,
 ) -> TirRef {
-    let inst = sema.uir.inst(node);
+    let inst = fcx.uir().inst(node);
     let InstData::UnOp(operand) = inst.data else {
         unreachable!("unary chain tag must carry InstData::UnOp");
     };
     // Analyze the operand chain (the resulting TirRef is not needed
     // here — the operator call below reads the memoized analysis).
-    if matches!(sema.uir.inst(operand).tag, InstTag::Neg | InstTag::Not)
-        && fcx.get(sema.body_map(), operand).is_none()
+    if matches!(fcx.uir().inst(operand).tag, InstTag::Neg | InstTag::Not)
+        && fcx.get(operand).is_none()
     {
         if context.depth < context.limit {
             analyze_unary_d(sema, fcx, scope, operand, context.child());
@@ -549,7 +548,7 @@ fn analyze_unary_d(
             context.child(),
         );
     }
-    let span = sema.uir.span(node);
+    let span = fcx.uir().span(node);
     let (emitted, _) = analyze_unary_link(
         sema,
         fcx,
@@ -557,12 +556,12 @@ fn analyze_unary_d(
         operators::UnaryOp {
             tag: inst.tag,
             operand,
-            operand_const: const_eval_int(sema.uir, operand),
+            operand_const: const_eval_int(&fcx.uir(), operand),
             span,
             context,
         },
     );
-    fcx.set(sema.body_map(), node, emitted);
+    fcx.set(node, emitted);
     emitted
 }
 
@@ -602,7 +601,7 @@ fn analyze_borrow(
         InstData::Borrow(inner) => inner,
         _ => unreachable!("Borrow must carry InstData::Borrow"),
     };
-    if !sema.call_arg_refs[r.index()] {
+    if !fcx.is_call_arg(r) {
         // A `&` that is not a direct call argument marks no mutation
         // at all — reject it instead of silently discarding it.
         sema.sink.emit(Diag::error(
@@ -631,15 +630,15 @@ pub(crate) fn analyze_struct_lit_with_target_and_context(
     target: TypeId,
     context: SemaExprContext,
 ) -> TirRef {
-    if let Some(t) = fcx.get(sema.body_map(), r) {
+    if let Some(t) = fcx.get(r) {
         return t;
     }
     if context.depth >= context.limit {
         return analyze_struct_lit_machine(sema, fcx, scope, r, target, context);
     }
-    let span = sema.uir.span(r);
+    let span = fcx.uir().span(r);
     let emitted = analyze_struct_lit(sema, fcx, scope, r, span, Some(target), context);
-    fcx.set(sema.body_map(), r, emitted);
+    fcx.set(r, emitted);
     emitted
 }
 
@@ -666,7 +665,7 @@ fn analyze_struct_lit_with_skips(
     context: SemaExprContext,
     diagnosed: Option<std::collections::HashSet<usize>>,
 ) -> TirRef {
-    let view = sema.uir.struct_lit_view(r);
+    let view = fcx.uir().struct_lit_view(r);
     let Some(name) = view.name else {
         return analyze_anon_struct_lit(
             sema,
@@ -705,7 +704,7 @@ fn analyze_struct_lit_with_skips(
         let skip = diagnosed
             .as_ref()
             .is_some_and(|fields| fields.contains(&index));
-        let fspan = sema.uir.span(value_ref);
+        let fspan = fcx.uir().span(value_ref);
         let Some(field) = sema.pool.struct_field(sty, fname) else {
             field_errored = true;
             if !skip {
@@ -819,7 +818,7 @@ fn analyze_struct_field_value(
     report_view: bool,
     context: SemaExprContext,
 ) -> TirRef {
-    let mut value = if sema.uir.inst(value_ref).tag == InstTag::StructLit {
+    let mut value = if fcx.uir().inst(value_ref).tag == InstTag::StructLit {
         analyze_struct_lit_with_target_and_context(
             sema,
             fcx,
@@ -841,7 +840,7 @@ fn analyze_struct_field_value(
     let initializer_ty = fcx.builder.ty_of(value);
     if report_view && sema.pool.is_view(initializer_ty) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(value_ref),
+            fcx.uir().span(value_ref),
             DiagCode::ViewFieldType,
             format!(
                 "struct fields must be owned values; '{}' is a projection (Rule 6)",
@@ -855,12 +854,12 @@ fn analyze_struct_field_value(
             fcx,
             value,
             target,
-            sema.uir.span(value_ref),
+            fcx.uir().span(value_ref),
         );
         if !sema.pool.compatible(fcx.builder.ty_of(value), target) {
             value = fcx
                 .builder
-                .unreachable(sema.pool.error_type(), sema.uir.span(value_ref));
+                .unreachable(sema.pool.error_type(), fcx.uir().span(value_ref));
         }
     }
     value
@@ -902,7 +901,7 @@ fn analyze_anon_struct_lit(
     let mut expected_compatible = true;
     for (index, (fname, value_ref)) in view.fields().enumerate() {
         let skip = diagnosed.is_some_and(|fields| fields.contains(&index));
-        let fspan = sema.uir.span(value_ref);
+        let fspan = fcx.uir().span(value_ref);
         if fields.iter().any(|(n, _, _)| *n == fname) {
             if !skip {
                 sema.sink.emit(Diag::error(
@@ -1003,7 +1002,7 @@ fn analyze_field_access(
     span: Span,
     context: SemaExprContext,
 ) -> TirRef {
-    let (object, field) = match sema.uir.inst(r).data {
+    let (object, field) = match fcx.uir().inst(r).data {
         InstData::FieldAccess { object, field } => (object, field),
         _ => unreachable!("FieldAccess must carry InstData::FieldAccess"),
     };
@@ -1013,8 +1012,8 @@ fn analyze_field_access(
     // the same name wins, matching ordinary shadowing). An identifier
     // that names a struct keeps its field-access meaning; one that
     // names nothing falls through to the usual undefined-variable path.
-    if let InstTag::Var = sema.uir.inst(object).tag {
-        let name = match sema.uir.inst(object).data {
+    if let InstTag::Var = fcx.uir().inst(object).tag {
+        let name = match fcx.uir().inst(object).data {
             InstData::Var(name) => name,
             _ => unreachable!("Var must carry InstData::Var"),
         };
@@ -1306,7 +1305,7 @@ pub(crate) fn check_slice_bound(
     let ty = fcx.builder.ty_of(t);
     if sema.pool.kind(ty) != TypeKind::Int && !sema.pool.is_error(ty) {
         sema.sink.emit(Diag::error(
-            sema.uir.span(b),
+            fcx.uir().span(b),
             DiagCode::TypeMismatch,
             format!("slice bound must be int, got '{}'", sema.pool.display(ty)),
         ));
@@ -1350,7 +1349,7 @@ enum ConstEvalTask {
 
 /// Iterative constant evaluation of one Neg- or arith-BinOp-rooted
 /// subtree; see [`const_eval_int`].
-fn const_eval_machine(uir: &Uir, root: InstRef) -> ConstInt {
+fn const_eval_machine(uir: &UirBody, root: InstRef) -> ConstInt {
     let mut stack: ChainSpine<ConstEvalTask> = ChainSpine::new();
     let mut vals: ChainSpine<ConstInt> = ChainSpine::new();
     stack.push(ConstEvalTask::Enter(root));
@@ -1428,7 +1427,7 @@ fn combine_const_int(tag: InstTag, l: ConstInt, rv: ConstInt) -> ConstInt {
     result.map_or(ConstInt::Overflow, ConstInt::Value)
 }
 
-pub(crate) fn const_eval_int(uir: &Uir, r: InstRef) -> ConstInt {
+pub(crate) fn const_eval_int(uir: &UirBody, r: InstRef) -> ConstInt {
     const_eval_d(uir, r, 0)
 }
 
@@ -1440,7 +1439,7 @@ const CONST_EVAL_DEPTH_LIMIT: u32 = 64;
 /// Recursive constant evaluation with the exact semantics of the old
 /// formulation; leaves answer directly (this runs for every operand of
 /// every integer operator, so the common cases must stay free).
-fn const_eval_d(uir: &Uir, r: InstRef, depth: u32) -> ConstInt {
+fn const_eval_d(uir: &UirBody, r: InstRef, depth: u32) -> ConstInt {
     let inst = uir.inst(r);
     match inst.data {
         InstData::Int(v) => ConstInt::Value(v),

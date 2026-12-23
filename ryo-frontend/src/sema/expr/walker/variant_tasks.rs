@@ -65,24 +65,24 @@ impl VariantState {
         scope_id: ScopeId,
         mode: NeverMode,
     ) -> bool {
-        let candidate = match sema.uir.inst(node).tag {
-            InstTag::EnumLit => resolve_variant(sema, scope, node),
-            InstTag::ErrorConstruct => resolve_error(sema, scope, node),
+        let candidate = match fcx.uir().inst(node).tag {
+            InstTag::EnumLit => resolve_variant(sema, fcx, scope, node),
+            InstTag::ErrorConstruct => resolve_error(sema, fcx, scope, node),
             _ => return false,
         };
-        let slot = fcx.map_slot(sema.body_map(), node);
+        let slot = fcx.map_slot(node);
         debug_assert!(!self.visited_slots[slot]);
         self.visited_slots[slot] = true;
         self.used_slots.push(slot);
         if matches!(candidate, Candidate::Call) {
-            let (name, _, _, view) = sema.uir.error_construct_view(node);
+            let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
             let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
                 args: ExtraList::new(&words),
             };
-            let plan = prepare_call(sema, &view, sema.uir.span(node));
+            let plan = prepare_call(sema, &view, fcx.uir().span(node));
             calls.insert(node, plan);
             self.candidates[slot] = Some(candidate);
             tasks.push(Task::Exit(node, scope_id, mode));
@@ -92,14 +92,14 @@ impl VariantState {
             return true;
         }
         if matches!(candidate, Candidate::Method) {
-            let view = sema.uir.enum_lit_view(node);
+            let view = fcx.uir().enum_lit_view(node);
             if let Some(recovery) = super::super::methods::type_method_receiver_recovery(
                 sema,
                 fcx,
                 scope,
                 view.enum_name,
                 view.variant,
-                sema.uir.span(node),
+                fcx.uir().span(node),
             ) {
                 self.method_recoveries[slot] = Some(recovery);
             } else {
@@ -113,7 +113,7 @@ impl VariantState {
             }
         }
         let schedule_args = match &candidate {
-            Candidate::Enum(resolved) => !enum_has_leaf_recovery(sema, node, resolved),
+            Candidate::Enum(resolved) => !enum_has_leaf_recovery(sema, fcx, node, resolved),
             Candidate::Error(error) => {
                 if error.shadowed.is_some() {
                     true
@@ -153,14 +153,14 @@ impl VariantState {
         index: usize,
         scope_id: ScopeId,
     ) {
-        let Some(candidate) = self.candidates[fcx.map_slot(sema.body_map(), node)].as_ref() else {
+        let Some(candidate) = self.candidates[fcx.map_slot(node)].as_ref() else {
             return;
         };
         let Some((selector, child)) = (match candidate {
             Candidate::Enum(resolved) => resolved.fields.get(index).copied(),
             Candidate::Error(error) => error.fields.get(index).copied(),
             Candidate::Method | Candidate::Call | Candidate::Recovery { .. } => {
-                source_field(sema, node, index)
+                source_field(fcx, node, index)
             }
             Candidate::Variable(_) => None,
         }) else {
@@ -173,7 +173,7 @@ impl VariantState {
             let Some((ename, vname, kind, fields)) = enum_parts(sema, resolved) else {
                 return;
             };
-            let span = sema.uir.span(child);
+            let span = fcx.uir().span(child);
             let Some(field) = fields.get(selector as usize) else {
                 let message = if kind == VariantKind::Tuple {
                     format!(
@@ -239,7 +239,7 @@ impl VariantState {
         node: InstRef,
         index: usize,
     ) {
-        let Some(candidate) = self.candidates[fcx.map_slot(sema.body_map(), node)].as_ref() else {
+        let Some(candidate) = self.candidates[fcx.map_slot(node)].as_ref() else {
             return;
         };
         match candidate {
@@ -305,7 +305,7 @@ impl VariantState {
             )
         };
         sema.sink.emit(Diag::error(
-            sema.uir.span(child),
+            fcx.uir().span(child),
             DiagCode::TypeMismatch,
             message,
         ));
@@ -355,7 +355,7 @@ impl VariantState {
                 )
             };
             sema.sink.emit(Diag::error(
-                sema.uir.span(node),
+                fcx.uir().span(node),
                 DiagCode::UnknownVariantField,
                 message,
             ));
@@ -366,7 +366,7 @@ impl VariantState {
                 .is_some_and(|candidate| candidate.idx == field.idx)
         }) {
             sema.sink.emit(Diag::error(
-                sema.uir.span(child),
+                fcx.uir().span(child),
                 DiagCode::DuplicateVariantField,
                 format!(
                     "field '{}' is specified more than once in error '{}'",
@@ -379,7 +379,7 @@ impl VariantState {
         let actual = fcx.builder.ty_of(analyzed[&child]);
         if !sema.pool.compatible(actual, field.ty) {
             sema.sink.emit(Diag::error(
-                sema.uir.span(child),
+                fcx.uir().span(child),
                 DiagCode::TypeMismatch,
                 format!(
                     "field '{}' of error '{}': expected '{}', found '{}'",
@@ -404,12 +404,12 @@ impl VariantState {
         context: SemaExprContext,
     ) -> TirRef {
         let diagnosed = self.diagnosed.remove(&node);
-        let slot = fcx.map_slot(sema.body_map(), node);
+        let slot = fcx.map_slot(node);
         let candidate = self.candidates[slot]
             .take()
             .expect("variant candidate resolved before scheduling");
         if matches!(candidate, Candidate::Call) {
-            let (name, _, _, view) = sema.uir.error_construct_view(node);
+            let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
             let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
@@ -420,14 +420,22 @@ impl VariantState {
                 .remove(&node)
                 .expect("candidate call prepared before argument scheduling");
             let arg_tirs = args.iter().map(|arg| analyzed[arg]).collect();
-            return finish_call(sema, fcx, scope, &view, sema.uir.span(node), plan, arg_tirs);
+            return finish_call(
+                sema,
+                fcx,
+                scope,
+                &view,
+                fcx.uir().span(node),
+                plan,
+                arg_tirs,
+            );
         }
         if let Some(recovery) = self.method_recoveries[slot].take() {
             return recovery;
         }
-        let span = sema.uir.span(node);
+        let span = fcx.uir().span(node);
         let method_receiver = self.method_receivers[slot].take();
-        match sema.uir.inst(node).tag {
+        match fcx.uir().inst(node).tag {
             InstTag::EnumLit => analyze_variant_candidate_with_skips(
                 sema,
                 fcx,
@@ -461,18 +469,23 @@ fn enum_parts(
     ))
 }
 
-fn enum_has_leaf_recovery(sema: &Sema<'_>, node: InstRef, resolved: &ResolvedEnumLit) -> bool {
-    let view = sema.uir.enum_lit_view(node);
+fn enum_has_leaf_recovery(
+    sema: &Sema<'_>,
+    fcx: &FuncCtx,
+    node: InstRef,
+    resolved: &ResolvedEnumLit,
+) -> bool {
+    let view = fcx.uir().enum_lit_view(node);
     let Some((_, _, kind, _)) = enum_parts(sema, resolved) else {
         return true;
     };
     view.form.positional && matches!(kind, VariantKind::Named | VariantKind::Unit)
 }
 
-fn source_field(sema: &Sema<'_>, node: InstRef, index: usize) -> Option<(u32, InstRef)> {
-    match sema.uir.inst(node).tag {
-        InstTag::EnumLit => sema.uir.enum_lit_view(node).fields().nth(index),
-        InstTag::ErrorConstruct => sema.uir.error_construct_view(node).3.fields().nth(index),
+fn source_field(fcx: &FuncCtx, node: InstRef, index: usize) -> Option<(u32, InstRef)> {
+    match fcx.uir().inst(node).tag {
+        InstTag::EnumLit => fcx.uir().enum_lit_view(node).fields().nth(index),
+        InstTag::ErrorConstruct => fcx.uir().error_construct_view(node).3.fields().nth(index),
         _ => None,
     }
 }

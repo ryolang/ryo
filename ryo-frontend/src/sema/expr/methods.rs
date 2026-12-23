@@ -30,8 +30,8 @@ pub(super) fn lowercase_enum_method_receiver_recovery(
     method: StringId,
     span: Span,
 ) -> Option<TirRef> {
-    if let InstTag::Var = sema.uir.inst(receiver).tag {
-        let name = match sema.uir.inst(receiver).data {
+    if let InstTag::Var = fcx.uir().inst(receiver).tag {
+        let name = match fcx.uir().inst(receiver).data {
             InstData::Var(name) => name,
             _ => unreachable!("Var must carry InstData::Var"),
         };

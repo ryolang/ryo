@@ -752,11 +752,15 @@ fn compiler_error_union_dispatch_synthesizes_hidden_alternatives() {
     assert_eq!(pool.error_union_view(union).success, void);
     let int = pool.int();
     let function_name = pool.intern_str("lowered");
+    let mut uir = ryo_core::uir::UirBuilder::new();
+    uir.add_function(function_name, vec![], None, &[], sp());
+    let uir = uir.finish();
+    let map = uir.compute_body_map().unwrap();
+    let body = map.body(&uir, 0).unwrap();
     let mut fcx = FuncCtx::new(
         DeclId::NONE,
-        0,
+        body,
         ryo_core::tir::TirBuilder::new(function_name, vec![], int, sp()),
-        0,
     );
     let error_value = fcx.builder.enum_lit(error, 0, false, &[], sp());
     let union_value = fcx.builder.error_union_coerce(error_value, union, sp());

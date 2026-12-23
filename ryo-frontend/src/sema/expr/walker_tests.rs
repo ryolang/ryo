@@ -6,8 +6,9 @@
 //! - `codegen/structs.rs`, `match_.rs`, `control.rs`: aggregates and Flow barriers.
 //! - `codegen/mod.rs`, `decls.rs`: statement/declaration roots.
 
+use super::super::preparation::SemaPreparation;
 use super::super::tests::{RunOk, run, run_with_errors, tir_named};
-use super::super::{DeclId, FuncCtx, Scope, Sema};
+use super::super::{DeclId, FuncCtx, Scope};
 use super::walker::with_expr_limit;
 use super::{NeverMode, SemaExprContext, analyze_expr_with};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
@@ -26,15 +27,17 @@ fn finish_body(mut builder: UirBuilder, pool: &mut InternPool, root: InstRef) ->
     builder.finish().with_layout_context(pool)
 }
 
-fn test_func_ctx(uir: &Uir, pool: &mut InternPool) -> FuncCtx {
+fn test_func_ctx<'a>(
+    uir: &'a Uir,
+    map: &'a ryo_core::uir::UirBodyMap,
+    pool: &mut InternPool,
+) -> FuncCtx<'a> {
     let return_type = pool.int();
     let name = pool.intern_str("test");
-    let instruction_count = uir.compute_body_map().unwrap().instructions(0).len();
     FuncCtx::new(
         DeclId::NONE,
-        0,
+        map.body(uir, 0).unwrap(),
         TirBuilder::new(name, vec![], return_type, Span::EMPTY),
-        instruction_count,
     )
 }
 
@@ -53,11 +56,12 @@ fn shared_binop_dag(tag: InstTag, lhs: i64, rhs: i64) -> (Uir, InternPool, InstR
 fn shared_division_by_zero_is_scoped_to_analysis_root() {
     for limit in [64, 0] {
         let (uir, mut pool, root, shared) = shared_binop_dag(InstTag::Div, 1, 0);
-        let mut fcx = test_func_ctx(&uir, &mut pool);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -76,7 +80,7 @@ fn shared_division_by_zero_is_scoped_to_analysis_root() {
             );
             assert_eq!(sema.sink.error_count(), 1, "limit {limit}");
             assert!(
-                fcx.get(sema.body_map(), shared).is_none(),
+                fcx.get(shared).is_none(),
                 "shared early error remained cached at limit {limit}"
             );
             analyze_expr_with(
@@ -88,7 +92,7 @@ fn shared_division_by_zero_is_scoped_to_analysis_root() {
                 SemaExprContext::root(),
             );
             assert_eq!(sema.sink.error_count(), 2, "limit {limit}");
-            assert!(fcx.get(sema.body_map(), shared).is_none(), "limit {limit}");
+            assert!(fcx.get(shared).is_none(), "limit {limit}");
         });
         drop(sema);
         let diags = sink.into_diags();
@@ -123,14 +127,13 @@ fn later_body_rollback_clears_only_mapped_error() {
 
         let mut fcx = FuncCtx::new(
             DeclId::NONE,
-            1,
+            map.body(&uir, 1).unwrap(),
             TirBuilder::new(second, vec![], pool.int(), Span::EMPTY),
-            map.instructions(1).len(),
         );
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -148,12 +151,8 @@ fn later_body_rollback_clears_only_mapped_error() {
                 SemaExprContext::root(),
             );
             assert_eq!(sema.sink.error_count(), 1, "limit {limit}");
-            assert!(fcx.get(sema.body_map(), shared).is_none(), "limit {limit}");
-            assert_eq!(
-                fcx.get(sema.body_map(), root),
-                Some(result),
-                "limit {limit}"
-            );
+            assert!(fcx.get(shared).is_none(), "limit {limit}");
+            assert_eq!(fcx.get(root), Some(result), "limit {limit}");
         });
         drop(sema);
         let diags = sink.into_diags();
@@ -166,11 +165,12 @@ fn later_body_rollback_clears_only_mapped_error() {
 fn shared_constant_overflow_is_scoped_to_analysis_root() {
     for limit in [64, 0] {
         let (uir, mut pool, root, shared) = shared_binop_dag(InstTag::Add, i64::MAX, 1);
-        let mut fcx = test_func_ctx(&uir, &mut pool);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -189,7 +189,7 @@ fn shared_constant_overflow_is_scoped_to_analysis_root() {
             );
             assert_eq!(sema.sink.error_count(), 1, "limit {limit}");
             assert!(
-                fcx.get(sema.body_map(), shared).is_none(),
+                fcx.get(shared).is_none(),
                 "shared early error remained cached at limit {limit}"
             );
             analyze_expr_with(
@@ -201,7 +201,7 @@ fn shared_constant_overflow_is_scoped_to_analysis_root() {
                 SemaExprContext::root(),
             );
             assert_eq!(sema.sink.error_count(), 2, "limit {limit}");
-            assert!(fcx.get(sema.body_map(), shared).is_none(), "limit {limit}");
+            assert!(fcx.get(shared).is_none(), "limit {limit}");
         });
         drop(sema);
         let diags = sink.into_diags();
@@ -225,11 +225,12 @@ fn nested_machine_rollback_preserves_outer_early_errors() {
     let root = builder.binary(InstTag::Add, shared, rhs, Span::EMPTY);
     let mut pool = InternPool::new();
     let uir = finish_body(builder, &mut pool, root);
-    let mut fcx = test_func_ctx(&uir, &mut pool);
+    let map = uir.compute_body_map().unwrap();
+    let mut fcx = test_func_ctx(&uir, &map, &mut pool);
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -249,7 +250,7 @@ fn nested_machine_rollback_preserves_outer_early_errors() {
         );
         assert_eq!(super::walker::machine_call_count(), 1);
         assert_eq!(sema.sink.error_count(), 1);
-        assert!(fcx.get(sema.body_map(), shared).is_none());
+        assert!(fcx.get(shared).is_none());
         analyze_expr_with(
             &mut sema,
             &mut fcx,
@@ -259,7 +260,7 @@ fn nested_machine_rollback_preserves_outer_early_errors() {
             SemaExprContext::root(),
         );
         assert_eq!(sema.sink.error_count(), 2);
-        assert!(fcx.get(sema.body_map(), shared).is_none());
+        assert!(fcx.get(shared).is_none());
     });
     drop(sema);
     let diags = sink.into_diags();
@@ -281,11 +282,12 @@ fn nested_machine_early_error_root_is_scoped_to_expression_root() {
     let root = builder.binary(InstTag::Add, one, nested, Span::EMPTY);
     let mut pool = InternPool::new();
     let uir = finish_body(builder, &mut pool, root);
-    let mut fcx = test_func_ctx(&uir, &mut pool);
+    let map = uir.compute_body_map().unwrap();
+    let mut fcx = test_func_ctx(&uir, &map, &mut pool);
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -305,7 +307,7 @@ fn nested_machine_early_error_root_is_scoped_to_expression_root() {
         );
         assert_eq!(super::walker::machine_call_count(), 1);
         assert_eq!(sema.sink.error_count(), 1);
-        assert!(fcx.get(sema.body_map(), nested).is_none());
+        assert!(fcx.get(nested).is_none());
         analyze_expr_with(
             &mut sema,
             &mut fcx,
@@ -315,7 +317,7 @@ fn nested_machine_early_error_root_is_scoped_to_expression_root() {
             SemaExprContext::root(),
         );
         assert_eq!(sema.sink.error_count(), 2);
-        assert!(fcx.get(sema.body_map(), nested).is_none());
+        assert!(fcx.get(nested).is_none());
     });
     drop(sema);
     let diags = sink.into_diags();
@@ -337,11 +339,12 @@ fn statement_root_removes_early_error_before_direct_reanalysis() {
     let statement = builder.unary(InstTag::Return, expression, Span::EMPTY);
     let mut pool = InternPool::new();
     let uir = finish_body(builder, &mut pool, statement);
-    let mut fcx = test_func_ctx(&uir, &mut pool);
+    let map = uir.compute_body_map().unwrap();
+    let mut fcx = test_func_ctx(&uir, &map, &mut pool);
     let mut scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -351,7 +354,7 @@ fn statement_root_removes_early_error_before_direct_reanalysis() {
     );
     super::super::analyze_stmt(&mut sema, &mut fcx, &mut scope, statement);
     assert_eq!(sema.sink.error_count(), 1);
-    assert!(fcx.get(sema.body_map(), expression).is_none());
+    assert!(fcx.get(expression).is_none());
     analyze_expr_with(
         &mut sema,
         &mut fcx,
@@ -361,7 +364,7 @@ fn statement_root_removes_early_error_before_direct_reanalysis() {
         SemaExprContext::root(),
     );
     assert_eq!(sema.sink.error_count(), 2);
-    assert!(fcx.get(sema.body_map(), expression).is_none());
+    assert!(fcx.get(expression).is_none());
     drop(sema);
     let diags = sink.into_diags();
     assert_eq!(diags.len(), 2, "{diags:?}");
@@ -377,11 +380,12 @@ fn statement_root_removes_early_error_before_direct_reanalysis() {
 fn successful_binop_result_stays_memoized() {
     for limit in [64, 0] {
         let (uir, mut pool, _root, shared) = shared_binop_dag(InstTag::Add, 1, 2);
-        let mut fcx = test_func_ctx(&uir, &mut pool);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
         let scope = Scope::new(fcx.next_scope());
         let mut sink = DiagSink::new();
         let mut context = ryo_core::compilation::CompilationContext::new();
-        let mut sema = Sema::new(
+        let mut sema = SemaPreparation::new(
             &uir,
             &mut pool,
             &mut sink,
@@ -407,7 +411,7 @@ fn successful_binop_result_stays_memoized() {
                 SemaExprContext::root(),
             );
             assert_eq!(first, second, "limit {limit}");
-            assert!(fcx.get(sema.body_map(), shared).is_some(), "limit {limit}");
+            assert!(fcx.get(shared).is_some(), "limit {limit}");
             first
         });
         assert_eq!(sema.sink.error_count(), 0, "limit {limit}");
@@ -1538,11 +1542,12 @@ fn uppercase_method_receiver_precedes_arguments_at_every_depth_limit() {
 #[test]
 fn variant_state_pool_reuses_body_storage_across_walks() {
     let (uir, mut pool, root, _shared) = shared_binop_dag(InstTag::Add, 1, 2);
-    let mut fcx = test_func_ctx(&uir, &mut pool);
+    let map = uir.compute_body_map().unwrap();
+    let mut fcx = test_func_ctx(&uir, &map, &mut pool);
     let scope = Scope::new(fcx.next_scope());
     let mut sink = DiagSink::new();
     let mut context = ryo_core::compilation::CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,

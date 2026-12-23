@@ -1003,9 +1003,9 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 **Files:** ryo-core/src/uir.rs, ryo-core/src/types.rs, ryo-frontend/src/sema/mod.rs, ryo-frontend/src/sema/declaration.rs, ryo-frontend/src/sema/preparation.rs
 
-**Summary:** Declaration units own per-function Sema signatures, lifecycle, optional inference state, and TIR by DeclId, and PreparedSema enforces registration/nominal/signature preparation before body analysis and driven analysis before publication. Compilation still operates on a whole-program UIR arena and holds exclusive mutable access to InternPool inside Sema expression checking. Those remaining global structures prevent per-module or per-function parallel analysis and fine-grained incremental invalidation.
+**Summary:** Declaration units own per-function Sema names, spans, signatures with parameter modes, lifecycle, optional inference state, and TIR by DeclId. SemaPreparation and PreparedSema own whole UIR and its validated body map. Body Sema has only a restricted type-expression view, while identity-bound UirBody views supply checked instruction reads and FuncCtx owns recovered call-argument facts. Compilation still holds exclusive mutable access to InternPool inside Sema expression checking. The shared mutable pool prevents per-module or per-function parallel analysis and fine-grained incremental invalidation. The physical whole-program arena can also require partitioning to meet module and incremental contracts.
 
-**Resolution:** Introduce deeper read-mostly body contexts and pool boundaries, partition UIR compilation inputs using borrowed views or physical per-declaration arenas as the incremental contract requires, and add local type-query caches or concurrent interning. Introduce per-body TIR/Flow bundles where they clarify those boundaries. Parallel execution is a later consumer, not a migration requirement.
+**Resolution:** Introduce deeper read-mostly body contexts and pool boundaries. Add physical per-declaration or per-module UIR partitions only where incremental contracts require them. Add local type-query caches or concurrent interning when their contracts are defined. Introduce per-body TIR/Flow bundles where they clarify those boundaries. Parallel execution is a later consumer, not a migration requirement.
 
 ---
 

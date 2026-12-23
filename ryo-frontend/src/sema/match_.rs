@@ -149,7 +149,7 @@ fn analyze_match_impl(
     catch: bool,
     context: SemaExprContext,
 ) -> TirRef {
-    let uir = sema.uir;
+    let uir = fcx.uir();
     let scrutinee_ref = if catch {
         uir.catch_view(r).scrutinee
     } else {
@@ -181,7 +181,7 @@ pub(crate) fn analyze_scrutinee(
     scrutinee: InstRef,
     context: SemaExprContext,
 ) -> (TirRef, bool) {
-    let inst = sema.uir.inst(scrutinee);
+    let inst = fcx.uir().inst(scrutinee);
     if inst.tag == InstTag::Borrow {
         let inner = match inst.data {
             InstData::Borrow(inner) => inner,
@@ -197,13 +197,14 @@ pub(crate) fn analyze_scrutinee(
         // Field projections of a borrowed parameter are also borrowed (E0133).
         InstData::FieldAccess { .. } => {
             let mut root = scrutinee;
-            while let InstData::FieldAccess { object, .. } = sema.uir.inst(root).data {
+            while let InstData::FieldAccess { object, .. } = fcx.uir().inst(root).data {
                 root = object;
             }
-            matches!(sema.uir.inst(root).data, InstData::Var(name) if scope.lookup_borrowed(name))
+            matches!(fcx.uir().inst(root).data, InstData::Var(name) if scope.lookup_borrowed(name))
         }
         InstData::ErrorConstruct { .. } => {
-            let (name, family_root, family_member, view) = sema.uir.error_construct_view(scrutinee);
+            let (name, family_root, family_member, view) =
+                fcx.uir().error_construct_view(scrutinee);
             matches!((family_root, family_member), (None, None))
                 && !view.form.positional
                 && !view.form.named_parens
@@ -395,7 +396,7 @@ fn type_and_emit_match(
             arm,
             matches!(
                 uir_arm.body,
-                UirArmBodyView::Expr(body_ref) if sema.uir.is_direct_catch_match(body_ref)
+                UirArmBodyView::Expr(body_ref) if fcx.uir().is_direct_catch_match(body_ref)
             ),
             analysis.scrutinee_borrowed,
             mode,

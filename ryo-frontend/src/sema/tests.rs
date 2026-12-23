@@ -1,3 +1,4 @@
+use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use crate::grammar::{ParseState, program_parser};
@@ -250,7 +251,12 @@ fn binding_ids_continue_after_builder_params() {
         sp(),
     )];
     let builder = TirBuilder::new(function, params, pool.void(), sp());
-    let mut fcx = FuncCtx::new(DeclId::NONE, 0, builder, 0);
+    let mut uir = ryo_core::uir::UirBuilder::new();
+    uir.add_function(function, vec![], None, &[], sp());
+    let uir = uir.finish();
+    let map = uir.compute_body_map().unwrap();
+    let body = map.body(&uir, 0).unwrap();
+    let mut fcx = FuncCtx::new(DeclId::NONE, body, builder);
 
     assert_eq!(fcx.next_binding(), BindingId::from_index(1));
 }
@@ -715,7 +721,7 @@ fn mutual_recursion_does_not_trigger_cycle() {
 /// source code.
 #[test]
 fn require_decl_reports_cycle_when_in_progress() {
-    // Build a minimal valid UIR with one function so Sema::new
+    // Build a minimal valid UIR with one function so SemaPreparation::new
     // is happy.
     let mut pool = InternPool::new();
     let mut sink = DiagSink::new();
@@ -729,7 +735,7 @@ fn require_decl_reports_cycle_when_in_progress() {
     let uir = b.finish().with_layout_context(&pool);
 
     let mut context = CompilationContext::new();
-    let mut sema = Sema::new(
+    let mut sema = SemaPreparation::new(
         &uir,
         &mut pool,
         &mut sink,
@@ -1796,22 +1802,22 @@ fn sema_inst_maps_use_body_local_slots() {
     let map = uir.compute_body_map().unwrap();
 
     for body_index in 0..uir.func_bodies.len() {
-        let body = &uir.func_bodies[body_index];
+        let metadata = &uir.func_bodies[body_index];
         let return_type = if body_index == 0 {
             pool.int()
         } else {
             pool.void()
         };
+        let body = map.body(&uir, body_index).unwrap();
         let fcx = FuncCtx::new(
             DeclId::NONE,
-            body_index as u32,
-            TirBuilder::new(body.name, vec![], return_type, body.span),
-            map.instructions(body_index).len(),
+            body,
+            TirBuilder::new(metadata.name, vec![], return_type, metadata.span),
         );
         assert_eq!(fcx.inst_map.len(), map.instructions(body_index).len());
         assert_ne!(fcx.inst_map.len(), uir.instructions.len());
         for (local, &inst) in map.instructions(body_index).iter().enumerate() {
-            assert_eq!(fcx.map_slot(&map, inst), local);
+            assert_eq!(fcx.map_slot(inst), local);
         }
     }
 }
@@ -1851,7 +1857,7 @@ fn invalid_body_map_blocks_declaration_registration() {
     builder.add_function(main, vec![], None, &[ret], Span::EMPTY);
     let valid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &valid,
         &mut pool,
         &mut sink,
@@ -1913,7 +1919,7 @@ fn invalid_type_expr_blocks_declaration_registration() {
     builder.add_function(main, vec![], None, &[], Span::EMPTY);
     let valid = builder.finish().with_layout_context(&pool);
     let mut sink = DiagSink::new();
-    let sema = Sema::new(
+    let sema = SemaPreparation::new(
         &valid,
         &mut pool,
         &mut sink,

@@ -32,8 +32,8 @@ impl StructState {
         self.targets.insert(node, target);
     }
 
-    fn target(&self, sema: &Sema<'_>, node: InstRef) -> Option<TypeId> {
-        let target = match sema.uir.struct_lit_view(node).name {
+    fn target(&self, sema: &Sema<'_>, fcx: &FuncCtx, node: InstRef) -> Option<TypeId> {
+        let target = match fcx.uir().struct_lit_view(node).name {
             Some(name) => sema.struct_types.get(&name).copied(),
             None => self.targets.get(&node).copied(),
         }?;
@@ -44,9 +44,15 @@ impl StructState {
         .then_some(target)
     }
 
-    fn field_target(&self, sema: &Sema<'_>, node: InstRef, index: usize) -> Option<TypeId> {
-        let target = self.target(sema, node)?;
-        let view = sema.uir.struct_lit_view(node);
+    fn field_target(
+        &self,
+        sema: &Sema<'_>,
+        fcx: &FuncCtx,
+        node: InstRef,
+        index: usize,
+    ) -> Option<TypeId> {
+        let target = self.target(sema, fcx, node)?;
+        let view = fcx.uir().struct_lit_view(node);
         let (name, _) = view.fields().nth(index)?;
         match sema.pool.kind(target) {
             TypeKind::Struct => sema.pool.struct_field(target, name).map(|field| field.ty),
@@ -68,14 +74,15 @@ impl StructState {
         &mut self,
         tasks: &mut ChainSpine<Task>,
         sema: &Sema<'_>,
+        fcx: &FuncCtx,
         node: InstRef,
         scope_id: ScopeId,
         mode: NeverMode,
     ) -> bool {
-        if sema.uir.inst(node).tag != InstTag::StructLit {
+        if fcx.uir().inst(node).tag != InstTag::StructLit {
             return false;
         }
-        let view = sema.uir.struct_lit_view(node);
+        let view = fcx.uir().struct_lit_view(node);
         if let Some(name) = view.name
             && sema
                 .struct_types
@@ -93,18 +100,19 @@ impl StructState {
         &mut self,
         tasks: &mut ChainSpine<Task>,
         sema: &mut Sema<'_>,
+        fcx: &FuncCtx,
         node: InstRef,
         index: usize,
         scope_id: ScopeId,
     ) {
-        let view = sema.uir.struct_lit_view(node);
+        let view = fcx.uir().struct_lit_view(node);
         let Some((name, child)) = view.fields().nth(index) else {
             return;
         };
-        let target = self.target(sema, node);
+        let target = self.target(sema, fcx, node);
         let field = target.and_then(|target| sema.pool.struct_field(target, name));
         let duplicate = view.fields().take(index).any(|(prior, _)| prior == name);
-        let span = sema.uir.span(child);
+        let span = fcx.uir().span(child);
         if view.name.is_some() && field.is_none() {
             let sty = target.expect("named struct target");
             let sview = sema.pool.struct_view(sty);
@@ -128,8 +136,8 @@ impl StructState {
                 ),
             ));
         }
-        if sema.uir.inst(child).tag == InstTag::StructLit
-            && let Some(target) = self.field_target(sema, node, index)
+        if fcx.uir().inst(child).tag == InstTag::StructLit
+            && let Some(target) = self.field_target(sema, fcx, node, index)
         {
             self.targets.insert(child, target);
         }
@@ -147,11 +155,11 @@ impl StructState {
         node: InstRef,
         index: usize,
     ) {
-        let view = sema.uir.struct_lit_view(node);
+        let view = fcx.uir().struct_lit_view(node);
         let Some((name, child)) = view.fields().nth(index) else {
             return;
         };
-        let target = self.target(sema, node);
+        let target = self.target(sema, fcx, node);
         let field = target.and_then(|target| sema.pool.struct_field(target, name));
         if view.name.is_some()
             && (field.is_none() || view.fields().take(index).any(|(n, _)| n == name))
@@ -166,7 +174,7 @@ impl StructState {
             && !sema.pool.compatible(value_ty, field.ty)
         {
             sema.sink.emit(Diag::error(
-                sema.uir.span(child),
+                fcx.uir().span(child),
                 DiagCode::TypeMismatch,
                 format!(
                     "field '{}': expected '{}', found '{}'",
@@ -181,7 +189,7 @@ impl StructState {
             && sema.pool.is_view(value_ty)
         {
             sema.sink.emit(Diag::error(
-                sema.uir.span(child),
+                fcx.uir().span(child),
                 DiagCode::ViewFieldType,
                 format!(
                     "struct fields must be owned values; '{}' is a projection (Rule 6)",
@@ -204,7 +212,7 @@ impl StructState {
             fcx,
             scope,
             node,
-            sema.uir.span(node),
+            fcx.uir().span(node),
             self.targets.remove(&node),
             context,
             self.diagnosed.remove(&node),

@@ -11,7 +11,7 @@ pub use super::wires::var_decl_extra::VarDeclView;
 pub use super::wires::variant_extra::{EnumLitView, VariantArgsView};
 pub use super::wires::while_loop_extra::WhileLoopView;
 use super::{
-    InstData, InstRef, InstTag, StringId, Uir, assign_or_decl_extra, call_extra,
+    InstData, InstRef, InstTag, StringId, Uir, UirBody, assign_or_decl_extra, call_extra,
     compound_assign_extra, compound_field_assign_extra, field_assign_extra, for_range_extra,
     if_stmt_extra, method_call_extra, struct_lit_extra, var_decl_extra, variant_extra,
     while_loop_extra,
@@ -157,5 +157,80 @@ impl Uir {
             _ => unreachable!("IfStmt must carry InstData::Extra"),
         };
         if_stmt_extra::decode(&self.extra[range.as_range()])
+    }
+}
+
+impl<'a> UirBody<'a> {
+    pub fn call_view(&self, r: InstRef) -> CallView<'a> {
+        self.slot(r);
+        self.as_uir().call_view(r)
+    }
+
+    pub fn var_decl_view(&self, r: InstRef) -> VarDeclView {
+        self.slot(r);
+        self.as_uir().var_decl_view(r)
+    }
+
+    pub fn assign_or_decl_view(&self, r: InstRef) -> AssignOrDeclView {
+        self.slot(r);
+        self.as_uir().assign_or_decl_view(r)
+    }
+
+    pub fn compound_assign_view(&self, r: InstRef) -> CompoundAssignView {
+        self.slot(r);
+        self.as_uir().compound_assign_view(r)
+    }
+
+    pub fn field_assign_view(&self, r: InstRef) -> FieldAssignView {
+        self.slot(r);
+        self.as_uir().field_assign_view(r)
+    }
+
+    pub fn compound_field_assign_view(&self, r: InstRef) -> CompoundFieldAssignView {
+        self.slot(r);
+        self.as_uir().compound_field_assign_view(r)
+    }
+
+    pub fn while_loop_view(&self, r: InstRef) -> WhileLoopView<'a> {
+        self.slot(r);
+        self.as_uir().while_loop_view(r)
+    }
+
+    pub fn for_range_view(&self, r: InstRef) -> ForRangeView<'a> {
+        self.slot(r);
+        self.as_uir().for_range_view(r)
+    }
+
+    pub fn method_call_view(&self, r: InstRef) -> MethodCallView<'a> {
+        self.slot(r);
+        self.as_uir().method_call_view(r)
+    }
+
+    pub fn struct_lit_view(&self, r: InstRef) -> StructLitView<'a> {
+        self.slot(r);
+        self.as_uir().struct_lit_view(r)
+    }
+
+    pub fn enum_lit_view(&self, r: InstRef) -> EnumLitView<'a> {
+        self.slot(r);
+        self.as_uir().enum_lit_view(r)
+    }
+
+    pub fn error_construct_view(
+        &self,
+        r: InstRef,
+    ) -> (
+        StringId,
+        Option<StringId>,
+        Option<StringId>,
+        VariantArgsView<'a>,
+    ) {
+        self.slot(r);
+        self.as_uir().error_construct_view(r)
+    }
+
+    pub fn if_stmt_view(&self, r: InstRef) -> IfStmtView<'a> {
+        self.slot(r);
+        self.as_uir().if_stmt_view(r)
     }
 }

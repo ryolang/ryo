@@ -1,4 +1,4 @@
-use super::{Scope, Sema};
+use super::{FuncCtx, Scope, Sema};
 use ryo_core::diag::{Diag, DiagCode, ParseDiag};
 use ryo_core::extra::enum_lit_extra;
 use ryo_core::types::{StringId, TypeId, VariantKind};
@@ -38,8 +38,13 @@ pub(crate) enum Candidate {
     Recovery { analyze_args: bool },
 }
 
-pub(crate) fn resolve_variant(sema: &mut Sema<'_>, scope: &Scope, node: InstRef) -> Candidate {
-    let view = sema.uir.enum_lit_view(node);
+pub(crate) fn resolve_variant(
+    sema: &mut Sema<'_>,
+    fcx: &mut FuncCtx,
+    scope: &Scope,
+    node: InstRef,
+) -> Candidate {
+    let view = fcx.uir().enum_lit_view(node);
     if let Some(&ty) = sema.enum_types.get(&view.enum_name) {
         if view.form.positional && scope.lookup_full(view.enum_name).is_some() {
             if view.form.named_parens {
@@ -111,7 +116,7 @@ pub(crate) fn resolve_variant(sema: &mut Sema<'_>, scope: &Scope, node: InstRef)
                     String::new()
                 };
                 sema.sink.emit(Diag::error(
-                    sema.uir.span(value),
+                    fcx.uir().span(value),
                     DiagCode::UnknownField,
                     format!(
                         "variant '{}' of enum '{}' has no field '{}'{}",
@@ -149,7 +154,7 @@ pub(crate) fn resolve_variant(sema: &mut Sema<'_>, scope: &Scope, node: InstRef)
             form,
             view.fields().collect(),
             true,
-            sema.uir.span(node),
+            fcx.uir().span(node),
         );
     }
 
@@ -176,8 +181,13 @@ pub(crate) fn resolve_variant(sema: &mut Sema<'_>, scope: &Scope, node: InstRef)
     Candidate::Recovery { analyze_args: true }
 }
 
-pub(crate) fn resolve_error(sema: &mut Sema<'_>, scope: &Scope, node: InstRef) -> Candidate {
-    let (name, family_root, family_member, view) = sema.uir.error_construct_view(node);
+pub(crate) fn resolve_error(
+    sema: &mut Sema<'_>,
+    fcx: &mut FuncCtx,
+    scope: &Scope,
+    node: InstRef,
+) -> Candidate {
+    let (name, family_root, family_member, view) = fcx.uir().error_construct_view(node);
     if view.form.mixed_fields {
         return Candidate::Recovery { analyze_args: true };
     }
@@ -239,7 +249,7 @@ pub(crate) fn resolve_error(sema: &mut Sema<'_>, scope: &Scope, node: InstRef) -
 
     if family_root.is_none() && view.form.positional {
         for (_, value) in view.fields() {
-            sema.call_arg_refs[value.index()] = true;
+            fcx.mark_call_arg(value);
         }
         return Candidate::Call;
     }
@@ -402,8 +412,12 @@ pub(crate) fn resolve_optional_match_error_path(
     Some(Err(()))
 }
 
-pub(crate) fn unqualified_call_candidate_name(sema: &Sema<'_>, node: InstRef) -> Option<StringId> {
-    let (name, family_root, family_member, view) = sema.uir.error_construct_view(node);
+pub(crate) fn unqualified_call_candidate_name(
+    sema: &Sema<'_>,
+    uir: &ryo_core::uir::UirBody<'_>,
+    node: InstRef,
+) -> Option<StringId> {
+    let (name, family_root, family_member, view) = uir.error_construct_view(node);
     if family_root.is_some()
         || family_member.is_some()
         || !view.form.positional

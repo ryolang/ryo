@@ -184,8 +184,8 @@ enum Task {
     Exit(InstRef, ScopeId, NeverMode),
 }
 
-fn is_chain(sema: &Sema<'_>, node: InstRef) -> bool {
-    is_generic_expr_tag(sema.uir.inst(node).tag)
+fn is_chain(fcx: &FuncCtx, node: InstRef) -> bool {
+    is_generic_expr_tag(fcx.uir().inst(node).tag)
 }
 
 enum MachineRoot {
@@ -298,16 +298,16 @@ fn analyze_machine_inner(
         match task {
             Task::Enter(node, scope_id, mode) => {
                 let scope = match_state.scopes.get(scope_id);
-                if fcx.get(sema.body_map(), node).is_some() {
+                if fcx.get(node).is_some() {
                     let value = analyze_expr_with(sema, fcx, scope, node, mode, context.child());
                     analyzed.insert(node, value);
-                    consts.insert(node, const_eval_int(sema.uir, node));
+                    consts.insert(node, const_eval_int(&fcx.uir(), node));
                     continue;
                 }
-                let inst = sema.uir.inst(node);
+                let inst = fcx.uir().inst(node);
                 if inst.tag == InstTag::Call {
-                    let view = sema.uir.call_view(node);
-                    let plan = prepare_call(sema, &view, sema.uir.span(node));
+                    let view = fcx.uir().call_view(node);
+                    let plan = prepare_call(sema, &view, fcx.uir().span(node));
                     tasks.push(Task::Exit(node, scope_id, mode));
                     for index in (0..view.args.len()).rev() {
                         tasks.push(Task::CallArg(node, index, scope_id));
@@ -316,14 +316,14 @@ fn analyze_machine_inner(
                     continue;
                 }
                 if inst.tag == InstTag::MethodCall {
-                    let view = sema.uir.method_call_view(node);
+                    let view = fcx.uir().method_call_view(node);
                     if let Some(recovery) = super::methods::lowercase_enum_method_receiver_recovery(
                         sema,
                         fcx,
                         scope,
                         view.receiver,
                         view.name,
-                        sema.uir.span(node),
+                        fcx.uir().span(node),
                     ) {
                         tasks.push(Task::Exit(node, scope_id, mode));
                         for arg in view.args.iter().rev() {
@@ -336,8 +336,8 @@ fn analyze_machine_inner(
                 if matches!(inst.tag, InstTag::Match | InstTag::Catch) {
                     tasks.push(Task::Exit(node, scope_id, mode));
                     tasks.push(Task::AfterScrutinee(node, scope_id));
-                    let scrutinee = match_scrutinee(sema, node);
-                    let entered = match sema.uir.inst(scrutinee).data {
+                    let scrutinee = match_scrutinee(fcx, node);
+                    let entered = match fcx.uir().inst(scrutinee).data {
                         InstData::Borrow(inner) => inner,
                         _ => scrutinee,
                     };
@@ -354,18 +354,20 @@ fn analyze_machine_inner(
                     tasks.push(Task::Enter(base, scope_id, NeverMode::Reject));
                     continue;
                 }
-                if struct_state.enter(&mut tasks, sema, node, scope_id, mode) {
+                if struct_state.enter(&mut tasks, sema, fcx, node, scope_id, mode) {
                     continue;
                 }
-                if !composite_has_leaf_recovery(sema, scope, node)
+                if !composite_has_leaf_recovery(sema, fcx, scope, node)
                     && variant_state.enter(
                         &mut tasks, sema, fcx, &mut calls, scope, node, scope_id, mode,
                     )
                 {
                     continue;
                 }
-                if is_composite_tag(inst.tag) && !composite_has_leaf_recovery(sema, scope, node) {
-                    let children = composite_children(sema, node);
+                if is_composite_tag(inst.tag)
+                    && !composite_has_leaf_recovery(sema, fcx, scope, node)
+                {
+                    let children = composite_children(fcx, node);
                     tasks.push(Task::Exit(node, scope_id, mode));
                     for child in children.into_iter().rev() {
                         tasks.push(Task::Enter(child, scope_id, NeverMode::Reject));
@@ -376,7 +378,7 @@ fn analyze_machine_inner(
                     InstData::BinOp { lhs, .. } if is_chain_binop_tag(inst.tag) => {
                         tasks.push(Task::Exit(node, scope_id, mode));
                         tasks.push(Task::AfterLhs(node, scope_id));
-                        if is_chain(sema, lhs) && fcx.get(sema.body_map(), lhs).is_none() {
+                        if is_chain(fcx, lhs) && fcx.get(lhs).is_none() {
                             tasks.push(Task::Enter(lhs, scope_id, NeverMode::Reject));
                         } else {
                             analyzed.insert(
@@ -390,12 +392,12 @@ fn analyze_machine_inner(
                                     context.child(),
                                 ),
                             );
-                            consts.insert(lhs, const_eval_int(sema.uir, lhs));
+                            consts.insert(lhs, const_eval_int(&fcx.uir(), lhs));
                         }
                     }
                     InstData::UnOp(operand) if matches!(inst.tag, InstTag::Neg | InstTag::Not) => {
                         tasks.push(Task::Exit(node, scope_id, mode));
-                        if is_chain(sema, operand) && fcx.get(sema.body_map(), operand).is_none() {
+                        if is_chain(fcx, operand) && fcx.get(operand).is_none() {
                             tasks.push(Task::Enter(operand, scope_id, NeverMode::Reject));
                         } else {
                             analyzed.insert(
@@ -409,7 +411,7 @@ fn analyze_machine_inner(
                                     context.child(),
                                 ),
                             );
-                            consts.insert(operand, const_eval_int(sema.uir, operand));
+                            consts.insert(operand, const_eval_int(&fcx.uir(), operand));
                         }
                     }
                     _ if is_composite_tag(inst.tag) => {
@@ -424,18 +426,18 @@ fn analyze_machine_inner(
                             },
                         );
                         analyzed.insert(node, value);
-                        consts.insert(node, const_eval_int(sema.uir, node));
+                        consts.insert(node, const_eval_int(&fcx.uir(), node));
                     }
                     _ => {
                         let value =
                             analyze_expr_with(sema, fcx, scope, node, mode, context.child());
                         analyzed.insert(node, value);
-                        consts.insert(node, const_eval_int(sema.uir, node));
+                        consts.insert(node, const_eval_int(&fcx.uir(), node));
                     }
                 }
             }
             Task::StructField(node, index, scope_id) => {
-                struct_state.before_field(&mut tasks, sema, node, index, scope_id);
+                struct_state.before_field(&mut tasks, sema, fcx, node, index, scope_id);
             }
             Task::AfterStructField(node, index, _scope_id) => {
                 struct_state.after_field(sema, fcx, &analyzed, node, index);
@@ -448,10 +450,10 @@ fn analyze_machine_inner(
             }
             Task::CallArg(node, index, scope_id) => {
                 let scope = match_state.scopes.get(scope_id);
-                let arg = match sema.uir.inst(node).tag {
-                    InstTag::Call => sema.uir.call_view(node).args.at(index),
+                let arg = match fcx.uir().inst(node).tag {
+                    InstTag::Call => fcx.uir().call_view(node).args.at(index),
                     InstTag::ErrorConstruct => {
-                        sema.uir
+                        fcx.uir()
                             .error_construct_view(node)
                             .3
                             .fields()
@@ -466,11 +468,11 @@ fn analyze_machine_inner(
                     .and_then(|types| types.get(index))
                     .copied();
                 if let Some(target) = target
-                    && sema.uir.inst(arg).tag == InstTag::StructLit
+                    && fcx.uir().inst(arg).tag == InstTag::StructLit
                 {
                     struct_state.expect(arg, target);
                     tasks.push(Task::Enter(arg, scope_id, NeverMode::Reject));
-                } else if is_chain(sema, arg) && fcx.get(sema.body_map(), arg).is_none() {
+                } else if is_chain(fcx, arg) && fcx.get(arg).is_none() {
                     tasks.push(Task::Enter(arg, scope_id, NeverMode::Reject));
                 } else {
                     let value = analyze_expr_with(
@@ -482,11 +484,11 @@ fn analyze_machine_inner(
                         context.child(),
                     );
                     analyzed.insert(arg, value);
-                    consts.insert(arg, const_eval_int(sema.uir, arg));
+                    consts.insert(arg, const_eval_int(&fcx.uir(), arg));
                 }
             }
             Task::AfterBase(node, scope_id) => {
-                let inst = sema.uir.inst(node);
+                let inst = fcx.uir().inst(node);
                 let base = match inst.data {
                     InstData::Slice { base, .. } | InstData::BinOp { lhs: base, .. } => base,
                     _ => unreachable!(),
@@ -519,10 +521,10 @@ fn analyze_machine_inner(
             }
             Task::AfterLhs(node, scope_id) => {
                 let scope = match_state.scopes.get(scope_id);
-                let InstData::BinOp { rhs, .. } = sema.uir.inst(node).data else {
+                let InstData::BinOp { rhs, .. } = fcx.uir().inst(node).data else {
                     unreachable!("chain tag must carry InstData::BinOp");
                 };
-                if is_chain(sema, rhs) && fcx.get(sema.body_map(), rhs).is_none() {
+                if is_chain(fcx, rhs) && fcx.get(rhs).is_none() {
                     tasks.push(Task::Enter(rhs, scope_id, NeverMode::Reject));
                 } else {
                     analyzed.insert(
@@ -536,7 +538,7 @@ fn analyze_machine_inner(
                             context.child(),
                         ),
                     );
-                    consts.insert(rhs, const_eval_int(sema.uir, rhs));
+                    consts.insert(rhs, const_eval_int(&fcx.uir(), rhs));
                 }
             }
             Task::AfterScrutinee(node, scope_id) => {
@@ -555,17 +557,10 @@ fn analyze_machine_inner(
                 match_state.finish_stmt(&mut tasks, sema, fcx, &analyzed, state, context);
             }
             Task::StmtTarget(state) => {
-                match_state.finish_target(
-                    &mut tasks,
-                    sema,
-                    fcx,
-                    &mut struct_state,
-                    &analyzed,
-                    state,
-                );
+                match_state.finish_target(&mut tasks, fcx, &mut struct_state, &analyzed, state);
             }
             Task::ForStart(state) => {
-                match_state.for_start(&mut tasks, sema, &analyzed, state);
+                match_state.for_start(&mut tasks, fcx, &analyzed, state);
             }
             Task::StmtBody(state) => {
                 match_state.finish_body(&mut tasks, sema, fcx, &mut block_results, state);
@@ -592,11 +587,11 @@ fn analyze_machine_inner(
             }
             Task::Exit(node, scope_id, mode) => {
                 let scope = match_state.scopes.get(scope_id);
-                let inst = sema.uir.inst(node);
+                let inst = fcx.uir().inst(node);
                 if let Some(recovery) = method_recoveries.remove(&node) {
                     analyzed.insert(node, recovery);
                     consts.insert(node, ConstInt::NotConst);
-                    fcx.set(sema.body_map(), node, recovery);
+                    fcx.set(node, recovery);
                     continue;
                 }
                 if matches!(inst.tag, InstTag::Match | InstTag::Catch) {
@@ -608,19 +603,26 @@ fn analyze_machine_inner(
                     };
                     analyzed.insert(node, next);
                     consts.insert(node, ConstInt::NotConst);
-                    fcx.set(sema.body_map(), node, next);
+                    fcx.set(node, next);
                     continue;
                 }
                 if inst.tag == InstTag::Call {
-                    let view = sema.uir.call_view(node);
+                    let view = fcx.uir().call_view(node);
                     let arg_tirs = view
                         .args
                         .iter()
                         .map(|arg| analyzed[&arg])
                         .collect::<Vec<_>>();
                     let plan = calls.remove(&node).expect("call prepared first");
-                    let next =
-                        finish_call(sema, fcx, scope, &view, sema.uir.span(node), plan, arg_tirs);
+                    let next = finish_call(
+                        sema,
+                        fcx,
+                        scope,
+                        &view,
+                        fcx.uir().span(node),
+                        plan,
+                        arg_tirs,
+                    );
                     let next = if Some(node) == expression_root || mode == NeverMode::Allow {
                         next
                     } else {
@@ -628,7 +630,7 @@ fn analyze_machine_inner(
                     };
                     analyzed.insert(node, next);
                     consts.insert(node, ConstInt::NotConst);
-                    fcx.set(sema.body_map(), node, next);
+                    fcx.set(node, next);
                     continue;
                 }
                 match inst.data {
@@ -643,11 +645,11 @@ fn analyze_machine_inner(
                             consts[&lhs],
                             r2,
                             consts[&rhs],
-                            sema.uir.span(node),
+                            fcx.uir().span(node),
                         );
                         analyzed.insert(node, next);
                         consts.insert(node, node_const);
-                        fcx.set(sema.body_map(), node, next);
+                        fcx.set(node, next);
                     }
                     InstData::UnOp(operand) if matches!(inst.tag, InstTag::Neg | InstTag::Not) => {
                         let (next, node_const) = analyze_unary_link(
@@ -658,13 +660,13 @@ fn analyze_machine_inner(
                                 tag: inst.tag,
                                 operand,
                                 operand_const: consts[&operand],
-                                span: sema.uir.span(node),
+                                span: fcx.uir().span(node),
                                 context,
                             },
                         );
                         analyzed.insert(node, next);
                         consts.insert(node, node_const);
-                        fcx.set(sema.body_map(), node, next);
+                        fcx.set(node, next);
                     }
                     _ if is_composite_tag(inst.tag) => {
                         let leaf_context = SemaExprContext {
@@ -692,8 +694,8 @@ fn analyze_machine_inner(
                             reject_never(sema, fcx, node, next)
                         };
                         analyzed.insert(node, next);
-                        consts.insert(node, const_eval_int(sema.uir, node));
-                        fcx.set(sema.body_map(), node, next);
+                        consts.insert(node, const_eval_int(&fcx.uir(), node));
+                        fcx.set(node, next);
                     }
                     _ => unreachable!("only scheduled nodes have exit tasks"),
                 }
@@ -723,11 +725,11 @@ fn is_composite_tag(tag: InstTag) -> bool {
     )
 }
 
-fn composite_children(sema: &Sema<'_>, node: InstRef) -> Vec<InstRef> {
-    let inst = sema.uir.inst(node);
+fn composite_children(fcx: &FuncCtx, node: InstRef) -> Vec<InstRef> {
+    let inst = fcx.uir().inst(node);
     match inst.tag {
         InstTag::MethodCall => {
-            let view = sema.uir.method_call_view(node);
+            let view = fcx.uir().method_call_view(node);
             std::iter::once(view.receiver)
                 .chain(view.args.iter())
                 .collect()
@@ -750,20 +752,20 @@ fn composite_children(sema: &Sema<'_>, node: InstRef) -> Vec<InstRef> {
             };
             vec![inner]
         }
-        InstTag::StructLit => sema
-            .uir
+        InstTag::StructLit => fcx
+            .uir()
             .struct_lit_view(node)
             .fields()
             .map(|(_, value)| value)
             .collect(),
-        InstTag::EnumLit => sema
-            .uir
+        InstTag::EnumLit => fcx
+            .uir()
             .enum_lit_view(node)
             .fields()
             .map(|(_, value)| value)
             .collect(),
-        InstTag::ErrorConstruct => sema
-            .uir
+        InstTag::ErrorConstruct => fcx
+            .uir()
             .error_construct_view(node)
             .3
             .fields()
@@ -785,11 +787,16 @@ fn composite_children(sema: &Sema<'_>, node: InstRef) -> Vec<InstRef> {
     }
 }
 
-fn field_access_has_type_recovery(sema: &Sema<'_>, scope: &Scope, node: InstRef) -> bool {
-    let InstData::FieldAccess { object, .. } = sema.uir.inst(node).data else {
+fn field_access_has_type_recovery(
+    sema: &Sema<'_>,
+    fcx: &FuncCtx,
+    scope: &Scope,
+    node: InstRef,
+) -> bool {
+    let InstData::FieldAccess { object, .. } = fcx.uir().inst(node).data else {
         return false;
     };
-    let InstData::Var(name) = sema.uir.inst(object).data else {
+    let InstData::Var(name) = fcx.uir().inst(object).data else {
         return false;
     };
     scope.lookup(name).is_none()
@@ -798,13 +805,18 @@ fn field_access_has_type_recovery(sema: &Sema<'_>, scope: &Scope, node: InstRef)
             || sema.error_families.contains_key(&name))
 }
 
-fn composite_has_leaf_recovery(sema: &Sema<'_>, scope: &Scope, node: InstRef) -> bool {
-    let tag = sema.uir.inst(node).tag;
-    if tag == InstTag::FieldAccess && field_access_has_type_recovery(sema, scope, node) {
+fn composite_has_leaf_recovery(
+    sema: &Sema<'_>,
+    fcx: &FuncCtx,
+    scope: &Scope,
+    node: InstRef,
+) -> bool {
+    let tag = fcx.uir().inst(node).tag;
+    if tag == InstTag::FieldAccess && field_access_has_type_recovery(sema, fcx, scope, node) {
         return true;
     }
     if tag == InstTag::StructLit {
-        let view = sema.uir.struct_lit_view(node);
+        let view = fcx.uir().struct_lit_view(node);
         if let Some(name) = view.name {
             return sema
                 .struct_types

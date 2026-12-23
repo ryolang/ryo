@@ -17,12 +17,15 @@ pub(super) enum DeclState {
 #[derive(Clone)]
 pub(super) struct FunctionSig {
     pub(super) params: Vec<TypeId>,
+    pub(super) param_modes: Vec<ryo_core::tir::ParamMode>,
     pub(super) return_type: TypeId,
 }
 
 pub(super) struct DeclarationUnit {
     decl: DeclId,
     body: u32,
+    name: ryo_core::types::StringId,
+    span: ryo_core::uir::Span,
     signature: Option<FunctionSig>,
     state: DeclState,
     inference: Option<InferenceState>,
@@ -35,16 +38,27 @@ pub(super) struct DeclarationUnits {
 }
 
 impl DeclarationUnits {
-    pub(super) fn new(functions: &[DeclId]) -> Result<Self, usize> {
+    pub(super) fn new(
+        functions: &[DeclId],
+        bodies: &[ryo_core::uir::FuncBody],
+    ) -> Result<Self, usize> {
+        assert_eq!(
+            functions.len(),
+            bodies.len(),
+            "declaration IDs and bodies must have the same length"
+        );
         let mut units = Vec::with_capacity(functions.len());
         let mut by_decl = HashMap::with_capacity(functions.len());
         for (index, &decl) in functions.iter().enumerate() {
             if by_decl.insert(decl, index).is_some() {
                 return Err(index);
             }
+            let metadata = &bodies[index];
             units.push(DeclarationUnit {
                 decl,
                 body: u32::try_from(index).expect("UIR body index out of range"),
+                name: metadata.name,
+                span: metadata.span,
                 signature: None,
                 state: DeclState::Unresolved,
                 inference: None,
@@ -93,6 +107,14 @@ impl DeclarationUnit {
 
     pub(super) fn body(&self) -> u32 {
         self.body
+    }
+
+    pub(super) fn name(&self) -> ryo_core::types::StringId {
+        self.name
+    }
+
+    pub(super) fn span(&self) -> ryo_core::uir::Span {
+        self.span
     }
 
     pub(super) fn install_signature(&mut self, signature: FunctionSig) {
@@ -181,9 +203,21 @@ mod tests {
     use ryo_core::types::InternPool;
     use ryo_core::uir::Span;
 
+    fn try_units(ids: &[DeclId]) -> Result<DeclarationUnits, usize> {
+        let mut pool = InternPool::new();
+        let mut builder = ryo_core::uir::UirBuilder::new();
+        for index in 0..ids.len() {
+            let name = pool.intern_str(&format!("f{index}"));
+            builder.add_function(name, vec![], None, &[], Span::EMPTY);
+        }
+        let uir = builder.finish();
+        DeclarationUnits::new(ids, &uir.func_bodies)
+    }
+
     fn signature(pool: &InternPool) -> FunctionSig {
         FunctionSig {
             params: vec![],
+            param_modes: vec![],
             return_type: pool.void(),
         }
     }
@@ -205,7 +239,7 @@ mod tests {
     #[test]
     fn units_are_decl_keyed_and_source_ordered() {
         let ids = [DeclId::synthetic(7), DeclId::synthetic(3)];
-        let units = DeclarationUnits::new(&ids).unwrap();
+        let units = try_units(&ids).unwrap();
         assert_eq!(units.len(), 2);
         assert_eq!(units.get(ids[0]).body(), 0);
         assert_eq!(units.get(ids[1]).body(), 1);
@@ -217,9 +251,27 @@ mod tests {
     }
 
     #[test]
+    fn units_retain_declaration_names_and_spans() {
+        let mut pool = InternPool::new();
+        let first_name = pool.intern_str("first");
+        let second_name = pool.intern_str("second");
+        let mut builder = ryo_core::uir::UirBuilder::new();
+        builder.add_function(first_name, vec![], None, &[], Span::new(10, 20));
+        builder.add_function(second_name, vec![], None, &[], Span::new(30, 40));
+        let uir = builder.finish();
+        let ids = [DeclId::synthetic(7), DeclId::synthetic(3)];
+        let units = DeclarationUnits::new(&ids, &uir.func_bodies).unwrap();
+
+        assert_eq!(units.get(ids[0]).name(), first_name);
+        assert_eq!(units.get(ids[0]).span(), Span::new(10, 20));
+        assert_eq!(units.get(ids[1]).name(), second_name);
+        assert_eq!(units.get(ids[1]).span(), Span::new(30, 40));
+    }
+
+    #[test]
     fn duplicate_decl_ids_are_rejected() {
         let id = DeclId::synthetic(7);
-        assert_eq!(DeclarationUnits::new(&[id, id]).err(), Some(1));
+        assert_eq!(try_units(&[id, id]).err(), Some(1));
     }
 
     #[test]
@@ -228,7 +280,7 @@ mod tests {
         let mut pool = InternPool::new();
         let first_tir = tir(&mut pool, ids[0], "first");
         let second_tir = tir(&mut pool, ids[1], "second");
-        let mut units = DeclarationUnits::new(&ids).unwrap();
+        let mut units = try_units(&ids).unwrap();
 
         resolve(units.get_mut(ids[0]), &pool, first_tir);
         assert_eq!(units.get(ids[0]).state(), DeclState::Resolved);
@@ -251,7 +303,7 @@ mod tests {
         let id = DeclId::synthetic(7);
         let mut pool = InternPool::new();
         let result = tir(&mut pool, id, "main");
-        let mut units = DeclarationUnits::new(&[id]).unwrap();
+        let mut units = try_units(&[id]).unwrap();
         resolve(units.get_mut(id), &pool, result);
         units.get_mut(id).mark_resolved();
     }
@@ -262,7 +314,7 @@ mod tests {
         let mut pool = InternPool::new();
         let first_tir = tir(&mut pool, ids[0], "first");
         let second_tir = tir(&mut pool, ids[1], "second");
-        let mut units = DeclarationUnits::new(&ids).unwrap();
+        let mut units = try_units(&ids).unwrap();
         resolve(units.get_mut(ids[0]), &pool, first_tir);
         resolve(units.get_mut(ids[1]), &pool, second_tir);
 

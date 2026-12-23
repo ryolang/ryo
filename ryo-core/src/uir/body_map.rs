@@ -1,6 +1,6 @@
 use super::{
-    ExtraRange, InstData, InstRef, InstTag, TypeExprId, TypeExprList, TypeFieldList, Uir,
-    UirTypeExprKind, match_extra, var_decl_extra, variant_extra,
+    ExtraList, ExtraRange, FuncBody, Inst, InstData, InstRef, InstTag, Span, TypeExprId,
+    TypeExprList, TypeFieldList, Uir, UirTypeExprKind, match_extra, var_decl_extra, variant_extra,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,19 +125,118 @@ impl std::fmt::Display for BodyMapError {
 
 impl std::error::Error for BodyMapError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyViewError {
+    WrongUir,
+    InvalidBody { body: usize },
+}
+
+impl std::fmt::Display for BodyViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongUir => f.write_str("UIR body map belongs to a different UIR"),
+            Self::InvalidBody { body } => write!(f, "UIR body index {body} is out of range"),
+        }
+    }
+}
+
+impl std::error::Error for BodyViewError {}
+
+#[derive(Debug, Clone)]
 pub struct UirBodyMap {
+    identity: crate::artifact::ArtifactId,
     slots: Vec<Option<BodySlot>>,
     bodies: Vec<Vec<InstRef>>,
 }
 
+impl PartialEq for UirBodyMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.slots == other.slots && self.bodies == other.bodies
+    }
+}
+
+impl Eq for UirBodyMap {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UirBody<'a> {
+    uir: &'a Uir,
+    map: &'a UirBodyMap,
+    body: u32,
+}
+
 impl UirBodyMap {
+    pub fn body<'a>(&'a self, uir: &'a Uir, body: usize) -> Result<UirBody<'a>, BodyViewError> {
+        if self.identity != uir.identity() {
+            return Err(BodyViewError::WrongUir);
+        }
+        if body >= self.bodies.len() || body >= uir.func_bodies.len() {
+            return Err(BodyViewError::InvalidBody { body });
+        }
+        let body = u32::try_from(body).expect("validated UIR body index exceeds u32");
+        Ok(UirBody {
+            uir,
+            map: self,
+            body,
+        })
+    }
+
     pub fn slot(&self, inst: InstRef) -> Option<BodySlot> {
         self.slots.get(inst.index()).copied().flatten()
     }
 
     pub fn instructions(&self, body: usize) -> &[InstRef] {
         &self.bodies[body]
+    }
+}
+
+impl<'a> UirBody<'a> {
+    pub fn index(&self) -> u32 {
+        self.body
+    }
+
+    pub fn metadata(&self) -> &'a FuncBody {
+        &self.uir.func_bodies[self.body as usize]
+    }
+
+    pub fn instructions(&self) -> &'a [InstRef] {
+        self.map.instructions(self.body as usize)
+    }
+
+    pub fn statements(&self) -> ExtraList<'a, InstRef> {
+        self.uir.body_stmts(self.metadata())
+    }
+
+    pub fn get(&self, inst: InstRef) -> Option<&'a Inst> {
+        if self.map.slot(inst)?.body != self.body {
+            return None;
+        }
+        self.uir.instructions.get(inst.index())
+    }
+
+    pub fn inst(&self, inst: InstRef) -> &'a Inst {
+        self.get(inst)
+            .expect("instruction does not belong to the current UIR body")
+    }
+
+    pub fn span(&self, inst: InstRef) -> Span {
+        self.slot(inst);
+        self.uir.spans[inst.index()]
+    }
+
+    pub fn slot(&self, inst: InstRef) -> BodySlot {
+        self.map
+            .slot(inst)
+            .filter(|slot| slot.body == self.body)
+            .expect("instruction does not belong to the current UIR body")
+    }
+
+    pub fn is_direct_catch_match(&self, inst: InstRef) -> bool {
+        self.slot(inst);
+        self.uir.is_direct_catch_match(inst)
+    }
+
+    pub(crate) fn as_uir(&self) -> &'a Uir {
+        self.uir
     }
 }
 
@@ -154,6 +253,7 @@ impl Uir {
             .len()
             .div_ceil(self.func_bodies.len().max(1));
         let mut map = UirBodyMap {
+            identity: self.identity(),
             slots: vec![None; self.instructions.len()],
             bodies: Vec::with_capacity(self.func_bodies.len()),
         };
@@ -988,6 +1088,179 @@ mod tests {
         assert_eq!(map.instructions(0).len(), 10_003);
         assert_eq!(map.slot(root).unwrap().local, 0);
         assert_eq!(map.slot(leaf).unwrap().local, 10_002);
+    }
+}
+
+#[cfg(test)]
+mod body_view_tests {
+    use super::{BodySlot, BodyViewError};
+    use crate::types::{InternPool, StringId};
+    use crate::uir::{InstRef, Span, Uir, UirBuilder, UirTypeExprKind};
+
+    struct ViewFixture {
+        uir: Uir,
+        declaration: InstRef,
+        value: InstRef,
+        call: InstRef,
+        second_stmt: InstRef,
+        second_value: InstRef,
+        orphan: InstRef,
+        first_name: StringId,
+        value_name: StringId,
+        callee: StringId,
+    }
+
+    fn view_fixture() -> ViewFixture {
+        let mut pool = InternPool::new();
+        let mut builder = UirBuilder::new();
+        let value = builder.int_literal(1, Span::EMPTY);
+        let value_name = pool.intern_str("value");
+        let declaration = builder.var_decl(value_name, false, None, value, Span::EMPTY);
+        let callee = pool.intern_str("callee");
+        let call = builder.call(callee, &[value], Span::EMPTY);
+        let first_name = pool.intern_str("first");
+        builder.add_function(first_name, vec![], None, &[declaration, call], Span::EMPTY);
+
+        let second_value = builder.int_literal(2, Span::EMPTY);
+        let second_stmt = builder.var_decl(value_name, false, None, second_value, Span::EMPTY);
+        let second_name = pool.intern_str("second");
+        builder.add_function(second_name, vec![], None, &[second_stmt], Span::EMPTY);
+        let orphan_value = builder.int_literal(99, Span::EMPTY);
+        let orphan = builder.var_decl(value_name, false, None, orphan_value, Span::EMPTY);
+
+        ViewFixture {
+            uir: builder.finish(),
+            declaration,
+            value,
+            call,
+            second_stmt,
+            second_value,
+            orphan,
+            first_name,
+            value_name,
+            callee,
+        }
+    }
+
+    #[test]
+    fn body_views_preserve_membership_and_decoding() {
+        let fixture = view_fixture();
+        let map = fixture.uir.compute_body_map().unwrap();
+        let first = map.body(&fixture.uir, 0).unwrap();
+        let second = map.body(&fixture.uir, 1).unwrap();
+
+        assert_eq!(first.index(), 0);
+        assert_eq!(first.metadata().name, fixture.first_name);
+        assert_eq!(
+            first.instructions(),
+            [fixture.declaration, fixture.value, fixture.call]
+        );
+        assert_eq!(
+            second.instructions(),
+            [fixture.second_stmt, fixture.second_value]
+        );
+        assert_eq!(
+            first.statements().into_iter().collect::<Vec<_>>(),
+            [fixture.declaration, fixture.call]
+        );
+        assert_eq!(
+            second.statements().into_iter().collect::<Vec<_>>(),
+            [fixture.second_stmt]
+        );
+        assert!(std::ptr::eq(
+            first.get(fixture.declaration).unwrap(),
+            fixture.uir.inst(fixture.declaration)
+        ));
+        assert!(std::ptr::eq(
+            first.inst(fixture.call),
+            fixture.uir.inst(fixture.call)
+        ));
+        assert_eq!(first.span(fixture.value), Span::EMPTY);
+        assert_eq!(
+            first.slot(fixture.declaration),
+            BodySlot { body: 0, local: 0 }
+        );
+        assert_eq!(first.slot(fixture.call), BodySlot { body: 0, local: 2 });
+        assert!(!first.is_direct_catch_match(fixture.call));
+        assert!(!second.is_direct_catch_match(fixture.second_stmt));
+
+        let declaration = first.var_decl_view(fixture.declaration);
+        assert_eq!(declaration.name, fixture.value_name);
+        assert!(!declaration.mutable);
+        assert_eq!(declaration.type_expr, None);
+        assert_eq!(declaration.initializer, fixture.value);
+        let call = first.call_view(fixture.call);
+        assert_eq!(call.name, fixture.callee);
+        assert_eq!(call.args.len(), 1);
+        assert_eq!(call.args.at(0), fixture.value);
+    }
+
+    #[test]
+    fn body_view_rejects_wrong_uir_and_body() {
+        let fixture = view_fixture();
+        let map = fixture.uir.compute_body_map().unwrap();
+        let other = Uir::new();
+
+        assert!(matches!(map.body(&other, 0), Err(BodyViewError::WrongUir)));
+        assert!(matches!(
+            map.body(&fixture.uir, 2),
+            Err(BodyViewError::InvalidBody { body: 2 })
+        ));
+    }
+
+    #[test]
+    fn body_view_rejects_foreign_and_orphan_instructions_before_decoding() {
+        let fixture = view_fixture();
+        let map = fixture.uir.compute_body_map().unwrap();
+        let first = map.body(&fixture.uir, 0).unwrap();
+
+        assert!(first.get(fixture.second_stmt).is_none());
+        assert!(first.get(fixture.orphan).is_none());
+        for instruction in [fixture.second_stmt, fixture.orphan] {
+            fixture.uir.var_decl_view(instruction);
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first.var_decl_view(instruction);
+            }));
+            let payload = match decoded {
+                Ok(_) => panic!("an instruction outside the body must not decode"),
+                Err(payload) => payload,
+            };
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(
+                message,
+                Some("instruction does not belong to the current UIR body")
+            );
+        }
+    }
+
+    #[test]
+    fn type_expr_view_matches_uir_storage() {
+        let mut pool = InternPool::new();
+        let int_name = pool.intern_str("int");
+        let field_name = pool.intern_str("value");
+        let mut builder = UirBuilder::new();
+        let int = builder.type_name(int_name, false, Span::EMPTY);
+        let anonymous = builder.type_anon(&[(field_name, int)], Span::EMPTY);
+        let positional = builder.type_positional(&[int, anonymous], Span::EMPTY);
+        let uir = builder.finish();
+        let view = uir.type_expr_view();
+
+        assert_eq!(view.len(), uir.type_exprs.len());
+        assert!(!view.is_empty());
+        for id in [int, anonymous, positional] {
+            assert_eq!(view.type_expr(id), uir.type_expr(id));
+        }
+        let UirTypeExprKind::Anon { fields } = view.type_expr(anonymous).kind else {
+            panic!("anonymous type must retain its fields");
+        };
+        assert_eq!(view.type_field_list(fields), uir.type_field_list(fields));
+        let UirTypeExprKind::Positional(elements) = view.type_expr(positional).kind else {
+            panic!("positional type must retain its elements");
+        };
+        assert_eq!(view.type_expr_list(elements), uir.type_expr_list(elements));
     }
 }
 
