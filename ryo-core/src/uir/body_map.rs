@@ -1095,7 +1095,7 @@ mod tests {
 mod body_view_tests {
     use super::{BodySlot, BodyViewError};
     use crate::types::{InternPool, StringId};
-    use crate::uir::{InstRef, InstTag, Span, Uir, UirBuilder, UirTypeExprKind};
+    use crate::uir::{InstRef, Span, Uir, UirBuilder, UirTypeExprKind};
 
     struct ViewFixture {
         uir: Uir,
@@ -1122,10 +1122,11 @@ mod body_view_tests {
         builder.add_function(first_name, vec![], None, &[declaration, call], Span::EMPTY);
 
         let second_value = builder.int_literal(2, Span::EMPTY);
-        let second_stmt = builder.unary(InstTag::ExprStmt, second_value, Span::EMPTY);
+        let second_stmt = builder.var_decl(value_name, false, None, second_value, Span::EMPTY);
         let second_name = pool.intern_str("second");
         builder.add_function(second_name, vec![], None, &[second_stmt], Span::EMPTY);
-        let orphan = builder.int_literal(99, Span::EMPTY);
+        let orphan_value = builder.int_literal(99, Span::EMPTY);
+        let orphan = builder.var_decl(value_name, false, None, orphan_value, Span::EMPTY);
 
         ViewFixture {
             uir: builder.finish(),
@@ -1215,10 +1216,24 @@ mod body_view_tests {
 
         assert!(first.get(fixture.second_stmt).is_none());
         assert!(first.get(fixture.orphan).is_none());
-        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            first.var_decl_view(fixture.second_stmt);
-        }));
-        assert!(decoded.is_err(), "a foreign instruction must not decode");
+        for instruction in [fixture.second_stmt, fixture.orphan] {
+            fixture.uir.var_decl_view(instruction);
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first.var_decl_view(instruction);
+            }));
+            let payload = match decoded {
+                Ok(_) => panic!("an instruction outside the body must not decode"),
+                Err(payload) => payload,
+            };
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(
+                message,
+                Some("instruction does not belong to the current UIR body")
+            );
+        }
     }
 
     #[test]
