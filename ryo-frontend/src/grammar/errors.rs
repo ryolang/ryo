@@ -193,6 +193,7 @@ where
                         named_parens: true,
                         mixed_fields: false,
                     }),
+                    CandidateRecovery::None,
                     span,
                 )
             } else {
@@ -214,6 +215,7 @@ where
                         named_parens: false,
                         mixed_fields: !positional && !named,
                     }),
+                    CandidateRecovery::None,
                     span,
                 )
             }
@@ -234,7 +236,8 @@ where
         SimpleSpan::new(name.span.source, name.span.start..name.span.end),
         e,
     );
-    e.state().promote_ident_to_error_construct(expr)
+    e.state()
+        .promote_ident_to_error_construct(expr, CandidateRecovery::None)
 }
 
 pub(super) fn try_parser<'a, I>(

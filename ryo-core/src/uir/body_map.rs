@@ -1268,7 +1268,7 @@ mod body_view_tests {
 mod unresolved_variant_tests {
     use super::BodyMapError;
     use crate::types::InternPool;
-    use crate::uir::{InstData, InstTag, Span, UirBuilder, UirVariantForm};
+    use crate::uir::{InstData, InstTag, Span, UirBuilder, UirCandidateRecovery, UirVariantForm};
 
     #[test]
     fn body_map_owns_unresolved_variant_arguments() {
@@ -1290,6 +1290,7 @@ mod unresolved_variant_tests {
                 positional: false,
                 named_parens: false,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(height.raw(), height_value)],
             Span::EMPTY,
@@ -1304,6 +1305,7 @@ mod unresolved_variant_tests {
                 positional: false,
                 named_parens: true,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(code.raw(), code_value)],
             Span::EMPTY,

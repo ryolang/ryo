@@ -220,6 +220,15 @@ pub struct StructLiteral {
     pub fields: StructFieldInitList,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CandidateRecovery {
+    #[default]
+    None,
+    UnqualifiedName,
+    MethodCall,
+    RejectedSyntax,
+}
+
 /// Enum variant construction (M11): `Shape.Circle(5.0)` positional or
 /// `Shape.Rectangle{width=1.0}` named. All fields are `Copy` handles;
 /// the argument lists live in the `expr_lists` (positional) and
@@ -231,6 +240,7 @@ pub struct VariantConstruct {
     /// `None` reserves the unit spelling for sema's reinterpretation
     /// of bare `EnumName.Variant`; the parser always passes `Some`.
     pub args: Option<VariantArgs>,
+    pub recovery: CandidateRecovery,
 }
 
 /// The argument payload of a [`VariantConstruct`]: a parenthesized
@@ -254,6 +264,7 @@ pub struct VariantArgs {
 pub struct ErrorConstruct {
     pub name: Ident,
     pub args: Option<VariantArgs>,
+    pub recovery: CandidateRecovery,
 }
 
 #[derive(Debug, Clone, PartialEq)]

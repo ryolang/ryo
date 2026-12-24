@@ -20,8 +20,9 @@ use ryo_core::ast;
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::types::{InternPool, StringId};
 use ryo_core::uir::{
-    InstRef, InstTag, Uir, UirBuilder, UirEnumDecl, UirEnumField, UirEnumVariant, UirErrorDecl,
-    UirErrorFamilyDecl, UirErrorMemberLink, UirParam, UirStructDecl, UirStructField,
+    InstRef, InstTag, Uir, UirBuilder, UirCandidateRecovery, UirEnumDecl, UirEnumField,
+    UirEnumVariant, UirErrorDecl, UirErrorFamilyDecl, UirErrorMemberLink, UirParam, UirStructDecl,
+    UirStructField,
 };
 
 type Span = ryo_core::span::Span;
@@ -29,6 +30,15 @@ type Span = ryo_core::span::Span;
 struct Names {
     main: StringId,
     range: StringId,
+}
+
+pub(super) fn candidate_recovery(recovery: ast::CandidateRecovery) -> UirCandidateRecovery {
+    match recovery {
+        ast::CandidateRecovery::None => UirCandidateRecovery::None,
+        ast::CandidateRecovery::UnqualifiedName => UirCandidateRecovery::UnqualifiedName,
+        ast::CandidateRecovery::MethodCall => UirCandidateRecovery::MethodCall,
+        ast::CandidateRecovery::RejectedSyntax => UirCandidateRecovery::RejectedSyntax,
+    }
 }
 
 fn copy_type_expr(

@@ -440,6 +440,7 @@ fn enum_lit_wire_fixture() {
         positional: true,
         named_parens: false,
         mixed_fields: false,
+        recovery: UirCandidateRecovery::None,
     };
     let uir = shell_view(
         &[3, 4, 1, 1, 7, 9, 10, 11, 8, 10, 12, 13, 0, 21],
@@ -464,6 +465,7 @@ fn error_construct_wire_fixture() {
         positional: false,
         named_parens: true,
         mixed_fields: false,
+        recovery: UirCandidateRecovery::None,
     };
     let error = b.error_construct(
         name,
@@ -500,6 +502,29 @@ fn error_construct_wire_fixture() {
         view.fields().collect::<Vec<_>>(),
         vec![(code.raw(), value), (message.raw(), text)]
     );
+}
+
+#[test]
+fn candidate_recovery_wire_fixture() {
+    for (recovery, flags) in [
+        (UirCandidateRecovery::None, 0),
+        (UirCandidateRecovery::UnqualifiedName, 8),
+        (UirCandidateRecovery::MethodCall, 16),
+        (UirCandidateRecovery::RejectedSyntax, 24),
+    ] {
+        let form = UirVariantForm {
+            positional: false,
+            named_parens: false,
+            mixed_fields: false,
+            recovery,
+        };
+        let mut extra = Vec::new();
+        let range = variant_extra::encode_error(&mut extra, None, None, form, &[]);
+        assert_eq!(extra, vec![u32::MAX, u32::MAX, flags, 0]);
+        assert_eq!(range, ExtraRange { offset: 0, len: 4 });
+        let (_, _, view) = variant_extra::decode_error(&extra);
+        assert_eq!(view.form, form);
+    }
 }
 
 #[test]

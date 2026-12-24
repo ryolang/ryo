@@ -1328,6 +1328,7 @@ impl Ast {
         enum_name: Ident,
         variant: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
         self.push_expr(
@@ -1335,6 +1336,7 @@ impl Ast {
                 enum_name,
                 variant,
                 args,
+                recovery,
             }),
             span,
         )
@@ -1354,6 +1356,7 @@ impl Ast {
         id: ExprId,
         variant: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
         let node = &mut self.exprs[id.index()];
@@ -1364,6 +1367,7 @@ impl Ast {
             enum_name: Ident::new(enum_name, node.span),
             variant,
             args,
+            recovery,
         });
         node.span = span;
         id
@@ -1375,17 +1379,26 @@ impl Ast {
         &mut self,
         name: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
         self.push_expr(
-            ExprKind::ErrorConstruct(ErrorConstruct { name, args }),
+            ExprKind::ErrorConstruct(ErrorConstruct {
+                name,
+                args,
+                recovery,
+            }),
             span,
         )
     }
 
-    /// Promote a bare uppercase-led identifier to a unit error
-    /// candidate without discarding its existing arena node.
-    pub fn promote_ident_to_error_construct(&mut self, id: ExprId) -> ExprId {
+    /// Promote a bare identifier to a unit error candidate without
+    /// discarding its existing arena node.
+    pub fn promote_ident_to_error_construct(
+        &mut self,
+        id: ExprId,
+        recovery: CandidateRecovery,
+    ) -> ExprId {
         let node = &mut self.exprs[id.index()];
         let ExprKind::Ident(name) = node.kind else {
             unreachable!("error construct candidate must be a bare ident node");
@@ -1393,6 +1406,7 @@ impl Ast {
         node.kind = ExprKind::ErrorConstruct(ErrorConstruct {
             name: Ident::new(name, node.span),
             args: None,
+            recovery,
         });
         id
     }

@@ -660,14 +660,27 @@ pub mod variant_extra {
     pub const FLAG_POSITIONAL: u32 = 1 << 0;
     pub const FLAG_NAMED_PARENS: u32 = 1 << 1;
     pub const FLAG_MIXED_FIELDS: u32 = 1 << 2;
+    pub const RECOVERY_SHIFT: u32 = 3;
+    pub const RECOVERY_MASK: u32 = 0b11 << RECOVERY_SHIFT;
     pub const ENUM_HEADER_LEN: usize = 12;
     pub const ERROR_HEADER_LEN: usize = 4;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum UirCandidateRecovery {
+        #[default]
+        None = 0,
+        UnqualifiedName = 1,
+        MethodCall = 2,
+        RejectedSyntax = 3,
+    }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct UirVariantForm {
         pub positional: bool,
         pub named_parens: bool,
         pub mixed_fields: bool,
+        pub recovery: UirCandidateRecovery,
     }
 
     impl UirVariantForm {
@@ -675,13 +688,21 @@ pub mod variant_extra {
             (u32::from(self.positional) * FLAG_POSITIONAL)
                 | (u32::from(self.named_parens) * FLAG_NAMED_PARENS)
                 | (u32::from(self.mixed_fields) * FLAG_MIXED_FIELDS)
+                | ((self.recovery as u32) << RECOVERY_SHIFT)
         }
 
         fn from_flags(flags: u32) -> Self {
+            let recovery = match (flags & RECOVERY_MASK) >> RECOVERY_SHIFT {
+                0 => UirCandidateRecovery::None,
+                1 => UirCandidateRecovery::UnqualifiedName,
+                2 => UirCandidateRecovery::MethodCall,
+                _ => UirCandidateRecovery::RejectedSyntax,
+            };
             Self {
                 positional: flags & FLAG_POSITIONAL != 0,
                 named_parens: flags & FLAG_NAMED_PARENS != 0,
                 mixed_fields: flags & FLAG_MIXED_FIELDS != 0,
+                recovery,
             }
         }
     }
