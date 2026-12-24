@@ -576,7 +576,7 @@ fn analyze_machine_inner(
                             TypeKind::Str
                                 | TypeKind::Bytes
                                 | TypeKind::View(ViewKind::Str | ViewKind::Bytes)
-                        ) =>
+                        ) || sema.pool.is_error(base_ty) =>
                     {
                         for child in [end, start].into_iter().flatten() {
                             tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
