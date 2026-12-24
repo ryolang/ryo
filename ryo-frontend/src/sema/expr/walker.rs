@@ -182,7 +182,7 @@ use struct_tasks::StructState;
 pub(crate) use variant_tasks::VariantState;
 
 enum Task {
-    Enter(InstRef, ScopeId, NeverMode),
+    Enter(InstRef, ScopeId, NeverMode, bool),
     CallArg(InstRef, usize, ScopeId),
     StructField(InstRef, usize, ScopeId),
     AfterStructField(InstRef, usize, ScopeId),
@@ -203,7 +203,17 @@ enum Task {
     IfElse(StmtState),
     ForStart(StmtState),
     FinishArm(InstRef, usize, ScopeId),
-    Exit(InstRef, ScopeId, NeverMode),
+    Exit(InstRef, ScopeId, NeverMode, bool),
+}
+
+impl Task {
+    fn nested(node: InstRef, scope_id: ScopeId, mode: NeverMode) -> Self {
+        Self::Enter(node, scope_id, mode, false)
+    }
+
+    fn call_arg_node(node: InstRef, scope_id: ScopeId, mode: NeverMode) -> Self {
+        Self::Enter(node, scope_id, mode, true)
+    }
 }
 
 fn is_chain(fcx: &FuncCtx, node: InstRef) -> bool {
@@ -311,17 +321,29 @@ fn analyze_machine_inner(
         .pop()
         .unwrap_or_else(|| VariantState::new(fcx.inst_map.len()));
     match root {
-        MachineRoot::Expr(node) => tasks.push(Task::Enter(node, root_scope, NeverMode::Reject)),
+        MachineRoot::Expr(node) => tasks.push(Task::Enter(
+            node,
+            root_scope,
+            NeverMode::Reject,
+            context.direct_call_arg,
+        )),
         MachineRoot::Block(stmts) => {
             tasks.push(Task::BlockEnter(BlockState::arm(stmts, root_scope)));
         }
     }
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Enter(node, scope_id, mode) => {
+            Task::Enter(node, scope_id, mode, direct_call_arg) => {
                 let scope = match_state.scopes.get(scope_id);
                 if fcx.get(node).is_some() {
-                    let value = analyze_expr_with(sema, fcx, scope, node, mode, context.child());
+                    let value = analyze_expr_with(
+                        sema,
+                        fcx,
+                        scope,
+                        node,
+                        mode,
+                        context.child().with_direct_call_arg(direct_call_arg),
+                    );
                     analyzed.insert(node, value);
                     consts.insert(node, const_eval_int(&fcx.uir(), node));
                     continue;
@@ -330,7 +352,7 @@ fn analyze_machine_inner(
                 if inst.tag == InstTag::Call {
                     let view = fcx.uir().call_view(node);
                     let plan = prepare_call(sema, &view, fcx.uir().span(node));
-                    tasks.push(Task::Exit(node, scope_id, mode));
+                    tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                     for index in (0..view.args.len()).rev() {
                         tasks.push(Task::CallArg(node, index, scope_id));
                     }
@@ -339,31 +361,34 @@ fn analyze_machine_inner(
                 }
                 if inst.tag == InstTag::MethodCall {
                     let view = fcx.uir().method_call_view(node);
-                    if let Some(recovery) = super::methods::lowercase_enum_method_receiver_recovery(
+                    let recovery = super::methods::lowercase_enum_method_receiver_recovery(
                         sema,
                         fcx,
                         scope,
                         view.receiver,
                         view.name,
                         fcx.uir().span(node),
-                    ) {
-                        tasks.push(Task::Exit(node, scope_id, mode));
-                        for arg in view.args.iter().rev() {
-                            tasks.push(Task::Enter(arg, scope_id, NeverMode::Reject));
-                        }
-                        method_recoveries.insert(node, recovery);
-                        continue;
+                    );
+                    tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
+                    for arg in view.args.iter().rev() {
+                        tasks.push(Task::call_arg_node(arg, scope_id, NeverMode::Reject));
                     }
+                    if let Some(recovery) = recovery {
+                        method_recoveries.insert(node, recovery);
+                    } else {
+                        tasks.push(Task::nested(view.receiver, scope_id, NeverMode::Reject));
+                    }
+                    continue;
                 }
                 if matches!(inst.tag, InstTag::Match | InstTag::Catch) {
-                    tasks.push(Task::Exit(node, scope_id, mode));
+                    tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                     tasks.push(Task::AfterScrutinee(node, scope_id));
                     let scrutinee = match_scrutinee(fcx, node);
                     let entered = match fcx.uir().inst(scrutinee).data {
                         InstData::Borrow(inner) => inner,
                         _ => scrutinee,
                     };
-                    tasks.push(Task::Enter(entered, scope_id, NeverMode::Reject));
+                    tasks.push(Task::nested(entered, scope_id, NeverMode::Reject));
                     continue;
                 }
                 if matches!(inst.tag, InstTag::Slice | InstTag::Index) {
@@ -371,17 +396,26 @@ fn analyze_machine_inner(
                         InstData::Slice { base, .. } | InstData::BinOp { lhs: base, .. } => base,
                         _ => unreachable!(),
                     };
-                    tasks.push(Task::Exit(node, scope_id, mode));
+                    tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                     tasks.push(Task::AfterBase(node, scope_id));
-                    tasks.push(Task::Enter(base, scope_id, NeverMode::Reject));
+                    tasks.push(Task::nested(base, scope_id, NeverMode::Reject));
                     continue;
                 }
-                if struct_state.enter(&mut tasks, sema, fcx, node, scope_id, mode) {
+                if struct_state.enter(&mut tasks, sema, fcx, node, scope_id, mode, direct_call_arg)
+                {
                     continue;
                 }
                 if !composite_has_leaf_recovery(sema, fcx, scope, node)
                     && variant_state.enter(
-                        &mut tasks, sema, fcx, &mut calls, scope, node, scope_id, mode,
+                        &mut tasks,
+                        sema,
+                        fcx,
+                        &mut calls,
+                        scope,
+                        node,
+                        scope_id,
+                        mode,
+                        direct_call_arg,
                     )
                 {
                     continue;
@@ -390,18 +424,18 @@ fn analyze_machine_inner(
                     && !composite_has_leaf_recovery(sema, fcx, scope, node)
                 {
                     let children = composite_children(fcx, node);
-                    tasks.push(Task::Exit(node, scope_id, mode));
+                    tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                     for child in children.into_iter().rev() {
-                        tasks.push(Task::Enter(child, scope_id, NeverMode::Reject));
+                        tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
                     }
                     continue;
                 }
                 match inst.data {
                     InstData::BinOp { lhs, .. } if is_chain_binop_tag(inst.tag) => {
-                        tasks.push(Task::Exit(node, scope_id, mode));
+                        tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                         tasks.push(Task::AfterLhs(node, scope_id));
                         if is_chain(fcx, lhs) && fcx.get(lhs).is_none() {
-                            tasks.push(Task::Enter(lhs, scope_id, NeverMode::Reject));
+                            tasks.push(Task::nested(lhs, scope_id, NeverMode::Reject));
                         } else {
                             analyzed.insert(
                                 lhs,
@@ -418,9 +452,9 @@ fn analyze_machine_inner(
                         }
                     }
                     InstData::UnOp(operand) if matches!(inst.tag, InstTag::Neg | InstTag::Not) => {
-                        tasks.push(Task::Exit(node, scope_id, mode));
+                        tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
                         if is_chain(fcx, operand) && fcx.get(operand).is_none() {
-                            tasks.push(Task::Enter(operand, scope_id, NeverMode::Reject));
+                            tasks.push(Task::nested(operand, scope_id, NeverMode::Reject));
                         } else {
                             analyzed.insert(
                                 operand,
@@ -445,15 +479,21 @@ fn analyze_machine_inner(
                             SemaExprContext {
                                 depth: 0,
                                 limit: u32::MAX,
-                            direct_call_arg: false,
+                                direct_call_arg,
                             },
                         );
                         analyzed.insert(node, value);
                         consts.insert(node, const_eval_int(&fcx.uir(), node));
                     }
                     _ => {
-                        let value =
-                            analyze_expr_with(sema, fcx, scope, node, mode, context.child());
+                        let value = analyze_expr_with(
+                            sema,
+                            fcx,
+                            scope,
+                            node,
+                            mode,
+                            context.child().with_direct_call_arg(direct_call_arg),
+                        );
                         analyzed.insert(node, value);
                         consts.insert(node, const_eval_int(&fcx.uir(), node));
                     }
@@ -494,9 +534,9 @@ fn analyze_machine_inner(
                     && fcx.uir().inst(arg).tag == InstTag::StructLit
                 {
                     struct_state.expect(arg, target);
-                    tasks.push(Task::Enter(arg, scope_id, NeverMode::Reject));
+                    tasks.push(Task::call_arg_node(arg, scope_id, NeverMode::Reject));
                 } else if is_chain(fcx, arg) && fcx.get(arg).is_none() {
-                    tasks.push(Task::Enter(arg, scope_id, NeverMode::Reject));
+                    tasks.push(Task::call_arg_node(arg, scope_id, NeverMode::Reject));
                 } else {
                     let value = analyze_expr_with(
                         sema,
@@ -504,7 +544,7 @@ fn analyze_machine_inner(
                         scope,
                         arg,
                         NeverMode::Reject,
-                        context.child(),
+                        context.call_arg(),
                     );
                     analyzed.insert(arg, value);
                     consts.insert(arg, const_eval_int(&fcx.uir(), arg));
@@ -528,7 +568,7 @@ fn analyze_machine_inner(
                         ) =>
                     {
                         for child in [end, start].into_iter().flatten() {
-                            tasks.push(Task::Enter(child, scope_id, NeverMode::Reject));
+                            tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
                         }
                     }
                     InstData::BinOp { rhs, .. }
@@ -537,7 +577,7 @@ fn analyze_machine_inner(
                             TypeKind::Bytes | TypeKind::View(ViewKind::Bytes)
                         ) =>
                     {
-                        tasks.push(Task::Enter(rhs, scope_id, NeverMode::Reject));
+                        tasks.push(Task::nested(rhs, scope_id, NeverMode::Reject));
                     }
                     _ => {}
                 }
@@ -548,7 +588,7 @@ fn analyze_machine_inner(
                     unreachable!("chain tag must carry InstData::BinOp");
                 };
                 if is_chain(fcx, rhs) && fcx.get(rhs).is_none() {
-                    tasks.push(Task::Enter(rhs, scope_id, NeverMode::Reject));
+                    tasks.push(Task::nested(rhs, scope_id, NeverMode::Reject));
                 } else {
                     analyzed.insert(
                         rhs,
@@ -608,7 +648,7 @@ fn analyze_machine_inner(
                     parent_scope_id,
                 );
             }
-            Task::Exit(node, scope_id, mode) => {
+            Task::Exit(node, scope_id, mode, direct_call_arg) => {
                 let scope = match_state.scopes.get(scope_id);
                 let inst = fcx.uir().inst(node);
                 if let Some(recovery) = method_recoveries.remove(&node) {
@@ -695,7 +735,7 @@ fn analyze_machine_inner(
                         let leaf_context = SemaExprContext {
                             depth: 0,
                             limit: u32::MAX,
-                            direct_call_arg: false,
+                            direct_call_arg,
                         };
                         let next = if inst.tag == InstTag::StructLit {
                             struct_state.finish(sema, fcx, scope, node, leaf_context)

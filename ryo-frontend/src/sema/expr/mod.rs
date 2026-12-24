@@ -150,7 +150,14 @@ fn analyze_expr_allow_never_with(
     context: SemaExprContext,
 ) -> TirRef {
     let inst = fcx.uir().inst(r);
-    if inst.tag == InstTag::Borrow && !context.direct_call_arg {
+    let cached = fcx.get(r);
+    // Walker completion replays scheduled candidate arguments with an
+    // unlimited-depth leaf context; their enter tasks already validated them.
+    if inst.tag == InstTag::Borrow
+        && !context.direct_call_arg
+        && cached.is_some()
+        && context.limit != u32::MAX
+    {
         let span = fcx.uir().span(r);
         sema.sink.emit(Diag::error(
             span,
@@ -158,7 +165,7 @@ fn analyze_expr_allow_never_with(
             "`&` is only valid as an argument to an `inout` parameter".to_string(),
         ));
     }
-    if let Some(t) = fcx.get(r) {
+    if let Some(t) = cached {
         return t;
     }
 
@@ -337,7 +344,7 @@ fn analyze_expr_allow_never_with(
                 span,
             )
         }
-        InstTag::Borrow => analyze_borrow(sema, fcx, scope, inst.data, context),
+        InstTag::Borrow => analyze_borrow(sema, fcx, scope, inst.data, span, context),
         InstTag::StructLit => analyze_struct_lit(sema, fcx, scope, r, span, None, context),
         InstTag::EnumLit => analyze_variant_construct(sema, fcx, scope, r, span, context),
         InstTag::ErrorConstruct => {
@@ -601,12 +608,20 @@ fn analyze_borrow(
     fcx: &mut FuncCtx,
     scope: &Scope,
     data: InstData,
+    span: Span,
     context: SemaExprContext,
 ) -> TirRef {
     let inner = match data {
         InstData::Borrow(inner) => inner,
         _ => unreachable!("Borrow must carry InstData::Borrow"),
     };
+    if !context.direct_call_arg {
+        sema.sink.emit(Diag::error(
+            span,
+            DiagCode::BorrowMismatch,
+            "`&` is only valid as an argument to an `inout` parameter".to_string(),
+        ));
+    }
     analyze_expr_with(sema, fcx, scope, inner, NeverMode::Reject, context.child())
 }
 

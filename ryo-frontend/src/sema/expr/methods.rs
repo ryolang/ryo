@@ -200,7 +200,9 @@ pub(super) fn analyze_uppercase_candidate(
     }
     let receiver = precomputed_receiver
         .unwrap_or_else(|| super::resolve_var_read(sema, fcx, scope, receiver_name, receiver_span));
-    analyze_method_values(sema, fcx, scope, receiver, method, args, span, context, false)
+    analyze_method_values(
+        sema, fcx, scope, receiver, method, args, span, context, false,
+    )
 }
 
 pub(super) fn analyze_method_call(
@@ -223,7 +225,9 @@ pub(super) fn analyze_method_call(
         context.child(),
     );
     let args: Vec<_> = view.args.iter().collect();
-    analyze_method_values(sema, fcx, scope, receiver, view.name, &args, span, context, true)
+    analyze_method_values(
+        sema, fcx, scope, receiver, view.name, &args, span, context, true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

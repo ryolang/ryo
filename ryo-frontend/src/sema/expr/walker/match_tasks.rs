@@ -181,7 +181,7 @@ impl<'a> MatchState<'a> {
         );
         tasks.push(Task::FinishArm(node, index, scope_id));
         if let Some(body) = expr_body {
-            tasks.push(Task::Enter(body, child_scope, NeverMode::Allow));
+            tasks.push(Task::nested(body, child_scope, NeverMode::Allow));
         }
         if let Some(stmts) = stmt_bodies {
             tasks.push(Task::BlockEnter(BlockState::arm(stmts, child_scope)));
@@ -287,13 +287,13 @@ impl<'a> MatchState<'a> {
                 }
             }
             tasks.push(Task::StmtValue(state));
-            tasks.push(Task::Enter(expression, scope_id, mode));
+            tasks.push(Task::nested(expression, scope_id, mode));
             return;
         }
         if tag == InstTag::ForRange {
             let start = fcx.uir().for_range_view(stmt).start;
             tasks.push(Task::ForStart(state));
-            tasks.push(Task::Enter(start, scope_id, NeverMode::Reject));
+            tasks.push(Task::nested(start, scope_id, NeverMode::Reject));
             return;
         }
         if matches!(tag, InstTag::FieldAssign | InstTag::CompoundFieldAssign) {
@@ -310,7 +310,7 @@ impl<'a> MatchState<'a> {
                 return;
             }
             tasks.push(Task::StmtTarget(state));
-            tasks.push(Task::Enter(target, scope_id, NeverMode::Reject));
+            tasks.push(Task::nested(target, scope_id, NeverMode::Reject));
             return;
         }
         let value =
@@ -421,7 +421,7 @@ impl<'a> MatchState<'a> {
         }
         let scope_id = state.scope_id;
         tasks.push(Task::StmtValue(state));
-        tasks.push(Task::Enter(value, scope_id, NeverMode::Allow));
+        tasks.push(Task::nested(value, scope_id, NeverMode::Allow));
     }
 
     pub(super) fn for_start(
@@ -436,7 +436,7 @@ impl<'a> MatchState<'a> {
         let end = view.end;
         let scope_id = state.scope_id;
         tasks.push(Task::StmtValue(state));
-        tasks.push(Task::Enter(end, scope_id, NeverMode::Reject));
+        tasks.push(Task::nested(end, scope_id, NeverMode::Reject));
     }
 
     pub(super) fn finish_body(
@@ -492,7 +492,7 @@ impl<'a> MatchState<'a> {
         let scope_id = state.scope_id;
         if let Some(elif) = view.elif_branches.nth(state.next_elif) {
             tasks.push(Task::ElifCond(state));
-            tasks.push(Task::Enter(elif.cond, scope_id, NeverMode::Reject));
+            tasks.push(Task::nested(elif.cond, scope_id, NeverMode::Reject));
         } else if let Some(else_stmts) = view.else_stmts {
             let body = else_stmts.iter().collect::<Vec<_>>();
             let block = self.child_block(fcx, state.scope_id, body, |_, _| {});

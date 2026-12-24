@@ -271,7 +271,7 @@ fn inout_arguments_use_each_shadows_resolved_binding_id() {
 }
 
 #[test]
-fn uppercase_recovered_call_keeps_borrow_arguments_body_local() {
+fn uppercase_recovered_call_uses_direct_argument_context() {
     let src = "fn Bump(inout value: int):\n\tvalue += 1\n\nfn main():\n\tmut value = 1\n\tBump(&value)\n\nfn stray():\n\tmut value = 1\n\tx = &value\n";
     let (_tirs, diags, _context) = run_with_errors(src);
     let mismatches = diags

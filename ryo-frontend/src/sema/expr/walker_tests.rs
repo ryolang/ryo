@@ -635,6 +635,26 @@ impl DeepExpr {
                 "fn main():\n\tmut n = 1\n\tprint(&n)\n".to_string(),
             ),
             (
+                "recovered_call_borrow",
+                "fn Bump(inout x: int):\n\tx += 1\nfn main():\n\tmut n = 1\n\tBump(&n)\n".to_string(),
+            ),
+            (
+                "nested_call_borrow",
+                "fn inc(inout x: int):\n\tx += 1\nfn main():\n\tmut n = 1\n\tinc(1+&n)\n".to_string(),
+            ),
+            (
+                "direct_method_borrow",
+                "fn main():\n\tmut n = 1\n\t\"abc\".len(&n)\n".to_string(),
+            ),
+            (
+                "nested_method_borrow",
+                "fn main():\n\tmut n = 1\n\t\"abc\".len(1+&n)\n".to_string(),
+            ),
+            (
+                "uppercase_candidate_borrow_recovery",
+                "fn main():\n\tmut n = 1\n\tMissing.Method(&n)\n".to_string(),
+            ),
+            (
                 "struct_and_field",
                 "struct Point:\n\tx: int\n\ty: int\nfn main():\n\tp = Point{x=1, y=2}\n\tprint(p.x)\n".to_string(),
             ),

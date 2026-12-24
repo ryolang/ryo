@@ -64,6 +64,7 @@ impl VariantState {
         node: InstRef,
         scope_id: ScopeId,
         mode: NeverMode,
+        direct_call_arg: bool,
     ) -> bool {
         let candidate = match fcx.uir().inst(node).tag {
             InstTag::EnumLit => resolve_variant(sema, fcx, scope, node),
@@ -85,7 +86,7 @@ impl VariantState {
             let plan = prepare_call(sema, &view, fcx.uir().span(node));
             calls.insert(node, plan);
             self.candidates[slot] = Some(candidate);
-            tasks.push(Task::Exit(node, scope_id, mode));
+            tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
             for index in (0..args.len()).rev() {
                 tasks.push(Task::CallArg(node, index, scope_id));
             }
@@ -137,7 +138,7 @@ impl VariantState {
             Candidate::Recovery { analyze_args } => *analyze_args,
         };
         self.candidates[slot] = Some(candidate);
-        tasks.push(Task::Exit(node, scope_id, mode));
+        tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
         if schedule_args {
             tasks.push(Task::VariantField(node, 0, scope_id));
         }
@@ -228,7 +229,7 @@ impl VariantState {
         self.diagnosed.entry(node).or_default().insert(index);
         tasks.push(Task::VariantField(node, index + 1, scope_id));
         tasks.push(Task::AfterVariantField(node, index, scope_id));
-        tasks.push(Task::Enter(child, scope_id, NeverMode::Reject));
+        tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
     }
 
     pub(super) fn after_field(
