@@ -51,7 +51,9 @@ use ryo_core::tir::{
     TirParam, TirRef,
 };
 use ryo_core::types::{InternPool, StringId, TypeId};
-use ryo_core::uir::{InstRef, InstTag, Span, Uir, UirBody};
+#[cfg(test)]
+use ryo_core::uir::InstTag;
+use ryo_core::uir::{InstRef, Span, Uir, UirBody};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 

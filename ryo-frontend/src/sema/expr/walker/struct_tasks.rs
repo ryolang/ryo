@@ -70,6 +70,7 @@ impl StructState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn enter(
         &mut self,
         tasks: &mut ChainSpine<Task>,
