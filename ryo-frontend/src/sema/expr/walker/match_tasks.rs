@@ -112,8 +112,13 @@ impl<'a> MatchState<'a> {
         let scope = self.scopes.get(scope_id);
         let catch = fcx.uir().inst(node).tag == InstTag::Catch;
         let scrutinee_ref = match_scrutinee(fcx, node);
-        let (scrutinee, borrowed) =
-            analyze_scrutinee(sema, fcx, scope, scrutinee_ref, SemaExprContext::root());
+        let (scrutinee, borrowed) = analyze_scrutinee(
+            sema,
+            fcx,
+            scope,
+            scrutinee_ref,
+            SemaExprContext::root().replay(),
+        );
         let plan = prepare_match(sema, fcx, node, catch, scrutinee, borrowed);
         let arm_count = plan.analysis.arms.len();
         self.typed_arms
@@ -388,7 +393,7 @@ impl<'a> MatchState<'a> {
                     fcx,
                     self.scopes.get_mut(scope_id),
                     stmt,
-                    context,
+                    context.replay(),
                 );
                 statement_done(tasks, state, value);
             }

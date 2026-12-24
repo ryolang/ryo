@@ -151,12 +151,12 @@ fn analyze_expr_allow_never_with(
 ) -> TirRef {
     let inst = fcx.uir().inst(r);
     let cached = fcx.get(r);
-    // Walker completion replays scheduled candidate arguments with an
-    // unlimited-depth leaf context; their enter tasks already validated them.
+    // Internal replay already validated its scheduled expression. A cached
+    // result reached through another source use still needs its own check.
     if inst.tag == InstTag::Borrow
         && !context.direct_call_arg
         && cached.is_some()
-        && context.limit != u32::MAX
+        && !context.replay
     {
         let span = fcx.uir().span(r);
         sema.sink.emit(Diag::error(

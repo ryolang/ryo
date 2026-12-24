@@ -355,6 +355,11 @@ fn shared_borrow_node_validates_each_use_site() {
         NeverMode::Allow,
         SemaExprContext::root(),
     );
+    assert_eq!(
+        sema.sink.error_count(),
+        0,
+        "direct call argument must not emit a borrow diagnostic"
+    );
     analyze_expr_with(
         &mut sema,
         &mut fcx,
@@ -372,4 +377,14 @@ fn shared_borrow_node_validates_each_use_site() {
         .collect::<Vec<_>>();
     assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
     assert_eq!(mismatches[0].span, sp());
+}
+
+#[test]
+fn unary_nested_borrow_diagnoses_once() {
+    let (_tirs, diags, _context) = run_with_errors("fn main():\n\tmut n = 1\n\tx = -&n\n");
+    let mismatches = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+        .collect::<Vec<_>>();
+    assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
 }

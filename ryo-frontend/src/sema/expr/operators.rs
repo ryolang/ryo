@@ -37,7 +37,7 @@ pub(super) fn analyze_unary_operator(
         scope,
         operand,
         NeverMode::Reject,
-        context.child(),
+        context.child().replay(),
     );
     let sub_ty = fcx.builder.ty_of(sub);
     if let Some(recovery) = errors::reject_direct_use(

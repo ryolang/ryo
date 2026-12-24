@@ -1244,6 +1244,84 @@ fn main():
 }
 
 #[test]
+fn replay_paths_diagnose_each_borrow_once_at_every_depth_limit() {
+    let deep_statement = nested_statements(NestedStatement::If, 70, false)
+        .replace("fn main():\n", "fn main():\n\tmut n = 1\n")
+        .replace("value = 1", "x = &n");
+    let cases = [
+        ("unary", "fn main():\n\tmut n = 1\n\tx = -&n\n".to_string()),
+        ("deep_statement", deep_statement),
+    ];
+    for (name, src) in cases {
+        for limit in [0, 1, 64] {
+            let (_tirs, diags, _context) = run_differential_with_expr_limit(&src, limit);
+            let mismatches = diags
+                .iter()
+                .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+                .collect::<Vec<_>>();
+            assert_eq!(mismatches.len(), 1, "{name} at limit {limit}: {diags:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_borrow_scrutinee_diagnoses_once_at_every_depth_limit() {
+    for limit in [0, 1, 64] {
+        let mut pool = InternPool::new();
+        let name = pool.intern_str("n");
+        let mut builder = UirBuilder::new();
+        let read = builder.var_ref(name, Span::EMPTY);
+        let inner = builder.borrow(read, Span::EMPTY);
+        let outer = builder.borrow(inner, Span::EMPTY);
+        let body = builder.int_literal(0, Span::EMPTY);
+        let root = builder.match_expr(
+            outer,
+            &[ryo_core::uir::UirMatchArm {
+                span: Span::EMPTY,
+                pattern: ryo_core::uir::UirPattern::Wildcard,
+                body: ryo_core::uir::UirArmBody::Expr(body),
+            }],
+            Span::EMPTY,
+        );
+        let uir = finish_body(builder, &mut pool, root);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
+        let mut scope = Scope::new(fcx.next_scope());
+        let int_ty = pool.int();
+        scope.insert_binding(&mut fcx, name, int_ty, true, false, Span::EMPTY);
+        let mut sink = DiagSink::new();
+        let mut context = ryo_core::compilation::CompilationContext::new();
+        let mut sema = SemaPreparation::new(
+            &uir,
+            &mut pool,
+            &mut sink,
+            "",
+            Path::new("<test>"),
+            &mut context,
+        );
+
+        with_expr_limit(limit, || {
+            analyze_expr_with(
+                &mut sema,
+                &mut fcx,
+                &scope,
+                root,
+                NeverMode::Reject,
+                SemaExprContext::root(),
+            );
+        });
+
+        drop(sema);
+        let diags = sink.into_diags();
+        let mismatches = diags
+            .iter()
+            .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches.len(), 1, "limit {limit}: {diags:?}");
+    }
+}
+
+#[test]
 fn named_struct_uses_declared_shape_not_incompatible_call_target() {
     let src = r#"struct Point:
 	x: int

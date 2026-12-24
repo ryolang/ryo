@@ -16,6 +16,7 @@ pub(crate) struct SemaExprContext {
     pub(crate) depth: u32,
     pub(crate) limit: u32,
     pub(crate) direct_call_arg: bool,
+    pub(crate) replay: bool,
 }
 
 impl SemaExprContext {
@@ -26,34 +27,43 @@ impl SemaExprContext {
                 depth: 0,
                 limit,
                 direct_call_arg: false,
+                replay: false,
             };
         }
         Self {
             depth: 0,
             limit: CHAIN_RECURSION_LIMIT,
             direct_call_arg: false,
+            replay: false,
         }
     }
 
     pub(crate) fn child(self) -> Self {
         Self {
             depth: self.depth.saturating_add(1),
-            limit: self.limit,
             direct_call_arg: false,
+            ..self
         }
     }
 
     pub(crate) fn call_arg(self) -> Self {
         Self {
             depth: self.depth.saturating_add(1),
-            limit: self.limit,
             direct_call_arg: true,
+            ..self
         }
     }
 
     pub(crate) fn with_direct_call_arg(self, direct_call_arg: bool) -> Self {
         Self {
             direct_call_arg,
+            ..self
+        }
+    }
+
+    pub(crate) fn replay(self) -> Self {
+        Self {
+            replay: true,
             ..self
         }
     }
@@ -480,6 +490,7 @@ fn analyze_machine_inner(
                                 depth: 0,
                                 limit: u32::MAX,
                                 direct_call_arg,
+                                replay: false,
                             },
                         );
                         analyzed.insert(node, value);
@@ -736,6 +747,7 @@ fn analyze_machine_inner(
                             depth: 0,
                             limit: u32::MAX,
                             direct_call_arg,
+                            replay: true,
                         };
                         let next = if inst.tag == InstTag::StructLit {
                             struct_state.finish(sema, fcx, scope, node, leaf_context)
