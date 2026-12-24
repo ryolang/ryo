@@ -655,6 +655,14 @@ impl DeepExpr {
                 "fn main():\n\tmut n = 1\n\tMissing.Method(&n)\n".to_string(),
             ),
             (
+                "lowercase_method_borrow",
+                "fn main():\n\tmut n = 1\n\tvalue = \"abc\".len(&n)\n".to_string(),
+            ),
+            (
+                "lowercase_enum_borrow_recovery",
+                "enum color:\n\tred(v: int)\nfn main():\n\tmut n = 1\n\tvalue = color.red(&n)\n".to_string(),
+            ),
+            (
                 "struct_and_field",
                 "struct Point:\n\tx: int\n\ty: int\nfn main():\n\tp = Point{x=1, y=2}\n\tprint(p.x)\n".to_string(),
             ),
@@ -963,6 +971,35 @@ fn scalar_diagnostics_match_at_every_depth_limit() {
                 "{name} differed at expression depth limit {limit}"
             );
         }
+    }
+}
+
+fn run_recovering_with_expr_limit(src: &str, limit: u32) -> Differential {
+    with_expr_limit(limit, || {
+        let mut pool = InternPool::new();
+        let (ast, parse_diags) =
+            crate::parse::parse_source(src, &mut pool).expect("parser recovery");
+        let mut sink = DiagSink::new();
+        for diag in parse_diags {
+            sink.emit(diag);
+        }
+        let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
+        let mut context = ryo_core::compilation::CompilationContext::with_pool(pool);
+        let tirs = super::super::analyze(&uir, &mut sink, src, Path::new("<test>"), &mut context);
+        (tirs, sink.into_diags(), context)
+    })
+}
+
+#[test]
+fn lowercase_named_method_diagnostics_match_at_every_depth_limit() {
+    let src = "fn main():\n\tvalue = obj.method(arg=1)\n";
+    let baseline = snapshot(run_recovering_with_expr_limit(src, 64));
+    for limit in [0, 1, 64] {
+        assert_eq!(
+            snapshot(run_recovering_with_expr_limit(src, limit)),
+            baseline,
+            "lowercase named-method recovery differed at limit {limit}"
+        );
     }
 }
 

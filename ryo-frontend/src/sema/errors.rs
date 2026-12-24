@@ -312,7 +312,7 @@ pub(super) fn analyze_error_candidate_with_skips(
             }
             fcx.builder.unreachable(sema.pool.error_type(), span)
         }
-        Candidate::Enum(_) | Candidate::Method => {
+        Candidate::Enum(_) | Candidate::Method { .. } => {
             unreachable!("unqualified candidates do not use qualified fallbacks")
         }
     }
@@ -682,7 +682,10 @@ pub(super) fn analyze_bare_qualified_error(
             analyze_resolved_error_construct(sema, fcx, scope, span, context, error, None)
         }
         Candidate::Recovery { .. } => fcx.builder.unreachable(sema.pool.error_type(), span),
-        Candidate::Enum(_) | Candidate::Method | Candidate::Call | Candidate::Variable(_) => {
+        Candidate::Enum(_)
+        | Candidate::Method { .. }
+        | Candidate::Call
+        | Candidate::Variable(_) => {
             unreachable!("qualified bare candidate")
         }
     })

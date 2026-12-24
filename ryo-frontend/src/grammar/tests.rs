@@ -857,7 +857,11 @@ fn parse_slice_after_method_call() {
     let value = assign_value(&ast, fn_body(&ast, f)[0]);
     match ast.expr(value).kind {
         ExprKind::Slice { base, .. } => {
-            assert!(matches!(ast.expr(base).kind, ExprKind::MethodCall { .. }));
+            assert!(matches!(
+                ast.expr(base).kind,
+                ExprKind::VariantConstruct(candidate)
+                    if candidate.recovery == CandidateRecovery::MethodCall
+            ));
         }
         other => panic!("expected Slice, got {other:?}"),
     }

@@ -32,7 +32,7 @@ impl ResolvedErrorConstruct {
 pub(crate) enum Candidate {
     Enum(ResolvedEnumLit),
     Error(ResolvedErrorConstruct),
-    Method,
+    Method { direct_call_args: bool },
     Call,
     Variable(StringId),
     Recovery { analyze_args: bool },
@@ -45,6 +45,19 @@ pub(crate) fn resolve_variant(
     node: InstRef,
 ) -> Candidate {
     let view = fcx.uir().enum_lit_view(node);
+    match view.form.recovery {
+        UirCandidateRecovery::MethodCall => {
+            return Candidate::Method {
+                direct_call_args: true,
+            };
+        }
+        UirCandidateRecovery::RejectedSyntax | UirCandidateRecovery::UnqualifiedName => {
+            return Candidate::Recovery {
+                analyze_args: false,
+            };
+        }
+        UirCandidateRecovery::None => {}
+    }
     if let Some(&ty) = sema.enum_types.get(&view.enum_name) {
         if view.form.positional && scope.lookup_full(view.enum_name).is_some() {
             if view.form.named_parens {
@@ -58,7 +71,9 @@ pub(crate) fn resolve_variant(
                     .message(sema.pool),
                 ));
             }
-            return Candidate::Method;
+            return Candidate::Method {
+                direct_call_args: false,
+            };
         }
         if sema.pool.is_error(ty) {
             return Candidate::Recovery { analyze_args: true };
@@ -170,7 +185,9 @@ pub(crate) fn resolve_variant(
                 .message(sema.pool),
             ));
         }
-        return Candidate::Method;
+        return Candidate::Method {
+            direct_call_args: false,
+        };
     }
 
     sema.sink.emit(Diag::error(

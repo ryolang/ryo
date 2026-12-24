@@ -177,7 +177,7 @@ pub(super) fn bridge_method_call(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn analyze_uppercase_candidate(
+pub(super) fn analyze_qualified_method_candidate(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
     scope: &Scope,
@@ -188,20 +188,34 @@ pub(super) fn analyze_uppercase_candidate(
     span: Span,
     context: SemaExprContext,
     precomputed_receiver: Option<TirRef>,
+    direct_call_args: bool,
 ) -> TirRef {
+    let argument_context = if direct_call_args {
+        context.call_arg()
+    } else {
+        context.child()
+    };
     if precomputed_receiver.is_none()
         && let Some(recovery) =
             type_method_receiver_recovery(sema, fcx, scope, receiver_name, method, span)
     {
         for &arg in args {
-            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.child());
+            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, argument_context);
         }
         return recovery;
     }
     let receiver = precomputed_receiver
         .unwrap_or_else(|| super::resolve_var_read(sema, fcx, scope, receiver_name, receiver_span));
     analyze_method_values(
-        sema, fcx, scope, receiver, method, args, span, context, false,
+        sema,
+        fcx,
+        scope,
+        receiver,
+        method,
+        args,
+        span,
+        context,
+        direct_call_args,
     )
 }
 

@@ -411,7 +411,11 @@ fn method_call_still_parses_as_method_call() {
     let (ast, _) = lex_and_parse("fn main():\n\tn = s.len()\n").unwrap();
     let f = fn_def(&ast, only_stmt(&ast));
     let init = assign_value(&ast, fn_body(&ast, f)[0]);
-    assert!(matches!(ast.expr(init).kind, ExprKind::MethodCall { .. }));
+    assert!(matches!(
+        ast.expr(init).kind,
+        ExprKind::VariantConstruct(candidate)
+            if candidate.recovery == CandidateRecovery::MethodCall
+    ));
 }
 #[test]
 fn parse_field_assignment() {

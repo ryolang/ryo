@@ -182,15 +182,32 @@ fn field_access_and_method_call_unaffected() {
     let (_, field) = field_access(&ast, e);
     assert_eq!(pool.str(field.name), "field");
 
-    // … and `obj.field()` keeps its method-call meaning — the variant
-    // rule only claims uppercase-led receivers (the spec §1 PascalCase
-    // type convention), so `s.len()`-style calls are untouched.
     let (ast, pool) = lex_and_parse("obj.field()\n").unwrap();
     let e = expr_stmt(&ast, only_stmt(&ast));
-    match &ast.expr(e).kind {
-        ExprKind::MethodCall { method, .. } => assert_eq!(pool.str(*method), "field"),
-        other => panic!("expected MethodCall, got {other:?}"),
-    }
+    let candidate = variant_construct(&ast, e);
+    assert_eq!(pool.str(candidate.enum_name.name), "obj");
+    assert_eq!(pool.str(candidate.variant.name), "field");
+    assert_eq!(candidate.recovery, CandidateRecovery::MethodCall);
+}
+
+#[test]
+fn lowercase_named_method_preserves_legacy_recovery() {
+    let (ok, ast, errs, pool) = lex_and_parse_recovering("obj.method(arg=1)\n");
+    assert!(ok);
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    assert!(matches!(
+        errs[0].reason(),
+        RichReason::Custom(ParseDiag::NamedArgInParens {
+            enum_name: None,
+            variant: None,
+        })
+    ));
+    let candidate = variant_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(pool.str(candidate.enum_name.name), "obj");
+    assert_eq!(candidate.recovery, CandidateRecovery::MethodCall);
+    let args = candidate.args.expect("method arguments");
+    assert!(args.named_parens);
+    assert!(args.named.is_some());
 }
 
 #[test]

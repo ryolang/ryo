@@ -393,6 +393,42 @@ fn struct_name_in_variant_position_is_unknown_enum() {
 }
 
 #[test]
+fn qualified_unqualified_recovery_cannot_construct_or_resolve_a_value() {
+    let mut pool = InternPool::new();
+    let object = pool.intern_str("obj");
+    let member = pool.intern_str("field");
+    let main = pool.intern_str("main");
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let candidate = builder.enum_lit(
+        object,
+        member,
+        sp(),
+        sp(),
+        ryo_core::uir::UirVariantForm {
+            positional: true,
+            named_parens: false,
+            mixed_fields: false,
+            recovery: ryo_core::uir::UirCandidateRecovery::UnqualifiedName,
+        },
+        &[],
+        sp(),
+    );
+    let statement = builder.unary(InstTag::ExprStmt, candidate, sp());
+    builder.add_function(main, vec![], None, &[statement], sp());
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut context = CompilationContext::with_pool(pool);
+    let mut sink = DiagSink::new();
+    analyze(
+        &uir,
+        &mut sink,
+        "",
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    assert!(sink.into_diags().is_empty());
+}
+
+#[test]
 fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
     // `color.red(5)` parses as a method call — the variant-construct
     // rule only claims uppercase-led receivers — and `color` is an
