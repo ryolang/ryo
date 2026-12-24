@@ -70,6 +70,7 @@ impl StructState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn enter(
         &mut self,
         tasks: &mut ChainSpine<Task>,
@@ -78,6 +79,7 @@ impl StructState {
         node: InstRef,
         scope_id: ScopeId,
         mode: NeverMode,
+        direct_call_arg: bool,
     ) -> bool {
         if fcx.uir().inst(node).tag != InstTag::StructLit {
             return false;
@@ -91,7 +93,7 @@ impl StructState {
         {
             return false;
         }
-        tasks.push(Task::Exit(node, scope_id, mode));
+        tasks.push(Task::Exit(node, scope_id, mode, direct_call_arg));
         tasks.push(Task::StructField(node, 0, scope_id));
         true
     }
@@ -144,7 +146,7 @@ impl StructState {
         self.diagnosed.entry(node).or_default().insert(index);
         tasks.push(Task::StructField(node, index + 1, scope_id));
         tasks.push(Task::AfterStructField(node, index, scope_id));
-        tasks.push(Task::Enter(child, scope_id, NeverMode::Reject));
+        tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
     }
 
     pub(super) fn after_field(

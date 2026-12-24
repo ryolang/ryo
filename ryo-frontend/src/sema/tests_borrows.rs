@@ -271,7 +271,7 @@ fn inout_arguments_use_each_shadows_resolved_binding_id() {
 }
 
 #[test]
-fn uppercase_recovered_call_keeps_borrow_arguments_body_local() {
+fn uppercase_recovered_call_uses_direct_argument_context() {
     let src = "fn Bump(inout value: int):\n\tvalue += 1\n\nfn main():\n\tmut value = 1\n\tBump(&value)\n\nfn stray():\n\tmut value = 1\n\tx = &value\n";
     let (_tirs, diags, _context) = run_with_errors(src);
     let mismatches = diags
@@ -282,4 +282,109 @@ fn uppercase_recovered_call_keeps_borrow_arguments_body_local() {
     assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
     let standalone_borrow = src.find("x = &value").expect("standalone borrow") + 4;
     assert_eq!(mismatches[0].span.start, standalone_borrow);
+}
+
+#[test]
+fn shared_borrow_node_validates_each_use_site() {
+    let mut pool = InternPool::new();
+    let inc = pool.intern_str("inc");
+    let main = pool.intern_str("main");
+    let value = pool.intern_str("value");
+    let copied = pool.intern_str("copied");
+    let int = pool.intern_str("int");
+    let mut builder = ryo_core::uir::UirBuilder::new();
+
+    let param_type = builder.type_name(int, false, sp());
+    let inc_body = builder.return_void(sp());
+    builder.add_function(
+        inc,
+        vec![ryo_core::uir::UirParam {
+            name: value,
+            type_expr: param_type,
+            mode: ParamMode::Inout,
+            span: sp(),
+        }],
+        None,
+        &[inc_body],
+        sp(),
+    );
+
+    let one = builder.int_literal(1, sp());
+    let declare_value = builder.var_decl(value, true, None, one, sp());
+    let value_read = builder.var_ref(value, sp());
+    let shared_borrow = builder.borrow(value_read, sp());
+    let call = builder.call(inc, &[shared_borrow], sp());
+    let call_stmt = builder.unary(InstTag::ExprStmt, call, sp());
+    let standalone = builder.var_decl(copied, false, None, shared_borrow, sp());
+    builder.add_function(
+        main,
+        vec![],
+        None,
+        &[declare_value, call_stmt, standalone],
+        sp(),
+    );
+    let int_ty = pool.int();
+    let uir = builder.finish().with_layout_context(&pool);
+    let map = uir.compute_body_map().unwrap();
+    let body = map.body(&uir, 1).unwrap();
+    let mut fcx = FuncCtx::new(
+        DeclId::NONE,
+        body,
+        TirBuilder::new(main, vec![], pool.void(), sp()),
+    );
+    let mut scope = Scope::new(fcx.next_scope());
+    scope.insert_binding(&mut fcx, value, int_ty, true, false, sp());
+    let mut context = CompilationContext::new();
+    let mut sink = DiagSink::new();
+    let mut sema = super::preparation::SemaPreparation::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        std::path::Path::new("<test>"),
+        &mut context,
+    )
+    .prepare()
+    .expect("preparation");
+
+    analyze_expr_with(
+        &mut sema,
+        &mut fcx,
+        &scope,
+        call,
+        NeverMode::Allow,
+        SemaExprContext::root(),
+    );
+    assert_eq!(
+        sema.sink.error_count(),
+        0,
+        "direct call argument must not emit a borrow diagnostic"
+    );
+    analyze_expr_with(
+        &mut sema,
+        &mut fcx,
+        &scope,
+        shared_borrow,
+        NeverMode::Reject,
+        SemaExprContext::root(),
+    );
+
+    drop(sema);
+    let diags = sink.into_diags();
+    let mismatches = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+        .collect::<Vec<_>>();
+    assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(mismatches[0].span, sp());
+}
+
+#[test]
+fn unary_nested_borrow_diagnoses_once() {
+    let (_tirs, diags, _context) = run_with_errors("fn main():\n\tmut n = 1\n\tx = -&n\n");
+    let mismatches = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+        .collect::<Vec<_>>();
+    assert_eq!(mismatches.len(), 1, "unexpected diagnostics: {diags:?}");
 }

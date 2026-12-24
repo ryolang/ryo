@@ -77,7 +77,7 @@ pub(super) fn lowercase_enum_method_receiver(
         lowercase_enum_method_receiver_recovery(sema, fcx, scope, view.receiver, view.name, span);
     if recovery.is_some() {
         for arg in &view.args {
-            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.child());
+            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.call_arg());
         }
     }
     recovery
@@ -200,7 +200,9 @@ pub(super) fn analyze_uppercase_candidate(
     }
     let receiver = precomputed_receiver
         .unwrap_or_else(|| super::resolve_var_read(sema, fcx, scope, receiver_name, receiver_span));
-    analyze_method_values(sema, fcx, scope, receiver, method, args, span, context)
+    analyze_method_values(
+        sema, fcx, scope, receiver, method, args, span, context, false,
+    )
 }
 
 pub(super) fn analyze_method_call(
@@ -223,7 +225,9 @@ pub(super) fn analyze_method_call(
         context.child(),
     );
     let args: Vec<_> = view.args.iter().collect();
-    analyze_method_values(sema, fcx, scope, receiver, view.name, &args, span, context)
+    analyze_method_values(
+        sema, fcx, scope, receiver, view.name, &args, span, context, true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,11 +240,17 @@ fn analyze_method_values(
     args: &[InstRef],
     span: Span,
     context: SemaExprContext,
+    direct_call_args: bool,
 ) -> TirRef {
     let receiver_ty = fcx.builder.ty_of(receiver_tir);
     let ids = sema.names;
+    let argument_context = if direct_call_args {
+        context.call_arg()
+    } else {
+        context.child()
+    };
     for &arg in args {
-        analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.child());
+        analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, argument_context);
     }
     if super::super::errors::is_error_union(sema, receiver_ty) {
         let diag = if method == ids.message {

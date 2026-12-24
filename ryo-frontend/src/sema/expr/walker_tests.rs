@@ -635,6 +635,26 @@ impl DeepExpr {
                 "fn main():\n\tmut n = 1\n\tprint(&n)\n".to_string(),
             ),
             (
+                "recovered_call_borrow",
+                "fn Bump(inout x: int):\n\tx += 1\nfn main():\n\tmut n = 1\n\tBump(&n)\n".to_string(),
+            ),
+            (
+                "nested_call_borrow",
+                "fn inc(inout x: int):\n\tx += 1\nfn main():\n\tmut n = 1\n\tinc(1+&n)\n".to_string(),
+            ),
+            (
+                "direct_method_borrow",
+                "fn main():\n\tmut n = 1\n\t\"abc\".len(&n)\n".to_string(),
+            ),
+            (
+                "nested_method_borrow",
+                "fn main():\n\tmut n = 1\n\t\"abc\".len(1+&n)\n".to_string(),
+            ),
+            (
+                "uppercase_candidate_borrow_recovery",
+                "fn main():\n\tmut n = 1\n\tMissing.Method(&n)\n".to_string(),
+            ),
+            (
                 "struct_and_field",
                 "struct Point:\n\tx: int\n\ty: int\nfn main():\n\tp = Point{x=1, y=2}\n\tprint(p.x)\n".to_string(),
             ),
@@ -1219,6 +1239,144 @@ fn main():
         assert_eq!(
             snapshot(run_differential_with_expr_limit(src, limit)),
             baseline
+        );
+    }
+}
+
+#[test]
+fn replay_paths_diagnose_each_borrow_once_at_every_depth_limit() {
+    let deep_statement = nested_statements(NestedStatement::If, 70, false)
+        .replace("fn main():\n", "fn main():\n\tmut n = 1\n")
+        .replace("value = 1", "x = &n");
+    let cases = [
+        ("unary", "fn main():\n\tmut n = 1\n\tx = -&n\n".to_string()),
+        ("deep_statement", deep_statement),
+    ];
+    for (name, src) in cases {
+        for limit in [0, 1, 64] {
+            let (_tirs, diags, _context) = run_differential_with_expr_limit(&src, limit);
+            let mismatches = diags
+                .iter()
+                .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+                .collect::<Vec<_>>();
+            assert_eq!(mismatches.len(), 1, "{name} at limit {limit}: {diags:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_borrow_scrutinee_diagnoses_once_at_every_depth_limit() {
+    for limit in [0, 1, 64] {
+        let mut pool = InternPool::new();
+        let name = pool.intern_str("n");
+        let mut builder = UirBuilder::new();
+        let read = builder.var_ref(name, Span::EMPTY);
+        let inner = builder.borrow(read, Span::EMPTY);
+        let outer = builder.borrow(inner, Span::EMPTY);
+        let body = builder.int_literal(0, Span::EMPTY);
+        let root = builder.match_expr(
+            outer,
+            &[ryo_core::uir::UirMatchArm {
+                span: Span::EMPTY,
+                pattern: ryo_core::uir::UirPattern::Wildcard,
+                body: ryo_core::uir::UirArmBody::Expr(body),
+            }],
+            Span::EMPTY,
+        );
+        let uir = finish_body(builder, &mut pool, root);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
+        let mut scope = Scope::new(fcx.next_scope());
+        let int_ty = pool.int();
+        scope.insert_binding(&mut fcx, name, int_ty, true, false, Span::EMPTY);
+        let mut sink = DiagSink::new();
+        let mut context = ryo_core::compilation::CompilationContext::new();
+        let mut sema = SemaPreparation::new(
+            &uir,
+            &mut pool,
+            &mut sink,
+            "",
+            Path::new("<test>"),
+            &mut context,
+        );
+
+        with_expr_limit(limit, || {
+            analyze_expr_with(
+                &mut sema,
+                &mut fcx,
+                &scope,
+                root,
+                NeverMode::Reject,
+                SemaExprContext::root(),
+            );
+        });
+
+        drop(sema);
+        let diags = sink.into_diags();
+        let mismatches = diags
+            .iter()
+            .filter(|diag| diag.code == DiagCode::BorrowMismatch)
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches.len(), 1, "limit {limit}: {diags:?}");
+    }
+}
+
+#[test]
+fn error_slice_base_still_validates_cached_borrow_bound_at_every_depth_limit() {
+    for limit in [0, 1, 64] {
+        let mut pool = InternPool::new();
+        let missing = pool.intern_str("missing");
+        let name = pool.intern_str("n");
+        let mut builder = UirBuilder::new();
+        let base = builder.var_ref(missing, Span::EMPTY);
+        let read = builder.var_ref(name, Span::EMPTY);
+        let bound = builder.borrow(read, Span::EMPTY);
+        let root = builder.slice(base, Some(bound), None, Span::EMPTY);
+        let uir = finish_body(builder, &mut pool, root);
+        let map = uir.compute_body_map().unwrap();
+        let mut fcx = test_func_ctx(&uir, &map, &mut pool);
+        let mut scope = Scope::new(fcx.next_scope());
+        let int_ty = pool.int();
+        scope.insert_binding(&mut fcx, name, int_ty, true, false, Span::EMPTY);
+        let mut sink = DiagSink::new();
+        let mut context = ryo_core::compilation::CompilationContext::new();
+        let mut sema = SemaPreparation::new(
+            &uir,
+            &mut pool,
+            &mut sink,
+            "",
+            Path::new("<test>"),
+            &mut context,
+        );
+
+        with_expr_limit(limit, || {
+            analyze_expr_with(
+                &mut sema,
+                &mut fcx,
+                &scope,
+                bound,
+                NeverMode::Reject,
+                SemaExprContext::root().call_arg(),
+            );
+            assert!(fcx.get(bound).is_some(), "limit {limit}");
+            assert_eq!(sema.sink.error_count(), 0, "limit {limit}");
+            analyze_expr_with(
+                &mut sema,
+                &mut fcx,
+                &scope,
+                root,
+                NeverMode::Reject,
+                SemaExprContext::root(),
+            );
+        });
+
+        drop(sema);
+        let diags = sink.into_diags();
+        let codes = diags.iter().map(|diag| diag.code).collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            vec![DiagCode::UndefinedVariable, DiagCode::BorrowMismatch],
+            "limit {limit}: {diags:?}"
         );
     }
 }
