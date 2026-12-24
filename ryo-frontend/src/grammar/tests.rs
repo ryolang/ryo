@@ -796,7 +796,12 @@ fn parse_borrow_arg() {
         other => panic!("expected ExprStmt, got {other:?}"),
     };
     match ast.expr(call).kind {
-        ExprKind::Call(_, args) => {
+        ExprKind::ErrorConstruct(candidate) => {
+            assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+            let args = candidate
+                .args
+                .and_then(|args| args.positional)
+                .expect("direct call arguments");
             let args = ast.expr_list(args);
             assert_eq!(args.len(), 1);
             assert!(

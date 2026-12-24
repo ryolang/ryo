@@ -42,7 +42,11 @@ fn catch_expr(ast: &Ast, expr: ExprId) -> CatchExpr {
 
 fn assert_call(ast: &Ast, pool: &InternPool, expr: ExprId, expected: &str) {
     match ast.expr(expr).kind {
-        ExprKind::Call(name, _) => assert_eq!(pool.str(name), expected),
+        ExprKind::ErrorConstruct(candidate) => {
+            assert_eq!(pool.str(candidate.name.name), expected);
+            assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+            assert!(candidate.args.is_some());
+        }
         other => panic!("expected Call({expected}), got {other:?}"),
     }
 }
@@ -340,6 +344,37 @@ fn named_parens_are_only_valid_on_error_constructor_candidates() {
 }
 
 #[test]
+fn lowercase_direct_call_is_an_unqualified_candidate() {
+    let (ast, pool) = lex_and_parse("foo(1)\n").unwrap();
+    let candidate = error_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(pool.str(candidate.name.name), "foo");
+    assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+    let args = candidate.args.expect("call arguments");
+    assert!(args.positional.is_some());
+    assert!(!args.named_parens);
+}
+
+#[test]
+fn lowercase_named_call_preserves_fields_and_legacy_recovery() {
+    let (ok, ast, errs, _pool) = lex_and_parse_recovering("foo(value=1)\n");
+    assert!(ok);
+    assert_eq!(errs.len(), 1);
+    let candidate = error_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+    let args = candidate.args.expect("named arguments");
+    assert!(args.named_parens);
+    assert!(args.named.is_some());
+}
+
+#[test]
+fn lowercase_bare_name_is_an_unqualified_candidate() {
+    let (ast, _pool) = lex_and_parse("foo\n").unwrap();
+    let candidate = error_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+    assert!(candidate.args.is_none());
+}
+
+#[test]
 fn hidden_ok_and_err_source_syntax_is_rejected() {
     for src in [
         "Ok\n",
@@ -397,10 +432,15 @@ fn catch_as_parses_nested_match_handler() {
     let ExprKind::Match { scrutinee, arms } = ast.expr(handler).kind else {
         panic!("expected the handler to be a match expression");
     };
-    assert!(matches!(
-        ast.expr(scrutinee).kind,
-        ExprKind::Ident(name) if pool.str(name) == "err"
-    ));
+    let ExprKind::ErrorConstruct(scrutinee_candidate) = ast.expr(scrutinee).kind else {
+        panic!("expected a bare-name scrutinee candidate");
+    };
+    assert_eq!(pool.str(scrutinee_candidate.name.name), "err");
+    assert_eq!(
+        scrutinee_candidate.recovery,
+        CandidateRecovery::UnqualifiedName
+    );
+    assert!(scrutinee_candidate.args.is_none());
     assert_eq!(ast.match_arms(arms).len(), 2);
 }
 

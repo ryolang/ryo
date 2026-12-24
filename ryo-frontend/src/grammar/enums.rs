@@ -10,34 +10,6 @@
 use super::*;
 use chumsky::input::ValueInput;
 
-/// Unwrap a parsed paren-arg list for a plain call: recovered
-/// `name = value` args emit the method-flavor diagnostic (a call has
-/// no variant to name) and pass their value through as a positional
-/// argument.
-pub(super) fn unwrap_paren_args<'a, 'b, I>(
-    args: Vec<ParenArg>,
-    e: &mut Mx<'a, 'b, I>,
-) -> Vec<ExprId>
-where
-    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
-{
-    args.into_iter()
-        .map(|arg| match arg {
-            ParenArg::Expr(id) => id,
-            ParenArg::NamedSyntax { span, value, .. } => {
-                e.emit(Rich::custom(
-                    span,
-                    ParseDiag::NamedArgInParens {
-                        enum_name: None,
-                        variant: None,
-                    },
-                ));
-                value
-            }
-        })
-        .collect()
-}
-
 /// `EnumName.Variant{...}` — named variant construction (M11).
 /// Sits between the method op and `field_op` in the postfix choice:
 /// like the method op it requires more than `.name`, so `field_op`

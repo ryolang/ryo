@@ -85,9 +85,10 @@ fn astgen_lowers_borrow() {
         InstData::UnOp(o) => o,
         _ => panic!("expected ExprStmt to carry UnOp"),
     };
-    let view = uir.call_view(call_ref);
-    assert_eq!(view.args.len(), 1);
-    let arg = view.args.at(0);
+    let (_, _, _, view) = uir.error_construct_view(call_ref);
+    let fields = view.fields().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 1);
+    let arg = fields[0].1;
     assert!(
         matches!(uir.inst(arg).tag, InstTag::Borrow),
         "call arg should lower to a Borrow inst"
@@ -277,12 +278,17 @@ fn call_payload_round_trips_through_extra() {
             .unwrap();
     let main = body_named(&uir, &pool, "main");
     let v = uir.var_decl_view(stmt_at(&uir, main, 0));
-    assert!(matches!(uir.inst(v.initializer).tag, InstTag::Call));
-    let call = uir.call_view(v.initializer);
-    assert_eq!(pool.str(call.name), "add");
-    assert_eq!(call.args.len(), 2);
+    assert!(matches!(
+        uir.inst(v.initializer).tag,
+        InstTag::ErrorConstruct
+    ));
+    let (name, _, _, view) = uir.error_construct_view(v.initializer);
+    assert_eq!(pool.str(name), "add");
+    assert_eq!(view.form.recovery, UirCandidateRecovery::UnqualifiedName);
+    let args = view.fields().map(|(_, arg)| arg).collect::<Vec<_>>();
+    assert_eq!(args.len(), 2);
     // Args are `IntLiteral(1)`, `IntLiteral(2)`.
-    for (arg, expected) in call.args.iter().zip([1i64, 2]) {
+    for (arg, expected) in args.into_iter().zip([1i64, 2]) {
         match uir.inst(arg).data {
             InstData::Int(v) => assert_eq!(v, expected),
             other => panic!("expected IntLiteral, got {:?}", other),

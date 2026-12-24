@@ -2,7 +2,7 @@ use super::{FuncCtx, Scope, Sema};
 use ryo_core::diag::{Diag, DiagCode, ParseDiag};
 use ryo_core::extra::enum_lit_extra;
 use ryo_core::types::{StringId, TypeId, VariantKind};
-use ryo_core::uir::{InstRef, Span, UirVariantForm};
+use ryo_core::uir::{InstRef, Span, UirCandidateRecovery, UirVariantForm};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedEnumLit {
@@ -188,6 +188,12 @@ pub(crate) fn resolve_error(
     node: InstRef,
 ) -> Candidate {
     let (name, family_root, family_member, view) = fcx.uir().error_construct_view(node);
+    if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
+        if view.form.positional || view.form.named_parens || view.form.mixed_fields {
+            return Candidate::Call;
+        }
+        return Candidate::Variable(name);
+    }
     if view.form.mixed_fields {
         return Candidate::Recovery { analyze_args: true };
     }
@@ -415,6 +421,10 @@ pub(crate) fn unqualified_call_candidate_name(
     node: InstRef,
 ) -> Option<StringId> {
     let (name, family_root, family_member, view) = uir.error_construct_view(node);
+    if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
+        return (view.form.positional || view.form.named_parens || view.form.mixed_fields)
+            .then_some(name);
+    }
     if family_root.is_some()
         || family_member.is_some()
         || !view.form.positional

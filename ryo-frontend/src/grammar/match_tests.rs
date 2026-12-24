@@ -72,7 +72,12 @@ fn match_variants_and_wildcard_parse() {
     let (ast, pool) =
         lex_and_parse("match value:\n\tOption.Some(v): v + 1\n\tOption.None: 0\n\t_: 0\n").unwrap();
     let (scrutinee, arm_list) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
-    assert!(matches!(ast.expr(scrutinee).kind, ExprKind::Ident(n) if pool.str(n) == "value"));
+    let ExprKind::ErrorConstruct(candidate) = ast.expr(scrutinee).kind else {
+        panic!("expected a bare-name scrutinee candidate");
+    };
+    assert_eq!(pool.str(candidate.name.name), "value");
+    assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+    assert!(candidate.args.is_none());
     let arms = ast.match_arms(arm_list);
     assert_eq!(arms.len(), 3);
 
@@ -121,7 +126,12 @@ fn match_in_expression_position_parses() {
     let def = fn_def(&ast, only_stmt(&ast));
     let value = assign_value(&ast, fn_body(&ast, def)[0]);
     let (scrutinee, arm_list) = match_expr(&ast, value);
-    assert!(matches!(ast.expr(scrutinee).kind, ExprKind::Ident(n) if pool.str(n) == "opt"));
+    let ExprKind::ErrorConstruct(candidate) = ast.expr(scrutinee).kind else {
+        panic!("expected a bare-name scrutinee candidate");
+    };
+    assert_eq!(pool.str(candidate.name.name), "opt");
+    assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+    assert!(candidate.args.is_none());
     assert_eq!(ast.match_arms(arm_list).len(), 2);
 }
 
@@ -310,7 +320,10 @@ fn match_blank_lines_and_nested_in_call_parse() {
     // the match absorbs the newline before the `)`.
     let (ast, _pool) = lex_and_parse("print(match opt:\n\tSome(v): v\n\tNone: 0\n)\n").unwrap();
     let call = match ast.expr(expr_stmt(&ast, only_stmt(&ast))).kind {
-        ExprKind::Call(_, args) => args,
+        ExprKind::ErrorConstruct(candidate) => candidate
+            .args
+            .and_then(|args| args.positional)
+            .expect("direct call arguments"),
         other => panic!("expected Call, got {other:?}"),
     };
     let args = ast.expr_list(call);

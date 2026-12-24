@@ -393,6 +393,49 @@ fn main():
 }
 
 #[test]
+fn lowercase_named_candidate_calls_build_the_same_inferred_graph() {
+    let mut pool = InternPool::new();
+    let first = pool.intern_str("first");
+    let second = pool.intern_str("second");
+    let int = pool.intern_str("int");
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let value = builder.int_literal(1, Span::EMPTY);
+    let call = builder.error_construct(
+        second,
+        None,
+        None,
+        ryo_core::uir::UirVariantForm {
+            positional: false,
+            named_parens: true,
+            mixed_fields: false,
+            recovery: ryo_core::uir::UirCandidateRecovery::UnqualifiedName,
+        },
+        &[(0, value)],
+        Span::EMPTY,
+    );
+    let statement = builder.unary(InstTag::ExprStmt, call, Span::EMPTY);
+    let return_type = builder.type_name(int, false, Span::EMPTY);
+    builder.add_function(first, vec![], Some(return_type), &[statement], Span::EMPTY);
+    builder.add_function(second, vec![], Some(return_type), &[], Span::EMPTY);
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut sink = DiagSink::new();
+    let mut context = CompilationContext::new();
+    let sema = SemaPreparation::new(
+        &uir,
+        &mut pool,
+        &mut sink,
+        "",
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    let sema = sema.prepare().expect("preparation");
+    assert_eq!(
+        super::error_inference::direct_named_call_graph(&sema),
+        [vec![1], vec![]]
+    );
+}
+
+#[test]
 fn inference_rejects_conflicting_family_revisions() {
     let mut context = CompilationContext::new();
     let mut pool = InternPool::new();

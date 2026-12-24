@@ -313,9 +313,14 @@ fn variant_construct_positional_with_nested_call_keeps_single_arg() {
     );
     // The single arg is the call node, and its own arg list is intact.
     match &ast.expr(args[0]).kind {
-        ExprKind::Call(name, inner) => {
-            assert_eq!(pool.str(*name), "int_to_str");
-            let inner_args = ast.expr_list(*inner);
+        ExprKind::ErrorConstruct(candidate) => {
+            assert_eq!(pool.str(candidate.name.name), "int_to_str");
+            assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+            let inner = candidate
+                .args
+                .and_then(|args| args.positional)
+                .expect("nested call arguments");
+            let inner_args = ast.expr_list(inner);
             assert_eq!(inner_args.len(), 1);
             assert!(matches!(
                 ast.expr(inner_args[0]).kind,
@@ -344,7 +349,7 @@ fn variant_construct_positional_with_nested_struct_literal_keeps_single_arg() {
             assert_eq!(inits.len(), 1);
             assert_eq!(pool.str(inits[0].0), "text");
             assert!(
-                matches!(ast.expr(inits[0].1).kind, ExprKind::Call(_, _)),
+                matches!(ast.expr(inits[0].1).kind, ExprKind::ErrorConstruct(_)),
                 "field value is the call, not the interleaved int"
             );
         }
