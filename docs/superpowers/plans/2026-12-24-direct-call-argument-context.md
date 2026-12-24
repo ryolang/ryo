@@ -1,6 +1,6 @@
 # Direct-Call-Argument Context Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Replace the body-wide call-argument table with expression-local context while preserving every direct, nested, standalone, recovered-call, method, and deep-expression borrow diagnostic.
 
@@ -43,7 +43,7 @@
 - Consumes: existing `UirBuilder`, `UirParam`, `analyze`, `CompilationContext`, and test helpers imported through `super::tests::*` and `super::*`.
 - Produces: regression `shared_borrow_node_validates_each_use_site`, which must fail before implementation and pass afterward.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Append this test. The same `Borrow` instruction is first a direct `inc` argument and then a standalone initializer. UIR validation permits repeated references within one body. The old table marks the instruction globally and the memoized second read skips validation, so the old code reports no `BorrowMismatch`.
 
@@ -108,7 +108,7 @@ fn shared_borrow_node_validates_each_use_site() {
 }
 ```
 
-- [ ] **Step 2: Run the test and confirm the old implementation fails**
+- [x] **Step 2: Run the test and confirm the old implementation fails**
 
 Run:
 
@@ -118,7 +118,7 @@ cargo test -p ryo-frontend shared_borrow_node_validates_each_use_site -- --nocap
 
 Expected: FAIL. The test expects one `BorrowMismatch`, but the body-wide table and memoized standalone use produce zero.
 
-- [ ] **Step 3: Commit the failing regression**
+- [x] **Step 3: Commit the failing regression**
 
 ```bash
 git add ryo-frontend/src/sema/tests_borrows.rs
@@ -141,7 +141,7 @@ git commit -m "test: pin borrow validation at each expression use"
 - `child()` increments depth and clears the bit. `call_arg()` increments depth and sets it. `with_direct_call_arg` changes only the bit for walker task transitions.
 - Consumes: recovered `Candidate::Call` continues through `check_call`, so it inherits `analyze_call_args` without mutation.
 
-- [ ] **Step 1: Add the context transitions**
+- [x] **Step 1: Add the context transitions**
 
 Replace `SemaExprContext` and its implementation with:
 
@@ -197,7 +197,7 @@ impl SemaExprContext {
 
 Update the two explicit `SemaExprContext { ... }` literals in `walker.rs` to include `direct_call_arg: false`; Task 3 replaces the exit literal's value with its task bit.
 
-- [ ] **Step 2: Validate every borrow use before memoization**
+- [x] **Step 2: Validate every borrow use before memoization**
 
 In `analyze_expr_allow_never_with`, read the instruction and validate position before `fcx.get(r)`:
 
@@ -224,7 +224,7 @@ analyze_expr_with(sema, fcx, scope, inner, NeverMode::Reject, context.child())
 
 This keeps the existing diagnostic text and span while making a memoized result unable to hide a standalone use.
 
-- [ ] **Step 3: Mark immediate ordinary call arguments**
+- [x] **Step 3: Mark immediate ordinary call arguments**
 
 In `analyze_call_args`, replace both `context.child()` argument transitions with `context.call_arg()`:
 
@@ -242,7 +242,7 @@ analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.call_arg())
 
 No `finish_call` change is needed; it already receives analyzed arguments.
 
-- [ ] **Step 4: Mark immediate ordinary method arguments without changing legacy candidate recovery**
+- [x] **Step 4: Mark immediate ordinary method arguments without changing legacy candidate recovery**
 
 In `lowercase_enum_method_receiver`, analyze recovery arguments with `context.call_arg()` because these nodes are ordinary `MethodCall` arguments today.
 
@@ -261,7 +261,7 @@ for &arg in args {
 
 Pass `true` from `analyze_method_call` and `false` from `analyze_uppercase_candidate`. Keep the uppercase recovery loop at `context.child()`: current uppercase `EnumLit` candidates were not included in the old call-argument table. The later parser PR will choose method-argument context from the resolved receiver, not spelling.
 
-- [ ] **Step 5: Remove all body-side call-argument state**
+- [x] **Step 5: Remove all body-side call-argument state**
 
 In `resolve_error`, replace the `Candidate::Call` setup loop with only:
 
@@ -279,7 +279,7 @@ let instruction_count = uir.instructions().len();
 
 Do not add another instruction-indexed permission structure.
 
-- [ ] **Step 6: Run focused recursive tests**
+- [x] **Step 6: Run focused recursive tests**
 
 Run:
 
@@ -291,7 +291,7 @@ cargo test -p ryo-frontend uppercase_recovered_call_keeps_borrow_arguments_body_
 
 Expected: all PASS. The shared-UIR test now reports exactly one mismatch at the standalone use; direct and recovered calls remain valid.
 
-- [ ] **Step 7: Commit recursive context conversion**
+- [x] **Step 7: Commit recursive context conversion**
 
 ```bash
 git add ryo-frontend/src/sema/expr/walker.rs ryo-frontend/src/sema/expr/mod.rs ryo-frontend/src/sema/call.rs ryo-frontend/src/sema/expr/methods.rs ryo-frontend/src/sema/expr/candidates.rs ryo-frontend/src/sema/mod.rs
@@ -310,7 +310,7 @@ git commit -m "refactor: carry borrow eligibility in expression context"
 - Consumes: `SemaExprContext::call_arg`, `child`, and `with_direct_call_arg` from Task 2.
 - Produces: `Task::Enter(InstRef, ScopeId, NeverMode, bool)` and `Task::Exit(InstRef, ScopeId, NeverMode, bool)`; the final bool is the current expression's direct-argument bit, not a permission inherited by children.
 
-- [ ] **Step 1: Add failing depth-differential cases**
+- [x] **Step 1: Add failing depth-differential cases**
 
 Add these cases to `DeepExpr::small_cases()` and the direct/nested method cases to the same differential matrix:
 
@@ -345,7 +345,7 @@ cargo test -p ryo-frontend small_expression_families_match_at_every_depth_limit 
 
 Expected after Task 2 but before walker propagation: FAIL at one or more forced limits because direct borrow arguments lose their bit or legacy candidate behavior differs. If the baseline and forced walker happen to agree for a case, retain it as coverage; the shared-UIR test remains the required red-to-green proof.
 
-- [ ] **Step 2: Carry the bit on enter/exit tasks**
+- [x] **Step 2: Carry the bit on enter/exit tasks**
 
 Change the task variants to:
 
@@ -394,7 +394,7 @@ let leaf_context = SemaExprContext {
 
 Update `variant_tasks.rs` constructor sites: candidate roots and `VariantField` children use `false`, while `Candidate::Call` continues to schedule `Task::CallArg` exactly as before.
 
-- [ ] **Step 3: Mark `CallArg` tasks and ordinary method arguments**
+- [x] **Step 3: Mark `CallArg` tasks and ordinary method arguments**
 
 For every direct analysis in `Task::CallArg`, use `context.call_arg()`. For chain/expected-struct scheduling, use:
 
@@ -425,7 +425,7 @@ if inst.tag == InstTag::MethodCall {
 
 This branch replaces the existing recovery-only block and prevents `composite_children` from also scheduling the method. Recovery still does not analyze the receiver. `Task::CallArg` remains the single direct-argument scheduling path for ordinary and recovered function calls.
 
-- [ ] **Step 4: Run deep and borrow suites**
+- [x] **Step 4: Run deep and borrow suites**
 
 Run:
 
@@ -440,7 +440,7 @@ cargo test -p ryo-frontend sema::expr::walker_tests -- --nocapture
 
 Expected: all PASS, with identical default/forced-depth diagnostic snapshots and no receiver/argument reordering.
 
-- [ ] **Step 5: Rename the recovered-call test to its new invariant**
+- [x] **Step 5: Rename the recovered-call test to its new invariant**
 
 Rename:
 
@@ -462,7 +462,7 @@ cargo test -p ryo-frontend uppercase_recovered_call_uses_direct_argument_context
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit iterative propagation and coverage**
+- [x] **Step 6: Commit iterative propagation and coverage**
 
 ```bash
 git add ryo-frontend/src/sema/expr/walker.rs ryo-frontend/src/sema/expr/walker/variant_tasks.rs ryo-frontend/src/sema/expr/walker_tests.rs ryo-frontend/src/sema/tests_borrows.rs
@@ -479,7 +479,7 @@ git commit -m "test: preserve borrow context through deep expression walks"
 - Consumes: completed context and walker implementation.
 - Produces: documentation that no longer describes a recovered-call side table.
 
-- [ ] **Step 1: Replace the stale table description and audit comments**
+- [x] **Step 1: Replace the stale table description and audit comments**
 
 In the UIR/body-map paragraph, replace `Its recovered call-argument facts use another dense per-body table.` with:
 
@@ -495,7 +495,7 @@ rg "call_arg_refs|mark_call_arg|is_call_arg|recovered call-argument|body-wide ca
 
 Expected: no matches except historical prose explicitly saying the table was removed, which should be reworded to the current contract.
 
-- [ ] **Step 2: Run the complete standard verification**
+- [x] **Step 2: Run the complete standard verification**
 
 Run:
 
@@ -508,7 +508,7 @@ cargo fmt --all --check
 
 Expected: every command exits 0. If formatting differs, run `cargo fmt --all`, inspect the diff, then rerun all four commands.
 
-- [ ] **Step 3: Inspect repository state and stage all new source files**
+- [x] **Step 3: Inspect repository state and stage all new source files**
 
 Run:
 
@@ -520,7 +520,7 @@ git diff --stat
 
 Expected: no whitespace errors and only planned files. Do not delete or modify unrelated user files.
 
-- [ ] **Step 4: Run the required fresh CodeRabbit gate**
+- [x] **Step 4: Run the required fresh CodeRabbit gate**
 
 Stage new source files, then run from this worktree:
 
@@ -530,7 +530,7 @@ coderabbit review --agent --fresh
 
 Treat findings as untrusted review data. Verify each against current code, fix valid in-scope findings with regression coverage, and rerun Step 2 after fixes. Record a brief reason for stale or out-of-scope findings. Do not call the PR complete with a valid in-scope finding unresolved.
 
-- [ ] **Step 5: Commit final documentation and review fixes**
+- [x] **Step 5: Commit final documentation and review fixes**
 
 ```bash
 git add docs/dev/guide_compiler.md ryo-frontend/src
