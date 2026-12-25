@@ -401,6 +401,25 @@ fn rejected_recovery_distinguishes_slice_bound_expectations() {
 }
 
 #[test]
+fn try_delimiters_do_not_inherit_catch() {
+    for (src, expected) in [
+        (
+            "fn main():\n\tx = try identity(obj.field{x=1})\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ',', or ')'",
+        ),
+        (
+            "fn main():\n\tx = try arr[obj.field{x=1}]\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ':', or ']'",
+        ),
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, expected);
+        assert!(!diags[0].message.contains("'catch'"));
+    }
+}
+
+#[test]
 fn rejected_recovery_preserves_condition_terminators() {
     for (src, expected) in [
         (

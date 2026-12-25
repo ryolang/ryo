@@ -10,7 +10,7 @@ use super::{FuncCtx, NeverMode, Scope, Sema, SemaExprContext, analyze_expr_with}
 use ryo_core::diag::{Diag, DiagCode};
 use ryo_core::tir::{ParamMode, TirRef};
 use ryo_core::types::{StringId, TypeId, TypeKind, ViewKind};
-use ryo_core::uir::{InstData, InstRef, InstTag, MethodCallView, Span};
+use ryo_core::uir::{InstRef, MethodCallView, Span};
 
 /// M11: `color.red(5)` where `color` is an enum. Method analysis can
 /// receive the enum *type* as the receiver. Name the enum and point at
@@ -26,11 +26,8 @@ pub(super) fn lowercase_enum_method_receiver_recovery(
     method: StringId,
     span: Span,
 ) -> Option<TirRef> {
-    if let InstTag::Var = fcx.uir().inst(receiver).tag {
-        let name = match fcx.uir().inst(receiver).data {
-            InstData::Var(name) => name,
-            _ => unreachable!("Var must carry InstData::Var"),
-        };
+    if let Some(name) = super::candidates::unqualified_variable_candidate_name(&fcx.uir(), receiver)
+    {
         if scope.lookup(name).is_none() && sema.enum_types.contains_key(&name) {
             let raw = sema.pool.str(name);
             let mut chars = raw.chars();

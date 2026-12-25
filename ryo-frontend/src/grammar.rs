@@ -232,7 +232,8 @@ fn recovery_delimiter(
             colon: false,
             something_else: false,
         }),
-        ..*context
+        arm: context.arm,
+        catch: false,
     }
 }
 
@@ -244,7 +245,8 @@ fn recovery_condition() -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryCo
             colon: false,
             something_else: true,
         }),
-        ..*context
+        arm: context.arm,
+        catch: false,
     }
 }
 
@@ -258,7 +260,8 @@ fn recovery_slice_bound(
             colon: first,
             something_else: false,
         }),
-        ..*context
+        arm: context.arm,
+        catch: false,
     }
 }
 

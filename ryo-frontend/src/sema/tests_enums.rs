@@ -507,6 +507,28 @@ fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
 }
 
 #[test]
+fn parenthesized_lowercase_enum_receiver_preserves_recovery() {
+    let src = "enum color:\n\tred(v: int)\n\nfn main():\n\tc = (color).red(5)\n";
+    let (_t, diags, _p) = run_with_errors(src);
+    let diag = diags
+        .iter()
+        .find(|d| d.code == DiagCode::UnknownEnum)
+        .expect("UnknownEnum must fire");
+    let help = diag
+        .notes
+        .iter()
+        .map(|note| note.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("'Color'") && help.contains("'Color.red(...)'"),
+        "got {:?}",
+        help
+    );
+    assert_eq!(diags.len(), 1, "exactly one error: {diags:?}");
+}
+
+#[test]
 fn tuple_variant_arity_words_by_position_not_synthesized_names() {
     // `Opt.Some()` / `Opt.Some(1, 2)`: the tuple payload's "0" field
     // name is synthesized — the messages count positional arguments

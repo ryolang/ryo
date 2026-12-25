@@ -2,7 +2,7 @@ use super::{FuncCtx, Scope, Sema};
 use ryo_core::diag::{Diag, DiagCode, ParseDiag};
 use ryo_core::extra::enum_lit_extra;
 use ryo_core::types::{StringId, TypeId, VariantKind};
-use ryo_core::uir::{InstRef, Span, UirCandidateRecovery, UirVariantForm};
+use ryo_core::uir::{InstData, InstRef, InstTag, Span, UirCandidateRecovery, UirVariantForm};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedEnumLit {
@@ -438,6 +438,28 @@ pub(crate) fn resolve_optional_match_error_path(
         ),
     ));
     Some(Err(()))
+}
+
+pub(crate) fn unqualified_variable_candidate_name(
+    uir: &ryo_core::uir::UirBody<'_>,
+    node: InstRef,
+) -> Option<StringId> {
+    match uir.inst(node).tag {
+        InstTag::Var => match uir.inst(node).data {
+            InstData::Var(name) => Some(name),
+            _ => None,
+        },
+        InstTag::ErrorConstruct => {
+            let (name, _, _, view) = uir.error_construct_view(node);
+            (view.form.recovery == UirCandidateRecovery::UnqualifiedName
+                && !view.form.positional
+                && !view.form.named_parens
+                && !view.form.mixed_fields
+                && view.fields().next().is_none())
+            .then_some(name)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn unqualified_call_candidate_name(

@@ -288,8 +288,7 @@ pub(super) fn analyze_error_candidate_with_skips(
         }
         Candidate::Call => {
             let (name, _, _, view) = fcx.uir().error_construct_view(r);
-            let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
+            let words: Vec<_> = view.fields().map(|(_, value)| value.raw()).collect();
             let view = CallView {
                 name,
                 args: ExtraList::new(&words),
