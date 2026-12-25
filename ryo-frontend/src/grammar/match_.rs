@@ -246,14 +246,7 @@ where
 
         let named_target = choice((
             lit_value.map_with(|_, e: &mut Mx<'a, '_, I>| {
-                let span = e.span();
-                e.emit(Rich::custom(
-                    span,
-                    ParseDiag::Message(
-                        "literal field patterns inside variant braces are not supported yet".into(),
-                    ),
-                ));
-                PatternVariantArgTarget::Wildcard
+                PatternVariantArgTarget::UnsupportedLiteral(crate::spans::cspan(e.span()))
             }),
             ident.map_with(|(name, _), e: &mut Mx<'a, '_, I>| {
                 if e.state().pool.str(name) == "_" {
@@ -306,6 +299,26 @@ where
             } else {
                 CandidateRecovery::UnqualifiedName
             };
+            if recovery != CandidateRecovery::RejectedSyntax
+                && let Some((payload, _, _)) = args.as_ref()
+                && !payload.by_position
+            {
+                for index in 0..e.state().variant_arg_list(payload.list).len() {
+                    let span = match e.state().variant_arg_list(payload.list)[index].target {
+                        PatternVariantArgTarget::UnsupportedLiteral(span) => Some(span),
+                        _ => None,
+                    };
+                    if let Some(span) = span {
+                        e.emit(Rich::custom(
+                            SimpleSpan::new(span.source, span.start..span.end),
+                            ParseDiag::Message(
+                                "literal field patterns inside variant braces are not supported yet"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                }
+            }
             if recovery == CandidateRecovery::RejectedSyntax {
                 let (_, token, args_span) = args.as_ref().expect("rejected payload has args");
                 let error = <Rich<'a, Token, SimpleSpan, ParseDiag> as LabelError<

@@ -162,8 +162,7 @@ pub struct PatternVariantArgs {
 
 /// One payload argument of a [`PatternKind::Variant`] pattern. Paren
 /// (positional) binds carry `name: None`; brace (named) binds carry the
-/// field name. Payload literals are deferred with nested patterns —
-/// the target binds or skips only.
+/// field name. Payload literals are deferred with nested patterns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatternVariantArg {
     pub name: Option<StringId>,
@@ -171,11 +170,13 @@ pub struct PatternVariantArg {
 }
 
 /// What a [`PatternVariantArg`] does with its payload slot: `_` skips
-/// it, an identifier binds it.
+/// it, an identifier binds it, and an unsupported literal retains its
+/// recovery span until candidate classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternVariantArgTarget {
     Wildcard,
     Bind(StringId),
+    UnsupportedLiteral(Span),
 }
 
 /// One field of a [`PatternKind::Anon`] pattern. A pun (`{q, r}`)

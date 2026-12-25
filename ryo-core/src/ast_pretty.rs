@@ -1043,7 +1043,8 @@ fn write_pattern(
                 let argv = ast.variant_arg_list(args.list);
                 for (i, arg) in argv.iter().enumerate() {
                     let target = match arg.target {
-                        PatternVariantArgTarget::Wildcard => "_".to_string(),
+                        PatternVariantArgTarget::Wildcard
+                        | PatternVariantArgTarget::UnsupportedLiteral(_) => "_".to_string(),
                         PatternVariantArgTarget::Bind(bind) => pool.str(bind).to_string(),
                     };
                     let line = match arg.name {

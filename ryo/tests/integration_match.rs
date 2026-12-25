@@ -1200,3 +1200,41 @@ fn match_fallthrough_before_diverging_arm_preserves_owned_result_aot() {
         "0123456789012345678901234567890123456789!\n",
     );
 }
+
+#[test]
+fn rejected_lowercase_payload_preserves_single_parser_diagnostic() {
+    let temp_dir = TempDir::new().expect("temp");
+    let code = "fn main():\n\tvalue = 1\n\tmatch value:\n\t\tcircle(x): x\n\t\t_: 0\n";
+    let test_file = create_test_file(temp_dir.path(), "match_lowercase_payload.ryo", code);
+    let output = run_ryo_command(&["run", "match_lowercase_payload.ryo"], &test_file)
+        .expect("run lowercase payload pattern");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("found '(' expected '.', or ':'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("undefined variable") && !stderr.contains("E0131"),
+        "recovered arm must not add semantic diagnostics: {stderr}"
+    );
+}
+
+#[test]
+fn rejected_lowercase_payload_skips_statement_body_diagnostics() {
+    let temp_dir = TempDir::new().expect("temp");
+    let code = "fn main():\n\tvalue = 1\n\tmatch value:\n\t\tcircle(x): return x\n\t\t_: 0\n";
+    let test_file = create_test_file(temp_dir.path(), "match_lowercase_payload_stmt.ryo", code);
+    let output = run_ryo_command(&["run", "match_lowercase_payload_stmt.ryo"], &test_file)
+        .expect("run lowercase payload pattern with statement body");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("found '(' expected '.', or ':'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("undefined variable") && !stderr.contains("E0131"),
+        "recovered arm must not add semantic diagnostics: {stderr}"
+    );
+}
