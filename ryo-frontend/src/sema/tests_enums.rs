@@ -429,6 +429,31 @@ fn qualified_unqualified_recovery_cannot_construct_or_resolve_a_value() {
 }
 
 #[test]
+fn rejected_lowercase_brace_does_not_emit_semantic_cascades() {
+    let src = "fn main():\n\tx = obj.field{value=missing()}\n";
+    let mut pool = InternPool::new();
+    let (ast, parse_diags) = crate::parse::parse_source(src, &mut pool).expect("parser recovery");
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
+    let mut context = CompilationContext::with_pool(pool);
+    analyze(
+        &uir,
+        &mut sink,
+        src,
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    let diags = sink.into_diags();
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].code, DiagCode::ParseError);
+    assert!(!any_code(&diags, DiagCode::UndefinedVariable));
+    assert!(!any_code(&diags, DiagCode::UndefinedFunction));
+}
+
+#[test]
 fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
     // `color.red(5)` parses as a method call — the variant-construct
     // rule only claims uppercase-led receivers — and `color` is an

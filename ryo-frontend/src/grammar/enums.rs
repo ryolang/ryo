@@ -4,23 +4,64 @@
 //! I-193 slice). Split out of `grammar.rs` to stay under the
 //! file-length limit (R2). Variant *construction* does not live here:
 //! it folds out of the shared expression grammar's postfix
-//! method/field ops (see `type_name_ident` in `grammar.rs`), so it
+//! method/field ops (see `bare_ident` in `grammar.rs`), so it
 //! costs nothing on the plain-identifier hot path.
 
 use super::*;
-use chumsky::input::ValueInput;
+use chumsky::{
+    error::{LabelError, RichPattern},
+    input::ValueInput,
+    util::MaybeRef,
+};
+
+fn unexpected_postfix_token<'a, I>(
+    token: Token,
+    span: SimpleSpan,
+    in_function: bool,
+) -> Rich<'a, Token, SimpleSpan, ParseDiag>
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+{
+    let mut expected = vec![
+        RichPattern::Token(MaybeRef::Val(Token::LParen)),
+        RichPattern::Token(MaybeRef::Val(Token::Dot)),
+        RichPattern::Token(MaybeRef::Val(Token::LBracket)),
+        RichPattern::Token(MaybeRef::Val(Token::Mul)),
+        RichPattern::Token(MaybeRef::Val(Token::Div)),
+        RichPattern::Token(MaybeRef::Val(Token::Percent)),
+        RichPattern::Token(MaybeRef::Val(Token::Add)),
+        RichPattern::Token(MaybeRef::Val(Token::Sub)),
+        RichPattern::Token(MaybeRef::Val(Token::LtEq)),
+        RichPattern::Token(MaybeRef::Val(Token::GtEq)),
+        RichPattern::Token(MaybeRef::Val(Token::Lt)),
+        RichPattern::Token(MaybeRef::Val(Token::Gt)),
+        RichPattern::Token(MaybeRef::Val(Token::EqEq)),
+        RichPattern::Token(MaybeRef::Val(Token::NotEq)),
+        RichPattern::Token(MaybeRef::Val(Token::And)),
+        RichPattern::Token(MaybeRef::Val(Token::Or)),
+        RichPattern::SomethingElse,
+    ];
+    if in_function {
+        expected.push(RichPattern::Token(MaybeRef::Val(Token::Dedent)));
+    } else {
+        expected.push(RichPattern::EndOfInput);
+    }
+    <Rich<'a, Token, SimpleSpan, ParseDiag> as LabelError<
+        'a,
+        I,
+        RichPattern<'a, Token>,
+    >>::expected_found(expected, Some(MaybeRef::Val(token)), span)
+}
 
 /// `EnumName.Variant{...}` — named variant construction (M11).
 /// Sits between the method op and `field_op` in the postfix choice:
 /// like the method op it requires more than `.name`, so `field_op`
 /// backtracks here when no `{` follows. The receiver gate reads
-/// `postfix_head_enum` (set by the postfix fold) BEFORE the `{` is
-/// consumed: for a lowercase receiver the alternative fails after
-/// `.name` and `field_op` claims the field access, leaving `{...}`
-/// unconsumed — `obj.field{...}` keeps its historical
-/// field-access-then-garbage parse (the lowercase pin in
-/// `grammar/enum_tests.rs`). `try_map_with` runs the gate in both
-/// emit and check mode.
+/// `postfix_head_ident` (set by the postfix fold) BEFORE the `{` is
+/// consumed: it requires a bare receiver, so a computed expression
+/// keeps its field-access-then-garbage parse. Identifier case only
+/// selects legacy recovery metadata and its structured diagnostic.
+/// `try_map_with` runs the gate in both emit and check mode.
 ///
 /// The content has one recovery: `Shape.Rectangle{1.0, 2.0}` —
 /// values without `name =` prefixes. Named content is tried first
@@ -59,32 +100,54 @@ where
         .collect::<Vec<ExprId>>()
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
         .map(BraceContent::Positional);
+    let open_brace = just(Token::LBrace)
+        .rewind()
+        .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()));
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
-            if e.state().postfix_head_enum.is_some() {
+            if e.state().postfix_head_ident.is_some() {
                 Ok(Ident::new(name, crate::spans::cspan(e.span())))
             } else {
                 Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
             }
         })
+        .then(open_brace)
         .then(named_content.or(positional_content))
-        .map_with(|(variant, content), e: &mut Mx<'a, '_, I>| {
-            let span = e.span();
-            match content {
-                BraceContent::Named(inits) => PostfixOp::NamedConstruct(variant, inits, span),
-                BraceContent::Positional(values) => {
-                    PostfixOp::RecoveredPositionalBraces(variant, values, span)
+        .map_with(
+            |((variant, (token, token_span)), content), e: &mut Mx<'a, '_, I>| {
+                let span = e.span();
+                let rejected = !errors::is_uppercase_name(variant.name, &e.state().pool);
+                if rejected {
+                    let in_function = e.state().function_statement_depth.is_some();
+                    e.emit(unexpected_postfix_token::<I>(
+                        token,
+                        token_span,
+                        in_function,
+                    ));
                 }
-            }
-        })
+                let recovery = if rejected {
+                    CandidateRecovery::RejectedSyntax
+                } else {
+                    CandidateRecovery::None
+                };
+                match content {
+                    BraceContent::Named(inits) => {
+                        PostfixOp::NamedConstruct(variant, inits, span, recovery)
+                    }
+                    BraceContent::Positional(values) => {
+                        PostfixOp::RecoveredPositionalBraces(variant, values, span, recovery)
+                    }
+                }
+            },
+        )
 }
 
 /// `Shape.Circle 5.0` — a variant construction with the argument
 /// list's parens missing: an expression-start token follows the
 /// variant name on the same line (a Newline/Dedent token would sit
 /// between otherwise, failing the trailing `expr`). Gated on the
-/// enum-candidate receiver hint so `obj.field <anything>` keeps its
-/// historical parse; sits before `field_op` so the recovery claims
+/// bare-receiver hint so computed field accesses keep their historical
+/// parse; sits before `field_op` so the recovery claims
 /// the field access when it fires.
 ///
 /// The payload may not begin with `-`: that token continues a binary
@@ -100,16 +163,39 @@ where
 {
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
-            if e.state().postfix_head_enum.is_some() {
+            if e.state().postfix_head_ident.is_some() {
                 Ok(Ident::new(name, crate::spans::cspan(e.span())))
             } else {
                 Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
             }
         })
-        .then(just(Token::Sub).not().ignore_then(expr))
-        .map_with(|(variant, arg), e: &mut Mx<'a, '_, I>| {
-            PostfixOp::RecoveredMissingParens(variant, arg, e.span())
-        })
+        .then(
+            just(Token::Sub).not().ignore_then(
+                any()
+                    .rewind()
+                    .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()))
+                    .then(expr),
+            ),
+        )
+        .map_with(
+            |(variant, ((token, token_span), arg)), e: &mut Mx<'a, '_, I>| {
+                let rejected = !errors::is_uppercase_name(variant.name, &e.state().pool);
+                if rejected {
+                    let in_function = e.state().function_statement_depth.is_some();
+                    e.emit(unexpected_postfix_token::<I>(
+                        token,
+                        token_span,
+                        in_function,
+                    ));
+                }
+                let recovery = if rejected {
+                    CandidateRecovery::RejectedSyntax
+                } else {
+                    CandidateRecovery::None
+                };
+                PostfixOp::RecoveredMissingParens(variant, arg, e.span(), recovery)
+            },
+        )
 }
 
 /// A unit, positional, or named payload. The first parenthesized element
@@ -444,14 +530,14 @@ impl PostfixOp {
     pub(super) fn with_span(self, new: SimpleSpan) -> Self {
         match self {
             PostfixOp::Method(name, args, _) => PostfixOp::Method(name, args, new),
-            PostfixOp::NamedConstruct(name, inits, _) => {
-                PostfixOp::NamedConstruct(name, inits, new)
+            PostfixOp::NamedConstruct(name, inits, _, recovery) => {
+                PostfixOp::NamedConstruct(name, inits, new, recovery)
             }
-            PostfixOp::RecoveredPositionalBraces(name, values, _) => {
-                PostfixOp::RecoveredPositionalBraces(name, values, new)
+            PostfixOp::RecoveredPositionalBraces(name, values, _, recovery) => {
+                PostfixOp::RecoveredPositionalBraces(name, values, new, recovery)
             }
-            PostfixOp::RecoveredMissingParens(name, arg, _) => {
-                PostfixOp::RecoveredMissingParens(name, arg, new)
+            PostfixOp::RecoveredMissingParens(name, arg, _, recovery) => {
+                PostfixOp::RecoveredMissingParens(name, arg, new, recovery)
             }
             PostfixOp::Field(field, _) => PostfixOp::Field(field, new),
             PostfixOp::Missing => PostfixOp::Missing,

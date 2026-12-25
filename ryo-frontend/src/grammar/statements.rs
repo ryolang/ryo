@@ -941,8 +941,13 @@ fn function_def_parser<'a, I>(
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
-    let ident = select! { Token::Ident(name) => name }
-        .map_with(|name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())));
+    let ident = select! { Token::Ident(name) => name }.map_with(|name, e: &mut Mx<'a, '_, I>| {
+        if e.state().function_statement_depth.is_none() {
+            let depth = e.state().recovery_checkpoints.len();
+            e.state().function_statement_depth = Some(depth);
+        }
+        Ident::new(name, crate::spans::cspan(e.span()))
+    });
 
     let param_mode = choice((
         just(Token::Move).to(ParamMode::Move),

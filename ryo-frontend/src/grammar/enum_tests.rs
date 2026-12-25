@@ -42,6 +42,22 @@ fn field_access(ast: &Ast, expr: ExprId) -> (ExprId, Ident) {
     }
 }
 
+fn public_diags(input: &str) -> (Ast, Vec<ryo_core::diag::Diag>) {
+    let mut pool = InternPool::new();
+    crate::parse::parse_source(input, &mut pool).expect("parser recovery")
+}
+
+fn postfix_error(found: &str, in_function: bool) -> String {
+    let terminator = if in_function {
+        "'<dedent>'"
+    } else {
+        "end of input"
+    };
+    format!(
+        "found '{found}' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', something else, or {terminator}"
+    )
+}
+
 /// The name of a plain `TypeExprKind::Name`, panicking otherwise.
 fn type_name(texpr: &TypeExpr) -> StringId {
     match texpr.kind {
@@ -222,16 +238,62 @@ fn uppercase_receiver_with_parens_is_variant_construct() {
 
 #[test]
 fn lowercase_brace_after_field_access_stays_an_error() {
-    // `obj.field{...}` does NOT become a construct: the brace form is
-    // only claimed for uppercase-led receivers, so this stays the
-    // historical field-access-then-garbage syntax error.
-    let (ok, ast, errs, _pool) = lex_and_parse_recovering("obj.field{x=1}\n");
+    let src = "fn main():\n\tx = obj.field{x=1}\n";
+    let (ok, ast, errs, _pool) = lex_and_parse_recovering(src);
     assert!(ok, "recovery must produce a partial program");
-    assert!(!errs.is_empty(), "expected a parse error, got none");
-    assert!(
-        matches!(ast.stmt(only_stmt(&ast)).kind, StmtKind::Error),
-        "expected the broken line to recover to an Error statement"
-    );
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    assert!(matches!(errs[0].reason(), RichReason::ExpectedFound { .. }));
+    let main = fn_def(&ast, only_stmt(&ast));
+    let candidate = variant_construct(&ast, assign_value(&ast, fn_body(&ast, main)[0]));
+    assert_eq!(candidate.recovery, CandidateRecovery::RejectedSyntax);
+
+    let (_, diags) = public_diags(src);
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].code, ryo_core::diag::DiagCode::ParseError);
+    assert_eq!(diags[0].message, postfix_error("{", true));
+    assert_eq!(diags[0].span.start, src.find('{').unwrap());
+}
+
+#[test]
+fn lowercase_brace_at_top_level_uses_end_of_input_diagnostic() {
+    let src = "x = obj.field{x=1}\n";
+    let (_, diags) = public_diags(src);
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].message, postfix_error("{", false));
+    assert_eq!(diags[0].span.start, src.find('{').unwrap());
+}
+
+#[test]
+fn lowercase_missing_parens_preserve_legacy_error_and_recovery() {
+    for (argument, found) in [("1", "1"), ("missing()", "missing")] {
+        let src = format!("fn main():\n\tx = obj.field {argument}\n");
+        let (ok, ast, errs, _pool) = lex_and_parse_recovering(&src);
+        assert!(ok);
+        assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+        let main = fn_def(&ast, only_stmt(&ast));
+        let candidate = variant_construct(&ast, assign_value(&ast, fn_body(&ast, main)[0]));
+        assert_eq!(candidate.recovery, CandidateRecovery::RejectedSyntax);
+        let args = candidate.args.expect("recovered payload");
+        assert!(args.positional.is_some());
+
+        let (_, diags) = public_diags(&src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, postfix_error(found, true));
+        assert_eq!(diags[0].span.start, src.find(found).unwrap());
+    }
+}
+
+#[test]
+fn function_context_resets_before_top_level_recovery() {
+    let src = "fn helper():\n\tx = obj.field{x=1}\ny = obj.other{x=1}\n";
+    let (_, diags) = public_diags(src);
+    assert_eq!(diags.len(), 2, "unexpected diagnostics: {diags:?}");
+    assert!(diags.iter().any(|diag| {
+        diag.message == postfix_error("{", true) && diag.span.start == src.find('{').unwrap()
+    }));
+    assert!(diags.iter().any(|diag| {
+        diag.message == postfix_error("{", false) && diag.span.start == src.rfind('{').unwrap()
+    }));
 }
 
 #[test]
