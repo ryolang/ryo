@@ -42,6 +42,22 @@ fn error_return_constructs_and_runs_aot() {
 }
 
 #[test]
+fn rejected_missing_parens_span_renders_without_internal_error() {
+    let src = "fn main():\n\tx = obj.field 1\n";
+    let temp_dir = TempDir::new().expect("temp");
+    let test_file = create_test_file(temp_dir.path(), "rejected_missing_parens.ryo", src);
+    let output = run_ryo_command(&["run", "rejected_missing_parens.ryo"], &test_file)
+        .expect("run rejected missing-parens source");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("E0100"), "unexpected diagnostics: {stderr}");
+    assert!(
+        !stderr.contains("internal compiler error"),
+        "invalid rejected-token span: {stderr}"
+    );
+}
+
+#[test]
 fn lowercase_error_declaration_has_only_the_targeted_diagnostic() {
     let src = "error timeout\nfn main():\n\tvalue = timeout\n\tother = timeout()\n\tprint(value)\n\tprint(other)\n";
     let temp_dir = TempDir::new().expect("temp");

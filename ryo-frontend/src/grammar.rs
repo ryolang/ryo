@@ -40,6 +40,27 @@ use statements::*;
 // Stable entry point — external callers use `crate::grammar::program_parser`.
 pub use statements::program_parser;
 
+#[derive(Clone, Copy, Debug)]
+enum ArmRecovery {
+    Match,
+    Catch,
+    Handler,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryDelimiter {
+    close: Token,
+    comma: bool,
+    colon: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PostfixRecoveryContext {
+    delimiter: Option<RecoveryDelimiter>,
+    arm: Option<ArmRecovery>,
+    catch: bool,
+}
+
 /// Chumsky parse state: the [`Ast`] arenas under construction plus
 /// the compilation's intern pool. Identifiers and string literals
 /// arrive pre-interned from the lexer, but positional field keys
@@ -129,34 +150,30 @@ impl std::ops::DerefMut for ParseState {
     }
 }
 
-/// Chumsky parser-state integration: the rewind-truncation no-op
-/// `Inspector` hooks. The parser builds directly into the `Ast`
-/// arenas via `map_with`/`foldl_with` closures that call
+/// Chumsky parser-state integration. The parser builds directly into
+/// the `Ast` arenas via `map_with`/`foldl_with` closures that call
 /// `e.state()`; the `ParseState` is the arena half of the parser
 /// state, paired with the intern pool.
 ///
-/// The `Inspector` hooks are deliberately no-ops. A failed
-/// alternative (`or`/`choice` backtracking, `repeated` iteration
-/// rollbacks, error recovery) can push nodes before it fails, and
-/// those nodes stay in the arenas as unreachable orphans: the arenas
-/// are append-only and ids are stable, so a rewind can never
-/// invalidate a node that a kept id still references — the failed
-/// branch's ids simply never escape into a kept node. Orphans cost
-/// nothing downstream: consumers reach nodes only by following ids
-/// out of `top_level`, and the whole `Ast` is dropped once astgen
-/// has lowered it. On valid inputs speculation almost never pushes
-/// before failing (alternatives die on their first token), so the
-/// orphan count is zero in practice; the parser tests in
-/// `arena_tests.rs` assert that over the example corpus.
+/// AST rollback stays a no-op. A failed alternative can push nodes
+/// before it fails, and those nodes stay in the arenas as unreachable
+/// orphans: the arenas are append-only and ids are stable, so a rewind
+/// can never invalidate a node that a kept id still references — the
+/// failed branch's ids simply never escape into a kept node. Orphans
+/// cost nothing downstream: consumers reach nodes only by following ids
+/// out of `top_level`, and the whole `Ast` is dropped once astgen has
+/// lowered it. On valid inputs speculation almost never pushes before
+/// failing (alternatives die on their first token), so the orphan count
+/// is zero in practice; the parser tests in `arena_tests.rs` assert
+/// that over the example corpus.
 ///
-/// The alternative — snapshotting the arena lengths in `on_save` and
-/// truncating in `on_rewind`, chumsky's `TruncateState` pattern —
-/// was measured to cost ~20% of total parse time
-/// (`parse_large` in `ryo-frontend/benches/frontend.rs`): chumsky
-/// checkpoints at every `choice`/`repeated` boundary, so the hooks
-/// fire constantly even though they almost always truncate nothing.
-/// Exact arenas are not worth that; the `Ast` is a transient
-/// parse-to-astgen buffer, not a long-lived structure.
+/// Chumsky `map_ctx` scopes and restores postfix recovery contexts on
+/// every parser exit, so Inspector checkpoints remain free of recovery
+/// state. Snapshotting and truncating every arena instead was measured
+/// to cost ~20% of total parse time (`parse_large` in
+/// `ryo-frontend/benches/frontend.rs`): chumsky checkpoints at every
+/// `choice`/`repeated` boundary. Exact arenas are not worth that; the
+/// `Ast` is a transient parse-to-astgen buffer, not a long-lived structure.
 impl<'src, I: chumsky::input::Input<'src>> chumsky::inspector::Inspector<'src, I> for ParseState {
     type Checkpoint = ();
 
@@ -171,16 +188,64 @@ impl<'src, I: chumsky::input::Input<'src>> chumsky::inspector::Inspector<'src, I
     }
 }
 
-/// Parser extra: `Rich` errors carrying a typed [`ParseDiag`] payload
-/// (chumsky 0.13's `RichReason::Custom(C)` parameter), the [`Ast`]
-/// arena as state, no context. Every grammar rule below is
-/// parameterized over it.
-type PExtra<'a> = extra::Full<Rich<'a, Token, SimpleSpan, ParseDiag>, ParseState, ()>;
+/// Parser extra: `Rich` errors carrying a typed [`ParseDiag`] payload,
+/// the [`Ast`] arena as state, and the scoped postfix recovery context.
+type PExtra<'a> =
+    extra::Full<Rich<'a, Token, SimpleSpan, ParseDiag>, ParseState, PostfixRecoveryContext>;
 
 /// `MapExtra` with our extra config. Annotating `map_with` closure
 /// parameters with it pins the `E` type parameter that `e.state()`
 /// otherwise cannot infer.
 type Mx<'a, 'b, I> = MapExtra<'a, 'b, I, PExtra<'a>>;
+
+fn with_postfix_recovery_context<'a, I, P, O>(
+    parser: P,
+    update: impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone + 'a,
+) -> impl Parser<'a, I, O, PExtra<'a>> + Clone + 'a
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+    P: Parser<'a, I, O, PExtra<'a>> + Clone + 'a,
+    O: 'a,
+{
+    map_ctx(update, parser)
+}
+
+fn enter_arm_recovery(
+    arm: ArmRecovery,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |_| PostfixRecoveryContext {
+        arm: Some(arm),
+        delimiter: None,
+        catch: false,
+    }
+}
+
+fn recovery_delimiter(
+    close: Token,
+    comma: bool,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close,
+            comma,
+            colon: false,
+        }),
+        ..*context
+    }
+}
+
+fn recovery_slice_bound(
+    first: bool,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close: Token::RBracket,
+            comma: false,
+            colon: first,
+        }),
+        ..*context
+    }
+}
 
 fn bare_ident<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> Option<Ident>
 where
@@ -294,13 +359,14 @@ where
     // `.` is far cheaper than one per alternative (`with_span` below).
     let method_op = select! { Token::Ident(name) => name }
         .map_with(|name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())))
-        .then(
+        .then(with_postfix_recovery_context(
             enums::paren_arg(expr.clone())
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
                 .collect::<Vec<_>>()
                 .delimited_by(just(Token::LParen), just(Token::RParen)),
-        )
+            recovery_delimiter(Token::RParen, true),
+        ))
         .map_with(|(method, args), e: &mut Mx<'a, '_, I>| {
             PostfixOp::Method(method, args, e.span())
         });
@@ -353,11 +419,15 @@ where
     // Trying slice before index (or vice versa) would push the
     // leading expression's arena nodes and then fail on the
     // missing `:`/`]`, leaking orphan nodes.
+    let first_bound =
+        with_postfix_recovery_context(expr.clone().or_not(), recovery_slice_bound(true));
+    let second_bound =
+        with_postfix_recovery_context(expr.clone().or_not(), recovery_slice_bound(false));
     let bracket_op = just(Token::LBracket)
-        .ignore_then(expr.clone().or_not())
+        .ignore_then(first_bound)
         .then(
             just(Token::Colon)
-                .ignore_then(expr.clone().or_not())
+                .ignore_then(second_bound)
                 .then_ignore(just(Token::RBracket))
                 .map(Some)
                 .or(just(Token::RBracket).to(None)),
@@ -641,14 +711,15 @@ where
                 .map_with(|name, e: &mut Mx<'a, '_, I>| {
                     Ident::new(name, crate::spans::cspan(e.span()))
                 })
-                .then(
+                .then(with_postfix_recovery_context(
                     field_init
                         .clone()
                         .separated_by(just(Token::Comma))
                         .allow_trailing()
                         .collect::<Vec<_>>()
                         .delimited_by(just(Token::LBrace), just(Token::RBrace)),
-                )
+                    recovery_delimiter(Token::RBrace, true),
+                ))
                 .map_with(|(name, fields), e: &mut Mx<'a, '_, I>| {
                     let span = crate::spans::cspan(e.span());
                     e.state().struct_literal(Some(name), &fields, span)
@@ -661,22 +732,25 @@ where
             // consume input. `{}` stays reserved for the future
             // empty map literal: diagnosed, and recovered as an
             // empty literal so the rest of the file still parses.
-            let anon_struct_literal = field_init
-                .clone()
-                .separated_by(just(Token::Comma))
-                .allow_trailing()
-                .collect::<Vec<_>>()
-                .delimited_by(just(Token::LBrace), just(Token::RBrace))
-                .validate(|fields, e: &mut Mx<'a, '_, I>, emitter| {
-                    if fields.is_empty() {
-                        emitter.emit(Rich::custom(e.span(), ParseDiag::EmptyAnonStruct));
-                    }
-                    fields
-                })
-                .map_with(|fields, e: &mut Mx<'a, '_, I>| {
-                    let span = crate::spans::cspan(e.span());
-                    e.state().struct_literal(None, &fields, span)
-                });
+            let anon_struct_literal = with_postfix_recovery_context(
+                field_init
+                    .clone()
+                    .separated_by(just(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+                recovery_delimiter(Token::RBrace, true),
+            )
+            .validate(|fields, e: &mut Mx<'a, '_, I>, emitter| {
+                if fields.is_empty() {
+                    emitter.emit(Rich::custom(e.span(), ParseDiag::EmptyAnonStruct));
+                }
+                fields
+            })
+            .map_with(|fields, e: &mut Mx<'a, '_, I>| {
+                let span = crate::spans::cspan(e.span());
+                e.state().struct_literal(None, &fields, span)
+            });
 
             let ident_expr =
                 select! { Token::Ident(name) => name }.map_with(|name, e: &mut Mx<'a, '_, I>| {
@@ -732,7 +806,7 @@ where
             // behind (the Ast checkpoint hooks are deliberate no-ops
             // — see `successful_parses_leave_no_orphan_nodes`).
             let paren_or_tuple = just(Token::LParen)
-                .ignore_then(
+                .ignore_then(with_postfix_recovery_context(
                     just(Token::RParen).to(None).or(expr
                         .clone()
                         .then(
@@ -748,7 +822,8 @@ where
                                 .or(just(Token::RParen).to(None)),
                         )
                         .map(Some)),
-                )
+                    recovery_delimiter(Token::RParen, true),
+                ))
                 .validate(|body, e: &mut Mx<'a, '_, I>, emitter| {
                     if body.is_none() {
                         emitter.emit(Rich::custom(e.span(), ParseDiag::UnitParen));

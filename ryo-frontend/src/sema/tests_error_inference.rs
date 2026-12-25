@@ -436,6 +436,55 @@ fn lowercase_named_candidate_calls_build_the_same_inferred_graph() {
 }
 
 #[test]
+fn invalid_direct_recovery_states_do_not_create_call_edges() {
+    for recovery in [
+        ryo_core::uir::UirCandidateRecovery::MethodCall,
+        ryo_core::uir::UirCandidateRecovery::RejectedSyntax,
+    ] {
+        let mut pool = InternPool::new();
+        let first = pool.intern_str("first");
+        let second = pool.intern_str("second");
+        let int = pool.intern_str("int");
+        let mut builder = ryo_core::uir::UirBuilder::new();
+        let value = builder.int_literal(1, Span::EMPTY);
+        let call = builder.error_construct(
+            second,
+            None,
+            None,
+            ryo_core::uir::UirVariantForm {
+                positional: true,
+                named_parens: false,
+                mixed_fields: false,
+                recovery,
+            },
+            &[(0, value)],
+            Span::EMPTY,
+        );
+        let statement = builder.unary(InstTag::ExprStmt, call, Span::EMPTY);
+        let return_type = builder.type_name(int, false, Span::EMPTY);
+        builder.add_function(first, vec![], Some(return_type), &[statement], Span::EMPTY);
+        builder.add_function(second, vec![], Some(return_type), &[], Span::EMPTY);
+        let uir = builder.finish().with_layout_context(&pool);
+        let mut sink = DiagSink::new();
+        let mut context = CompilationContext::new();
+        let sema = SemaPreparation::new(
+            &uir,
+            &mut pool,
+            &mut sink,
+            "",
+            std::path::Path::new("<test>"),
+            &mut context,
+        );
+        let sema = sema.prepare().expect("preparation");
+        assert_eq!(
+            super::error_inference::direct_named_call_graph(&sema),
+            [Vec::<u32>::new(), Vec::<u32>::new()],
+            "unexpected edge for {recovery:?}"
+        );
+    }
+}
+
+#[test]
 fn inference_rejects_conflicting_family_revisions() {
     let mut context = CompilationContext::new();
     let mut pool = InternPool::new();

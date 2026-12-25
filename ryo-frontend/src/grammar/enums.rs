@@ -14,18 +14,25 @@ use chumsky::{
     util::MaybeRef,
 };
 
-fn unexpected_postfix_token<'a, I>(
+fn unexpected_postfix_token<'a, 'b, I>(
+    e: &mut Mx<'a, 'b, I>,
     token: Token,
     span: SimpleSpan,
-    in_function: bool,
 ) -> Rich<'a, Token, SimpleSpan, ParseDiag>
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
+    let context = *e.ctx();
+    let in_function = context.arm.is_some() || e.state().function_statement_depth.is_some();
     let mut expected = vec![
         RichPattern::Token(MaybeRef::Val(Token::LParen)),
         RichPattern::Token(MaybeRef::Val(Token::Dot)),
         RichPattern::Token(MaybeRef::Val(Token::LBracket)),
+    ];
+    if context.catch {
+        expected.push(RichPattern::Token(MaybeRef::Val(Token::Catch)));
+    }
+    expected.extend([
         RichPattern::Token(MaybeRef::Val(Token::Mul)),
         RichPattern::Token(MaybeRef::Val(Token::Div)),
         RichPattern::Token(MaybeRef::Val(Token::Percent)),
@@ -39,18 +46,138 @@ where
         RichPattern::Token(MaybeRef::Val(Token::NotEq)),
         RichPattern::Token(MaybeRef::Val(Token::And)),
         RichPattern::Token(MaybeRef::Val(Token::Or)),
-        RichPattern::SomethingElse,
-    ];
-    if in_function {
-        expected.push(RichPattern::Token(MaybeRef::Val(Token::Dedent)));
+    ]);
+    if let Some(delimiter) = context.delimiter {
+        if delimiter.comma {
+            expected.push(RichPattern::Token(MaybeRef::Val(Token::Comma)));
+        }
+        if delimiter.colon {
+            expected.push(RichPattern::Token(MaybeRef::Val(Token::Colon)));
+        }
+        expected.push(RichPattern::Token(MaybeRef::Val(delimiter.close)));
     } else {
-        expected.push(RichPattern::EndOfInput);
+        expected.push(RichPattern::SomethingElse);
+        if in_function {
+            expected.push(RichPattern::Token(MaybeRef::Val(Token::Dedent)));
+        } else {
+            expected.push(RichPattern::EndOfInput);
+        }
+        if matches!(context.arm, Some(ArmRecovery::Match | ArmRecovery::Catch)) {
+            expected.extend([
+                RichPattern::Token(MaybeRef::Val(Token::PlusAssign)),
+                RichPattern::Token(MaybeRef::Val(Token::MinusAssign)),
+                RichPattern::Token(MaybeRef::Val(Token::StarAssign)),
+                RichPattern::Token(MaybeRef::Val(Token::SlashAssign)),
+                RichPattern::Token(MaybeRef::Val(Token::PercentAssign)),
+                RichPattern::Token(MaybeRef::Val(Token::Assign)),
+            ]);
+        }
+        if matches!(context.arm, Some(ArmRecovery::Catch)) {
+            expected.push(RichPattern::Token(MaybeRef::Val(Token::Bang)));
+        }
     }
     <Rich<'a, Token, SimpleSpan, ParseDiag> as LabelError<
         'a,
         I,
         RichPattern<'a, Token>,
     >>::expected_found(expected, Some(MaybeRef::Val(token)), span)
+}
+
+fn rejected_group<'a, I>(
+    content: impl Parser<'a, I, (), PExtra<'a>> + Clone + 'a,
+) -> impl Parser<'a, I, (), PExtra<'a>> + Clone + 'a
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+{
+    choice((
+        just(Token::LParen)
+            .ignore_then(content.clone())
+            .then_ignore(just(Token::RParen)),
+        just(Token::LBrace)
+            .ignore_then(content.clone())
+            .then_ignore(just(Token::RBrace)),
+        just(Token::LBracket)
+            .ignore_then(content)
+            .then_ignore(just(Token::RBracket)),
+    ))
+    .ignored()
+}
+
+fn rejected_expr<'a, I>(stop_at_comma: bool) -> impl Parser<'a, I, ExprId, PExtra<'a>> + Clone + 'a
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+{
+    let nested = recursive(|region| {
+        rejected_group(region)
+            .or(none_of([
+                Token::LParen,
+                Token::RParen,
+                Token::LBrace,
+                Token::RBrace,
+                Token::LBracket,
+                Token::RBracket,
+                Token::Newline,
+                Token::Indent,
+                Token::Dedent,
+            ])
+            .ignored())
+            .repeated()
+            .ignored()
+    });
+    let atom = if stop_at_comma {
+        none_of([
+            Token::LParen,
+            Token::RParen,
+            Token::LBrace,
+            Token::RBrace,
+            Token::LBracket,
+            Token::RBracket,
+            Token::Newline,
+            Token::Indent,
+            Token::Dedent,
+            Token::Comma,
+        ])
+        .boxed()
+    } else {
+        none_of([
+            Token::LParen,
+            Token::RParen,
+            Token::LBrace,
+            Token::RBrace,
+            Token::LBracket,
+            Token::RBracket,
+            Token::Newline,
+            Token::Indent,
+            Token::Dedent,
+            Token::Catch,
+        ])
+        .boxed()
+    };
+    rejected_group(nested)
+        .or(atom.ignored())
+        .repeated()
+        .at_least(1)
+        .ignored()
+        .map_with(|_, e: &mut Mx<'a, '_, I>| {
+            let span = crate::spans::cspan(e.span());
+            e.state().literal(Literal::Int(0), span)
+        })
+}
+
+fn rejected_receiver<'a, 'b, I>(
+    e: &mut Mx<'a, 'b, I>,
+) -> Result<(), Rich<'a, Token, SimpleSpan, ParseDiag>>
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+{
+    if e.state()
+        .postfix_head_ident
+        .is_some_and(|name| !errors::is_uppercase_name(name, &e.state().pool))
+    {
+        Ok(())
+    } else {
+        Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
+    }
 }
 
 /// `EnumName.Variant{...}` — named variant construction (M11).
@@ -63,15 +190,15 @@ where
 /// selects legacy recovery metadata and its structured diagnostic.
 /// `try_map_with` runs the gate in both emit and check mode.
 ///
-/// The content has one recovery: `Shape.Rectangle{1.0, 2.0}` —
-/// values without `name =` prefixes. Named content is tried first
-/// (an init list must open with a field key followed by `=`, so the
-/// positional reading can only claim input the named reading fails
-/// on), and `delimited_by` sits inside each alternative so a failed
-/// named reading backtracks the whole `{...}`. The fold emits E0127
-/// (naming the enum from the receiver itself — nested expressions
-/// overwrite the hint slot) and promotes the values as positional
-/// arguments.
+/// Valid receivers recover `Shape.Rectangle{1.0, 2.0}` by promoting
+/// values without `name =` prefixes to positional arguments. Named
+/// content is tried first (an init list must open with a field key
+/// followed by `=`, so the positional reading can only claim input the
+/// named reading fails on), and `delimited_by` sits inside each
+/// alternative so a failed named reading backtracks the whole `{...}`.
+/// The fold emits E0127 and names the enum from the receiver itself.
+/// Rejected receivers instead consume balanced token groups into
+/// placeholders without parsing nested expressions or emitting their diagnostics.
 ///
 /// Like the other `.`-led ops this parses the tail after the `.`; the
 /// postfix fold consumes the shared `.` (see `postfix_parser`).
@@ -85,6 +212,7 @@ where
     enum BraceContent {
         Named(Vec<(StringId, ExprId)>),
         Positional(Vec<ExprId>),
+        Rejected(Vec<ExprId>),
     }
     let named_content = field_init
         .clone()
@@ -100,9 +228,25 @@ where
         .collect::<Vec<ExprId>>()
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
         .map(BraceContent::Positional);
+    let rejected_content = rejected_expr(true)
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .at_least(1)
+        .collect::<Vec<_>>()
+        .delimited_by(just(Token::LBrace), just(Token::RBrace))
+        .map(BraceContent::Rejected);
+    let content = with_postfix_recovery_context(
+        choice((
+            empty()
+                .try_map_with(|_, e: &mut Mx<'a, '_, I>| rejected_receiver(e))
+                .ignore_then(rejected_content),
+            named_content.or(positional_content),
+        )),
+        recovery_delimiter(Token::RBrace, true),
+    );
     let open_brace = just(Token::LBrace)
-        .rewind()
-        .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()));
+        .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()))
+        .rewind();
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
             if e.state().postfix_head_ident.is_some() {
@@ -115,19 +259,15 @@ where
             }
         })
         .then(open_brace)
-        .then(named_content.or(positional_content))
+        .then(content)
         .map_with(
             |(((variant, receiver_name), (token, token_span)), content), e: &mut Mx<'a, '_, I>| {
                 let span = e.span();
                 let rejected = receiver_name
                     .is_some_and(|name| !errors::is_uppercase_name(name, &e.state().pool));
                 if rejected {
-                    let in_function = e.state().function_statement_depth.is_some();
-                    e.emit(unexpected_postfix_token::<I>(
-                        token,
-                        token_span,
-                        in_function,
-                    ));
+                    let error = unexpected_postfix_token(e, token, token_span);
+                    e.emit(error);
                 }
                 let recovery = if rejected {
                     CandidateRecovery::RejectedSyntax
@@ -139,6 +279,9 @@ where
                         PostfixOp::NamedConstruct(variant, inits, span, recovery)
                     }
                     BraceContent::Positional(values) => {
+                        PostfixOp::RecoveredPositionalBraces(variant, values, span, recovery)
+                    }
+                    BraceContent::Rejected(values) => {
                         PostfixOp::RecoveredPositionalBraces(variant, values, span, recovery)
                     }
                 }
@@ -158,13 +301,22 @@ where
 /// expression (`CFG.size - 1` on an uppercase-named value), and the
 /// recovery claiming it would rewrite a subtraction into a phantom
 /// construct — the guard fails the alternative and `field_op` keeps
-/// the field access, so the binary op parses unchanged.
+/// the field access, so the binary op parses unchanged. Rejected
+/// receivers use balanced token groups and a placeholder instead. A
+/// leading `[` remains postfix indexing or slicing, not a payload.
 pub(super) fn missing_args_op<'a, I>(
     expr: impl Parser<'a, I, ExprId, PExtra<'a>> + Clone + 'a,
 ) -> impl Parser<'a, I, PostfixOp, PExtra<'a>> + Clone + 'a
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
+    let rejected_payload = select! {
+        Token::Ident(_) | Token::IntLit(_) | Token::FloatLit(_) | Token::StrLit(_)
+        | Token::BytesLit(_) | Token::True | Token::False | Token::LParen | Token::LBrace
+        | Token::Amp | Token::Match | Token::Try | Token::Not => ()
+    }
+    .rewind()
+    .ignore_then(rejected_expr(false));
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
             if e.state().postfix_head_ident.is_some() {
@@ -177,24 +329,23 @@ where
             }
         })
         .then(
-            just(Token::Sub).not().ignore_then(
-                any()
-                    .rewind()
-                    .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()))
-                    .then(expr),
-            ),
+            any()
+                .map_with(|token, e: &mut Mx<'a, '_, I>| (token, e.span()))
+                .rewind()
+                .then(choice((
+                    empty()
+                        .try_map_with(|_, e: &mut Mx<'a, '_, I>| rejected_receiver(e))
+                        .ignore_then(rejected_payload),
+                    just(Token::Sub).not().ignore_then(expr),
+                ))),
         )
         .map_with(
             |((variant, receiver_name), ((token, token_span), arg)), e: &mut Mx<'a, '_, I>| {
                 let rejected = receiver_name
                     .is_some_and(|name| !errors::is_uppercase_name(name, &e.state().pool));
                 if rejected {
-                    let in_function = e.state().function_statement_depth.is_some();
-                    e.emit(unexpected_postfix_token::<I>(
-                        token,
-                        token_span,
-                        in_function,
-                    ));
+                    let error = unexpected_postfix_token(e, token, token_span);
+                    e.emit(error);
                 }
                 let recovery = if rejected {
                     CandidateRecovery::RejectedSyntax

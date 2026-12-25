@@ -12,16 +12,12 @@ use ryo_core::tir::{ParamMode, TirRef};
 use ryo_core::types::{StringId, TypeId, TypeKind, ViewKind};
 use ryo_core::uir::{InstData, InstRef, InstTag, MethodCallView, Span};
 
-/// M11: `color.red(5)` where `color` is an enum — the parser only
-/// claims uppercase-led receivers for variant construction (spec §1
-/// PascalCase convention; a lowercase receiver keeps its method-call
-/// meaning), so a lowercase-named enum lands in the method-call path
-/// with its *type* as the receiver. Name the enum and point at the
-/// constructor spelling instead of the misleading "undefined
+/// M11: `color.red(5)` where `color` is an enum. Method analysis can
+/// receive the enum *type* as the receiver. Name the enum and point at
+/// the constructor spelling instead of the misleading "undefined
 /// variable". A bound variable of the same name still wins, matching
-/// the FieldAccess reinterpretation. Returns the error-typed
-/// recovery TIR when the check fired, `None` to continue ordinary
-/// method analysis.
+/// the FieldAccess reinterpretation. Returns the error-typed recovery
+/// TIR when the check fired, `None` to continue ordinary method analysis.
 pub(super) fn lowercase_enum_method_receiver_recovery(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,

@@ -52,7 +52,10 @@ where
     just(Token::Match)
         .ignore_then(expr)
         .then_ignore(just(Token::Colon))
-        .then(arms)
+        .then(with_postfix_recovery_context(
+            arms,
+            enter_arm_recovery(ArmRecovery::Match),
+        ))
         .map_with(|(scrutinee, arms), e: &mut Mx<'a, '_, I>| {
             let span = crate::spans::cspan(e.span());
             e.state().match_expr_with_arms(scrutinee, arms, span)

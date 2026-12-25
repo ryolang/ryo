@@ -205,6 +205,14 @@ pub(crate) fn resolve_error(
     node: InstRef,
 ) -> Candidate {
     let (name, family_root, family_member, view) = fcx.uir().error_construct_view(node);
+    if matches!(
+        view.form.recovery,
+        UirCandidateRecovery::MethodCall | UirCandidateRecovery::RejectedSyntax
+    ) {
+        return Candidate::Recovery {
+            analyze_args: false,
+        };
+    }
     if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
         if view.form.positional || view.form.named_parens || view.form.mixed_fields {
             return Candidate::Call;
@@ -438,6 +446,12 @@ pub(crate) fn unqualified_call_candidate_name(
     node: InstRef,
 ) -> Option<StringId> {
     let (name, family_root, family_member, view) = uir.error_construct_view(node);
+    if matches!(
+        view.form.recovery,
+        UirCandidateRecovery::MethodCall | UirCandidateRecovery::RejectedSyntax
+    ) {
+        return None;
+    }
     if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
         return (view.form.positional || view.form.named_parens || view.form.mixed_fields)
             .then_some(name);

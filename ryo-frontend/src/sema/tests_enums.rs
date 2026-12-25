@@ -342,12 +342,9 @@ fn construct_of_failed_enum_recovers_quietly() {
 
 #[test]
 fn construct_of_undeclared_name_recovers_as_undefined_variable() {
-    // `Shape.Circle(5.0)` where Shape is not a declared enum: the
-    // parser promotes every uppercase-led `Name.variant(args)`, and
-    // sema restores the pre-M11 method-call lowering for the paren
-    // form. With no value named Shape to bind, sema's ordinary
-    // undefined-variable diagnostic is the accurate one — and the
-    // only one.
+    // `Shape.Circle(5.0)` where Shape is not a declared enum remains an
+    // unresolved candidate. With no value or nominal type named Shape,
+    // sema's ordinary undefined-variable diagnostic is the accurate one.
     let src = "fn main():\n\ts = Shape.Circle(5.0)\n";
     let (_t, diags, _p) = run_with_errors(src);
     assert_eq!(diags.len(), 1, "expected exactly one error: {diags:?}");
@@ -454,12 +451,36 @@ fn rejected_lowercase_brace_does_not_emit_semantic_cascades() {
 }
 
 #[test]
+fn rejected_declaration_does_not_publish_its_binding() {
+    let src = "fn main():\n\tx = obj.field{value=1}\n\tprint(x)\n";
+    let mut pool = InternPool::new();
+    let (ast, parse_diags) = crate::parse::parse_source(src, &mut pool).expect("parser recovery");
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
+    let mut context = CompilationContext::with_pool(pool);
+    analyze(
+        &uir,
+        &mut sink,
+        src,
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    let diags = sink.into_diags();
+    assert_eq!(diags.len(), 2, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].code, DiagCode::ParseError);
+    assert_eq!(diags[1].code, DiagCode::UndefinedVariable);
+    assert!(diags[1].message.contains("'x'"));
+}
+
+#[test]
 fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
-    // `color.red(5)` parses as a method call — the variant-construct
-    // rule only claims uppercase-led receivers — and `color` is an
-    // enum type, not a variable. The enum wording beats the misleading
-    // "undefined variable: 'color'" and points at the PascalCase
-    // constructor spelling. (A shadowing variable still wins.)
+    // `color.red(5)` treats a lowercase enum type as a method receiver.
+    // The enum wording beats the misleading "undefined variable: 'color'"
+    // and points at the PascalCase constructor spelling. A shadowing
+    // variable still wins.
     let src = "enum color:\n\tred(v: int)\n\nfn main():\n\tc = color.red(5)\n";
     let (_t, diags, _p) = run_with_errors(src);
     let diag = diags

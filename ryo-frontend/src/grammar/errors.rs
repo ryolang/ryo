@@ -142,13 +142,14 @@ where
 {
     select! { Token::Ident(name) => name }
         .map_with(|name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())))
-        .then(
+        .then(with_postfix_recovery_context(
             enums::paren_arg(expr)
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
                 .collect::<Vec<_>>()
                 .delimited_by(just(Token::LParen), just(Token::RParen)),
-        )
+            recovery_delimiter(Token::RParen, true),
+        ))
         .map_with(|(name, args), e: &mut Mx<'a, '_, I>| {
             let span = crate::spans::cspan(e.span());
             let unqualified = !is_uppercase_name(name.name, &e.state().pool);
@@ -268,7 +269,12 @@ where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
     just(Token::Try)
-        .ignore_then(operand)
+        .ignore_then(with_postfix_recovery_context(operand, |context| {
+            PostfixRecoveryContext {
+                catch: true,
+                ..*context
+            }
+        }))
         .map_with(|operand, e: &mut Mx<'a, '_, I>| {
             let span = crate::spans::cspan(e.span());
             e.state().try_expr(operand, span)
@@ -306,14 +312,18 @@ where
             |name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())),
         ))
         .or_not();
-    let arms = arms.map(CatchBody::Arms);
-    let handler = skip_newlines()
-        .ignore_then(arm_body)
-        .delimited_by(
+    let arms = with_postfix_recovery_context(
+        arms.map(CatchBody::Arms),
+        enter_arm_recovery(ArmRecovery::Catch),
+    );
+    let handler = with_postfix_recovery_context(
+        skip_newlines().ignore_then(arm_body).delimited_by(
             skip_newlines().ignore_then(just(Token::Indent)),
             just(Token::Dedent),
-        )
-        .map(CatchBody::Handler);
+        ),
+        enter_arm_recovery(ArmRecovery::Handler),
+    )
+    .map(CatchBody::Handler);
 
     just(Token::Catch)
         .ignore_then(binding)

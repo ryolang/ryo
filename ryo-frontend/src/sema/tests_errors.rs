@@ -1589,6 +1589,68 @@ fn uppercase_method_and_unknown_call_fallbacks_stay_compatible() {
 }
 
 #[test]
+fn invalid_direct_recovery_states_cannot_construct_nominal_errors() {
+    for recovery in [
+        ryo_core::uir::UirCandidateRecovery::MethodCall,
+        ryo_core::uir::UirCandidateRecovery::RejectedSyntax,
+    ] {
+        let mut pool = InternPool::new();
+        let error = pool.intern_str("E");
+        let main = pool.intern_str("main");
+        let mut builder = ryo_core::uir::UirBuilder::new();
+        builder.add_error_decl(ryo_core::uir::UirErrorDecl {
+            name: error,
+            payload: ryo_core::uir::UirEnumVariant {
+                name: error,
+                name_span: sp(),
+                kind: ryo_core::types::VariantKind::Unit,
+                fields: vec![],
+                span: sp(),
+            },
+            family: None,
+            span: sp(),
+            source_index: 0,
+        });
+        let one = builder.int_literal(1, sp());
+        let candidate = builder.error_construct(
+            error,
+            None,
+            None,
+            ryo_core::uir::UirVariantForm {
+                positional: true,
+                named_parens: false,
+                mixed_fields: false,
+                recovery,
+            },
+            &[(0, one)],
+            sp(),
+        );
+        let statement = builder.unary(InstTag::ExprStmt, candidate, sp());
+        builder.add_function(main, vec![], None, &[statement], sp());
+        let uir = builder.finish().with_layout_context(&pool);
+        let mut context = CompilationContext::with_pool(pool);
+        let mut sink = DiagSink::new();
+        let tirs = analyze(
+            &uir,
+            &mut sink,
+            "",
+            std::path::Path::new("<test>"),
+            &mut context,
+        );
+        assert!(
+            sink.into_diags().is_empty(),
+            "unexpected diagnostics for {recovery:?}"
+        );
+        let main = tir_named(&tirs, context.pool(), "main");
+        assert!(
+            main.instructions
+                .iter()
+                .all(|inst| inst.tag != TirTag::EnumLit)
+        );
+    }
+}
+
+#[test]
 fn rejected_error_family_braces_analyze_payload_once() {
     let src = "errors IoError:\n\tInvalid(code: int)\nfn main():\n\tvalue = IoError.Invalid{code=missing}\n";
     let (_tirs, diags, _pool) = run_with_errors(src);

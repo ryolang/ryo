@@ -252,6 +252,7 @@ fn lowercase_brace_after_field_access_stays_an_error() {
     assert_eq!(diags[0].code, ryo_core::diag::DiagCode::ParseError);
     assert_eq!(diags[0].message, postfix_error("{", true));
     assert_eq!(diags[0].span.start, src.find('{').unwrap());
+    assert_eq!(diags[0].span.end, src.find('{').unwrap() + 1);
 }
 
 #[test]
@@ -261,6 +262,7 @@ fn lowercase_brace_at_top_level_uses_end_of_input_diagnostic() {
     assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
     assert_eq!(diags[0].message, postfix_error("{", false));
     assert_eq!(diags[0].span.start, src.find('{').unwrap());
+    assert_eq!(diags[0].span.end, src.find('{').unwrap() + 1);
 }
 
 #[test]
@@ -280,6 +282,7 @@ fn lowercase_missing_parens_preserve_legacy_error_and_recovery() {
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
         assert_eq!(diags[0].message, postfix_error(found, true));
         assert_eq!(diags[0].span.start, src.find(found).unwrap());
+        assert_eq!(diags[0].span.end, src.find(found).unwrap() + found.len());
     }
 }
 
@@ -294,6 +297,131 @@ fn function_context_resets_before_top_level_recovery() {
     assert!(diags.iter().any(|diag| {
         diag.message == postfix_error("{", false) && diag.span.start == src.rfind('{').unwrap()
     }));
+}
+
+#[test]
+fn rejected_nested_payload_diagnostics_are_suppressed() {
+    for src in [
+        "fn main():\n\tx = obj.field{value=missing(named=1, other=2)}\n",
+        "fn main():\n\tx = obj.field missing(named=1, other=2)\n",
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].code, ryo_core::diag::DiagCode::ParseError);
+        assert!(diags[0].message.starts_with("found '"));
+    }
+}
+
+#[test]
+fn rejected_brace_uses_dedent_inside_match_and_catch() {
+    let match_expected = "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', something else, '<dedent>', '+=', '-=', '*=', '/=', '%=', or '='";
+    let catch_expected = "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', something else, '<dedent>', '+=', '-=', '*=', '/=', '%=', '=', or '!'";
+    let try_expected = "found '{' expected '(', '.', '[', 'catch', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', something else, or '<dedent>'";
+    let delimited_expected = "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ',', or ')'";
+    let ordinary_expected = postfix_error("{", true);
+    for (src, expected) in [
+        ("match 1:\n\t1: obj.field{x=1}\n\t_: 0\n", match_expected),
+        (
+            "match 1:\n\t1: identity(obj.field{x=1})\n\t_: 0\n",
+            delimited_expected,
+        ),
+        (
+            "value = try match 1:\n\t1: obj.field{x=1}\n\t_: 0\n",
+            match_expected,
+        ),
+        (
+            "value = f() catch:\n\tNotFound: obj.field{x=1}\n\t_: 0\n",
+            catch_expected,
+        ),
+        (
+            "value = f() catch as err:\n\tnot obj.field{x=1}\n",
+            ordinary_expected.as_str(),
+        ),
+        (
+            "value = f() catch as err:\n\ttry obj.field{x=1}\n",
+            try_expected,
+        ),
+        (
+            "fn main():\n\tmatch 1:\n\t\t1: obj.field{x=1}\n\t\t_: 0\n",
+            match_expected,
+        ),
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, expected, "{src}");
+    }
+}
+
+#[test]
+fn rejected_recovery_preserves_delimited_expectations() {
+    for (src, found) in [
+        ("fn main():\n\tx = identity(obj.field{x=1})\n", "{"),
+        ("fn main():\n\tx = (obj.field 1)\n", "1"),
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(
+            diags[0].message,
+            format!(
+                "found '{found}' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ',', or ')'"
+            )
+        );
+    }
+}
+
+#[test]
+fn rejected_recovery_distinguishes_slice_bound_expectations() {
+    for (src, expected) in [
+        (
+            "fn main():\n\tx = arr[obj.field{x=1}]\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ':', or ']'",
+        ),
+        (
+            "fn main():\n\tx = arr[0:obj.field{x=1}]\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', or ']'",
+        ),
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, expected);
+    }
+}
+
+#[test]
+fn rejected_recovery_preserves_try_expectations() {
+    let (_, diags) = public_diags("fn main():\n\tx = try obj.field{x=1}\n");
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(
+        diags[0].message,
+        "found '{' expected '(', '.', '[', 'catch', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', something else, or '<dedent>'"
+    );
+}
+
+#[test]
+fn nested_match_restores_top_level_recovery_context() {
+    let src = "value = (match 1:\n\t1: 0\n\t_: 1\n) + obj.field{x=1}\n";
+    let (_, diags) = public_diags(src);
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].message, postfix_error("{", false));
+}
+
+#[test]
+fn rejected_missing_parens_preserves_catch_continuation() {
+    let src = "fn main():\n\tx = obj.field 1 catch:\n\t\tNotFound: 0\n\t\t_: 1\n";
+    let (ok, ast, errs, _pool) = lex_and_parse_recovering(src);
+    assert!(ok, "recovery must produce a partial program");
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    let main = fn_def(&ast, only_stmt(&ast));
+    let value = assign_value(&ast, fn_body(&ast, main)[0]);
+    let ExprKind::Catch(catch) = ast.expr(value).kind else {
+        panic!("expected catch expression, got {:?}", ast.expr(value).kind);
+    };
+    let candidate = variant_construct(&ast, catch.operand);
+    assert_eq!(candidate.recovery, CandidateRecovery::RejectedSyntax);
+
+    let (_, diags) = public_diags(src);
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].message, postfix_error("1", true));
 }
 
 #[test]

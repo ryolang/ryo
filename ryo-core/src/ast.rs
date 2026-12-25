@@ -363,9 +363,9 @@ pub enum ExprKind {
     },
     /// Enum variant construction `EnumName.Variant(...)` (positional
     /// payload) or `EnumName.Variant{...}` (named payload) (M11). The
-    /// parser only builds this node when the receiver is a bare
-    /// uppercase-led identifier — the spec §1 PascalCase type
-    /// convention — so `obj.method(...)` keeps its meaning; bare
+    /// parser uses this node for bare identifier receivers and stores
+    /// the legacy interpretation in `CandidateRecovery`. Computed
+    /// receivers keep their method or field meaning. Bare
     /// `EnumName.Variant` stays [`ExprKind::FieldAccess`] (sema
     /// reinterprets it as a unit-variant value).
     VariantConstruct(VariantConstruct),
