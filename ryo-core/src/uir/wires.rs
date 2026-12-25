@@ -23,14 +23,85 @@ pub(super) fn len_u32(len: usize) -> u32 {
 /// ```
 pub mod call_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::{ExtraList, ExtraRange, ExtraValue};
+    use crate::extra::{ExtraList, ExtraListIter, ExtraRange, ExtraValue};
     use crate::types::StringId;
     use crate::uir::InstRef;
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum CallArgs<'a> {
+        Wire(ExtraList<'a, InstRef>),
+        Values(&'a [InstRef]),
+    }
+
+    impl CallArgs<'_> {
+        pub fn len(&self) -> usize {
+            match self {
+                Self::Wire(args) => args.len(),
+                Self::Values(args) => args.len(),
+            }
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        pub fn get(&self, index: usize) -> Option<InstRef> {
+            match self {
+                Self::Wire(args) => args.get(index),
+                Self::Values(args) => args.get(index).copied(),
+            }
+        }
+
+        pub fn at(&self, index: usize) -> InstRef {
+            self.get(index).expect("call argument index out of bounds")
+        }
+
+        pub fn iter(&self) -> CallArgsIter<'_> {
+            match self {
+                Self::Wire(args) => CallArgsIter::Wire(args.iter()),
+                Self::Values(args) => CallArgsIter::Values(args.iter()),
+            }
+        }
+    }
+
+    pub enum CallArgsIter<'a> {
+        Wire(ExtraListIter<'a, InstRef>),
+        Values(std::slice::Iter<'a, InstRef>),
+    }
+
+    impl Iterator for CallArgsIter<'_> {
+        type Item = InstRef;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Self::Wire(args) => args.next(),
+                Self::Values(args) => args.next().copied(),
+            }
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            match self {
+                Self::Wire(args) => args.size_hint(),
+                Self::Values(args) => args.size_hint(),
+            }
+        }
+    }
+
+    impl ExactSizeIterator for CallArgsIter<'_> {}
+
+    impl DoubleEndedIterator for CallArgsIter<'_> {
+        fn next_back(&mut self) -> Option<Self::Item> {
+            match self {
+                Self::Wire(args) => args.next_back(),
+                Self::Values(args) => args.next_back().copied(),
+            }
+        }
+    }
 
     /// Decoded view of an [`crate::uir::InstTag::Call`] payload.
     pub struct CallView<'a> {
         pub name: StringId,
-        pub args: ExtraList<'a, InstRef>,
+        pub args: CallArgs<'a>,
     }
 
     /// Encode a `Call` payload into `extra`, returning its range.
@@ -49,7 +120,7 @@ pub mod call_extra {
     pub fn decode<'a>(words: &'a [u32]) -> CallView<'a> {
         let name = StringId::from_raw(words[0]);
         let argc = words[1] as usize;
-        let args = ExtraList::new(&words[2..2 + argc]);
+        let args = CallArgs::Wire(ExtraList::new(&words[2..2 + argc]));
         CallView { name, args }
     }
 }
@@ -664,6 +735,21 @@ pub mod variant_extra {
     pub const RECOVERY_MASK: u32 = 0b11 << RECOVERY_SHIFT;
     pub const ENUM_HEADER_LEN: usize = 12;
     pub const ERROR_HEADER_LEN: usize = 4;
+    /// Inline representation for a bare unqualified name, not an arena range.
+    pub const UNQUALIFIED_NAME_ARGS: ExtraRange = ExtraRange {
+        offset: u32::MAX,
+        len: 0,
+    };
+
+    pub fn unqualified_name_view() -> VariantArgsView<'static> {
+        VariantArgsView {
+            form: UirVariantForm {
+                recovery: UirCandidateRecovery::UnqualifiedName,
+                ..UirVariantForm::default()
+            },
+            args: &[],
+        }
+    }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     #[repr(u32)]

@@ -5,7 +5,7 @@ use ryo_core::tir::{
     Discriminant, MatchBinding, TirData, TirRef, TirTag, TypedMatchArm, TypedMatchBody,
 };
 use ryo_core::types::{StringId, TypeId, TypeKind, VariantKind};
-use ryo_core::uir::{CallView, ExtraList, InstData, InstRef, Span};
+use ryo_core::uir::{CallArgs, CallView, InstData, InstRef, Span};
 
 pub(super) fn is_error_union(sema: &Sema<'_>, ty: TypeId) -> bool {
     matches!(
@@ -288,10 +288,10 @@ pub(super) fn analyze_error_candidate_with_skips(
         }
         Candidate::Call => {
             let (name, _, _, view) = fcx.uir().error_construct_view(r);
-            let words: Vec<_> = view.fields().map(|(_, value)| value.raw()).collect();
+            let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             check_call(sema, fcx, scope, &view, span, context)
         }

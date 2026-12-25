@@ -515,10 +515,12 @@ fn push_variant_expr_children(
 }
 
 /// Statement-bodied match arms recover through their own statement path.
+#[inline(always)]
 fn expr_has_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
-    if !ast.has_rejected_syntax() {
-        return false;
-    }
+    ast.has_rejected_syntax() && expr_contains_rejected_syntax(ast, root)
+}
+
+fn expr_contains_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
     let mut pending = vec![root];
     while let Some(expr) = pending.pop() {
         match ast.expr(expr).kind {
@@ -589,7 +591,12 @@ fn expr_has_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
     false
 }
 
+#[inline(always)]
 fn stmt_conditions_rejected(ast: &ast::Ast, stmt: ast::StmtId) -> bool {
+    ast.has_rejected_syntax() && stmt_conditions_have_rejected_syntax(ast, stmt)
+}
+
+fn stmt_conditions_have_rejected_syntax(ast: &ast::Ast, stmt: ast::StmtId) -> bool {
     match &ast.stmt(stmt).kind {
         ast::StmtKind::IfStmt(if_stmt) => {
             expr_has_rejected_syntax(ast, if_stmt.cond)

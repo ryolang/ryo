@@ -68,6 +68,9 @@ pub(super) fn prepare_error_construct(
 ) -> ErrorStep {
     let name = c.name.name;
     let Some(args) = c.args else {
+        if c.recovery == ast::CandidateRecovery::UnqualifiedName {
+            return ErrorStep::Complete(b.unqualified_error_candidate(name, span));
+        }
         return ErrorStep::Complete(b.error_construct(
             name,
             None,

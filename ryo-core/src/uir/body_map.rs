@@ -766,10 +766,12 @@ fn decode_children(
             let InstData::ErrorConstruct { args, .. } = data else {
                 return malformed(body, inst);
             };
-            let mut cursor = WireCursor::new(uir, args, body, inst)?;
-            cursor.skip(2)?;
-            decode_variant_args(&mut cursor, variant_extra::ERROR_HEADER_LEN, children)?;
-            cursor.finish()?;
+            if args != variant_extra::UNQUALIFIED_NAME_ARGS {
+                let mut cursor = WireCursor::new(uir, args, body, inst)?;
+                cursor.skip(2)?;
+                decode_variant_args(&mut cursor, variant_extra::ERROR_HEADER_LEN, children)?;
+                cursor.finish()?;
+            }
         }
         InstTag::FieldAccess => {
             let InstData::FieldAccess { object, .. } = data else {

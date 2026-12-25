@@ -749,6 +749,7 @@ impl Ast {
         &self.exprs[id.index()]
     }
 
+    #[inline]
     pub fn has_rejected_syntax(&self) -> bool {
         self.rejected_syntax
     }

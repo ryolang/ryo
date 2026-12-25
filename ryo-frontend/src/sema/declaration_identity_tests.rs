@@ -2,7 +2,7 @@ use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use ryo_core::compilation::CompilationContext;
-use ryo_core::uir::{CallView, ExtraList, InstRef, InstTag, Uir};
+use ryo_core::uir::{CallArgs, CallView, InstRef, InstTag, Uir};
 use std::path::PathBuf;
 
 fn lower(context: &mut CompilationContext, input: &str) -> (Uir, InternPool, DiagSink) {
@@ -31,10 +31,10 @@ fn prepare_first_call(sema: &mut Sema<'_>, uir: &Uir) -> CallPlan {
             if !view.form.positional || view.fields().next().is_none() {
                 continue;
             }
-            let words = view.fields().map(|(_, arg)| arg.raw()).collect::<Vec<_>>();
+            let args = view.fields().map(|(_, arg)| arg).collect::<Vec<_>>();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             return prepare_call(sema, &view, Span::EMPTY);
         }

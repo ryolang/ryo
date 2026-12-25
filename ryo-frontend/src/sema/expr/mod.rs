@@ -168,6 +168,13 @@ fn analyze_expr_allow_never_with(
     if let Some(t) = cached {
         return t;
     }
+    if inst.tag == InstTag::ErrorConstruct
+        && let Some(name) = super::candidates::unqualified_variable_candidate_name(&fcx.uir(), r)
+    {
+        let emitted = resolve_var_read(sema, fcx, scope, name, fcx.uir().span(r));
+        fcx.set(r, emitted);
+        return emitted;
+    }
 
     if context.depth >= context.limit && is_generic_expr_tag(inst.tag) {
         return analyze_expr_machine(sema, fcx, scope, r, context);

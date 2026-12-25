@@ -10,7 +10,7 @@ use ryo_core::extra::enum_lit_extra;
 use ryo_core::spine::ChainSpine;
 use ryo_core::tir::TirRef;
 use ryo_core::types::{StringId, StructField, TypeKind, VariantKind};
-use ryo_core::uir::{CallView, ExtraList, InstRef, InstTag};
+use ryo_core::uir::{CallArgs, CallView, InstRef, InstTag};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct VariantState {
@@ -66,6 +66,10 @@ impl VariantState {
         mode: NeverMode,
         direct_call_arg: bool,
     ) -> bool {
+        if super::super::candidates::unqualified_variable_candidate_name(&fcx.uir(), node).is_some()
+        {
+            return false;
+        }
         let candidate = match fcx.uir().inst(node).tag {
             InstTag::EnumLit => resolve_variant(sema, fcx, scope, node),
             InstTag::ErrorConstruct => resolve_error(sema, fcx, scope, node),
@@ -78,10 +82,9 @@ impl VariantState {
         if matches!(candidate, Candidate::Call) {
             let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             let plan = prepare_call(sema, &view, fcx.uir().span(node));
             calls.insert(node, plan);
@@ -423,10 +426,9 @@ impl VariantState {
         if matches!(candidate, Candidate::Call) {
             let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             let plan = calls
                 .remove(&node)

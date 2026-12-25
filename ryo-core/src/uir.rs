@@ -453,9 +453,9 @@ pub enum InstData {
         object: InstRef,
         field: StringId,
     },
-    /// Error-construction candidate name and its side-arena argument
-    /// wire. The wire prefixes the shared enum-literal payload with the
-    /// optional family root and member IDs for value-shadowing checks.
+    /// Error-construction candidate name and its argument payload. Bare
+    /// unqualified names use a dedicated empty range; other candidates use
+    /// the side-arena wire with optional family IDs for shadowing checks.
     ErrorConstruct {
         name: StringId,
         args: ExtraRange,
@@ -1135,6 +1135,17 @@ impl UirBuilder {
         )
     }
 
+    pub fn unqualified_error_candidate(&mut self, name: StringId, span: Span) -> InstRef {
+        self.push(
+            InstTag::ErrorConstruct,
+            InstData::ErrorConstruct {
+                name,
+                args: variant_extra::UNQUALIFIED_NAME_ARGS,
+            },
+            span,
+        )
+    }
+
     /// Emits a `FieldAccess` `object.field` (M9).
     pub fn field_access(&mut self, object: InstRef, field: StringId, span: Span) -> InstRef {
         self.push(
@@ -1212,9 +1223,9 @@ pub(crate) use wires::{
 };
 mod views;
 pub use views::{
-    AssignOrDeclView, CallView, CompoundAssignView, CompoundFieldAssignView, ElifBranches,
-    ElifView, EnumLitView, FieldAssignView, ForRangeView, IfStmtView, MethodCallView,
-    StructLitView, VarDeclView, VariantArgsView, WhileLoopView,
+    AssignOrDeclView, CallArgs, CallArgsIter, CallView, CompoundAssignView,
+    CompoundFieldAssignView, ElifBranches, ElifView, EnumLitView, FieldAssignView, ForRangeView,
+    IfStmtView, MethodCallView, StructLitView, VarDeclView, VariantArgsView, WhileLoopView,
 };
 
 #[cfg(test)]
