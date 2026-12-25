@@ -448,3 +448,24 @@ fn lowercase_payload_patterns_keep_legacy_diagnostics() {
         );
     }
 }
+
+#[test]
+fn rejected_lowercase_literal_payload_keeps_only_opener_diagnostic() {
+    let mut pool = InternPool::new();
+    let src = "match value:\n\tcircle{radius=0}: 1\n\t_: 0\n";
+    let (_ast, diags) = crate::parse::parse_source(src, &mut pool).unwrap();
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].message, "found '{' expected '.', or ':'");
+    assert_eq!(diags[0].span.start, src.find('{').unwrap());
+    assert_eq!(diags[0].span.end, src.find('{').unwrap() + 1);
+
+    let mut pool = InternPool::new();
+    let (_ast, diags) =
+        crate::parse::parse_source("match value:\n\tCircle{radius=0}: 1\n\t_: 0\n", &mut pool)
+            .unwrap();
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(
+        diags[0].message,
+        "literal field patterns inside variant braces are not supported yet"
+    );
+}

@@ -106,6 +106,13 @@ fn match_rejected(ast: &ast::Ast, scrutinee: ast::ExprId, arms: ast::MatchArmLis
         })
 }
 
+fn pattern_rejected(ast: &ast::Ast, pattern: ast::PatternId) -> bool {
+    matches!(
+        ast.pattern(pattern).kind,
+        ast::PatternKind::Variant { recovery, .. } if recovery != ast::CandidateRecovery::None
+    )
+}
+
 pub(super) fn prepare_match(
     ast: &ast::Ast,
     scrutinee: ast::ExprId,
@@ -183,15 +190,24 @@ fn resume_match_arm(
         }
         let arm = source_arms[state.next_arm];
         state.next_arm += 1;
+        let rejected = pattern_rejected(ast, arm.pattern);
         let pattern = lower_match_pattern(ast, arm.pattern, names, pool, sink);
         match arm.body {
             ast::MatchArmBody::Expr(expr) => {
-                state.pending_pattern = Some(pattern);
-                return MatchStep::Body(state, expr);
+                if rejected {
+                    state.owned.push((
+                        pattern,
+                        OwnedBody::Expr(b.unreachable(ast.pattern_span(arm.pattern))),
+                    ));
+                } else {
+                    state.pending_pattern = Some(pattern);
+                    return MatchStep::Body(state, expr);
+                }
             }
             ast::MatchArmBody::Stmts(list) => {
-                if state.rejected {
-                    state.owned.push((pattern, OwnedBody::Stmts(Vec::new())));
+                if state.rejected || rejected {
+                    let placeholder = vec![b.unreachable(ast.pattern_span(arm.pattern))];
+                    state.owned.push((pattern, OwnedBody::Stmts(placeholder)));
                 } else {
                     state.pending_pattern = Some(pattern);
                     return MatchStep::Stmts(state, list);
@@ -631,7 +647,10 @@ fn lower_match_pattern(
                     .iter()
                     .map(|arg| {
                         let target = match arg.target {
-                            ast::PatternVariantArgTarget::Wildcard => UirArgTarget::Wildcard,
+                            ast::PatternVariantArgTarget::Wildcard
+                            | ast::PatternVariantArgTarget::UnsupportedLiteral(_) => {
+                                UirArgTarget::Wildcard
+                            }
                             ast::PatternVariantArgTarget::Bind(name) => UirArgTarget::Bind(name),
                         };
                         (arg.name, target)
