@@ -611,6 +611,7 @@ pub struct AstCheckpoint {
     enum_variants: usize,
     top_level: usize,
     span: Span,
+    rejected_syntax: bool,
 }
 
 /// A complete Ryo program: the typed expression/statement arenas,
@@ -639,6 +640,7 @@ pub struct Ast {
     /// `0..0` for an empty program. Kept for the pretty-printer's
     /// `Program (start..end)` header.
     span: Span,
+    rejected_syntax: bool,
 }
 
 impl Default for Ast {
@@ -684,6 +686,7 @@ impl Ast {
             enum_variants: Vec::new(),
             top_level: Vec::new(),
             span: Span::EMPTY,
+            rejected_syntax: false,
         }
     }
 
@@ -708,6 +711,7 @@ impl Ast {
             enum_variants: self.enum_variants.len(),
             top_level: self.top_level.len(),
             span: self.span,
+            rejected_syntax: self.rejected_syntax,
         }
     }
 
@@ -737,11 +741,16 @@ impl Ast {
         self.enum_variants.truncate(checkpoint.enum_variants);
         self.top_level.truncate(checkpoint.top_level);
         self.span = checkpoint.span;
+        self.rejected_syntax = checkpoint.rejected_syntax;
     }
 
     /// Lookup an expression by id.
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.exprs[id.index()]
+    }
+
+    pub fn has_rejected_syntax(&self) -> bool {
+        self.rejected_syntax
     }
 
     /// Lookup a statement by id.
@@ -1331,6 +1340,7 @@ impl Ast {
         recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         self.push_expr(
             ExprKind::VariantConstruct(VariantConstruct {
                 enum_name,
@@ -1359,6 +1369,7 @@ impl Ast {
         recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         let node = &mut self.exprs[id.index()];
         let ExprKind::Ident(enum_name) = node.kind else {
             unreachable!("variant construct receiver must be a bare ident node");
@@ -1382,6 +1393,7 @@ impl Ast {
         recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         self.push_expr(
             ExprKind::ErrorConstruct(ErrorConstruct {
                 name,
@@ -1399,6 +1411,7 @@ impl Ast {
         id: ExprId,
         recovery: CandidateRecovery,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         let node = &mut self.exprs[id.index()];
         let ExprKind::Ident(name) = node.kind else {
             unreachable!("error construct candidate must be a bare ident node");

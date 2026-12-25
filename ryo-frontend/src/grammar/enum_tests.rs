@@ -207,6 +207,19 @@ fn field_access_and_method_call_unaffected() {
 }
 
 #[test]
+fn computed_receiver_with_stale_hint_does_not_panic() {
+    let (ok, _ast, errs, _pool) = lex_and_parse_recovering("get_obj().field(foo bar)\n");
+    assert!(ok, "malformed input must recover");
+    assert!(!errs.is_empty(), "expected a parse diagnostic");
+
+    let (ast, _pool) = lex_and_parse("get_obj().field(foo)\n").unwrap();
+    assert!(matches!(
+        ast.expr(expr_stmt(&ast, only_stmt(&ast))).kind,
+        ExprKind::MethodCall { .. }
+    ));
+}
+
+#[test]
 fn lowercase_named_method_preserves_legacy_recovery() {
     let (ok, ast, errs, pool) = lex_and_parse_recovering("obj.method(arg=1)\n");
     assert!(ok);
@@ -385,6 +398,86 @@ fn rejected_recovery_distinguishes_slice_bound_expectations() {
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
         assert_eq!(diags[0].message, expected);
     }
+}
+
+#[test]
+fn rejected_recovery_preserves_condition_terminators() {
+    for (src, expected) in [
+        (
+            "match obj.field{x=1}:\n\t_: 0\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', or ':'",
+        ),
+        (
+            "fn main():\n\tif obj.field{x=1}:\n\t\tx = 0\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ':', or something else",
+        ),
+        (
+            "fn main():\n\twhile obj.field{x=1}:\n\t\tx = 0\n",
+            "found '{' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ':', or something else",
+        ),
+    ] {
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, expected);
+    }
+}
+
+#[test]
+fn rejected_missing_parens_preserves_outer_separators() {
+    let call_src = "fn main():\n\tx = identity(obj.field 1, 2)\n";
+    let (ok, ast, errs, _pool) = lex_and_parse_recovering(call_src);
+    assert!(ok);
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    let main = fn_def(&ast, only_stmt(&ast));
+    let value = assign_value(&ast, fn_body(&ast, main)[0]);
+    let ExprKind::ErrorConstruct(call) = ast.expr(value).kind else {
+        panic!("expected direct call, got {:?}", ast.expr(value).kind);
+    };
+    let args = call.args.expect("call arguments");
+    let args = ast.expr_list(args.positional.expect("positional arguments"));
+    assert_eq!(args.len(), 2);
+    let first = variant_construct(&ast, args[0]);
+    assert_eq!(first.recovery, CandidateRecovery::RejectedSyntax);
+    assert!(matches!(
+        ast.expr(args[1]).kind,
+        ExprKind::Literal(Literal::Int(2))
+    ));
+    let (_, call_diags) = public_diags(call_src);
+    assert_eq!(
+        call_diags.len(),
+        1,
+        "unexpected diagnostics: {call_diags:?}"
+    );
+    assert_eq!(
+        call_diags[0].message,
+        "found '1' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ',', or ')'"
+    );
+
+    let slice_src = "fn main():\n\tx = arr[obj.field 1:2]\n";
+    let (ok, ast, errs, _pool) = lex_and_parse_recovering(slice_src);
+    assert!(ok);
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    let main = fn_def(&ast, only_stmt(&ast));
+    let value = assign_value(&ast, fn_body(&ast, main)[0]);
+    let ExprKind::Slice { start, end, .. } = ast.expr(value).kind else {
+        panic!("expected slice, got {:?}", ast.expr(value).kind);
+    };
+    let candidate = variant_construct(&ast, start.expect("slice start"));
+    assert_eq!(candidate.recovery, CandidateRecovery::RejectedSyntax);
+    assert!(matches!(
+        ast.expr(end.expect("slice end")).kind,
+        ExprKind::Literal(Literal::Int(2))
+    ));
+    let (_, slice_diags) = public_diags(slice_src);
+    assert_eq!(
+        slice_diags.len(),
+        1,
+        "unexpected diagnostics: {slice_diags:?}"
+    );
+    assert_eq!(
+        slice_diags[0].message,
+        "found '1' expected '(', '.', '[', '*', '/', '%', '+', '-', '<=', '>=', '<', '>', '==', '!=', 'and', 'or', ':', or ']'"
+    );
 }
 
 #[test]

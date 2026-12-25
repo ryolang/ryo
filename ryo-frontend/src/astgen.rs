@@ -516,6 +516,9 @@ fn push_variant_expr_children(
 
 /// Statement-bodied match arms recover through their own statement path.
 fn expr_has_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
+    if !ast.has_rejected_syntax() {
+        return false;
+    }
     let mut pending = vec![root];
     while let Some(expr) = pending.pop() {
         match ast.expr(expr).kind {
@@ -584,6 +587,23 @@ fn expr_has_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
         }
     }
     false
+}
+
+fn stmt_conditions_rejected(ast: &ast::Ast, stmt: ast::StmtId) -> bool {
+    match &ast.stmt(stmt).kind {
+        ast::StmtKind::IfStmt(if_stmt) => {
+            expr_has_rejected_syntax(ast, if_stmt.cond)
+                || ast
+                    .elif_list(if_stmt.elif_branches)
+                    .iter()
+                    .any(|branch| expr_has_rejected_syntax(ast, branch.cond))
+        }
+        ast::StmtKind::WhileLoop { cond, .. } => expr_has_rejected_syntax(ast, *cond),
+        ast::StmtKind::ForRange { start, end, .. } => {
+            expr_has_rejected_syntax(ast, *start) || expr_has_rejected_syntax(ast, *end)
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,10 +727,13 @@ fn gen_stmt_d(
             lower_destructure_pattern(b, ast, pool, *target, value_ref, span, sink, out);
         }
         ast::StmtKind::IfStmt(if_stmt) => {
+            let rejected = stmt_conditions_rejected(ast, stmt);
             let cond = expr::gen_expr_d(b, ast, if_stmt.cond, names, pool, sink, depth + 1);
-            let mut rejected = expr_has_rejected_syntax(ast, if_stmt.cond);
-            let then_stmts =
-                lower_block_d(b, ast, if_stmt.then_block, names, pool, sink, depth + 1);
+            let then_stmts = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, if_stmt.then_block, names, pool, sink, depth + 1)
+            };
 
             let elif_branches: Vec<_> = ast
                 .elif_list(if_stmt.elif_branches)
@@ -718,15 +741,22 @@ fn gen_stmt_d(
                 .map(|elif| {
                     let elif_cond =
                         expr::gen_expr_d(b, ast, elif.cond, names, pool, sink, depth + 1);
-                    rejected |= expr_has_rejected_syntax(ast, elif.cond);
-                    let elif_body = lower_block_d(b, ast, elif.block, names, pool, sink, depth + 1);
+                    let elif_body = if rejected {
+                        Vec::new()
+                    } else {
+                        lower_block_d(b, ast, elif.block, names, pool, sink, depth + 1)
+                    };
                     (elif_cond, elif_body)
                 })
                 .collect();
 
-            let else_stmts = if_stmt
-                .else_block
-                .map(|stmts| lower_block_d(b, ast, stmts, names, pool, sink, depth + 1));
+            let else_stmts = if rejected {
+                if_stmt.else_block.map(|_| Vec::new())
+            } else {
+                if_stmt
+                    .else_block
+                    .map(|stmts| lower_block_d(b, ast, stmts, names, pool, sink, depth + 1))
+            };
 
             let r = if rejected {
                 b.unreachable(span)
@@ -742,9 +772,13 @@ fn gen_stmt_d(
             out.push(r);
         }
         ast::StmtKind::WhileLoop { cond, body } => {
+            let rejected = stmt_conditions_rejected(ast, stmt);
             let cond_ref = expr::gen_expr_d(b, ast, *cond, names, pool, sink, depth + 1);
-            let rejected = expr_has_rejected_syntax(ast, *cond);
-            let body_refs = lower_block_d(b, ast, *body, names, pool, sink, depth + 1);
+            let body_refs = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, *body, names, pool, sink, depth + 1)
+            };
             let r = if rejected {
                 b.unreachable(span)
             } else {
@@ -759,10 +793,15 @@ fn gen_stmt_d(
             end,
             body,
         } => {
-            // `names.range` is interned once by `generate`; the
-            // per-loop probe is a `StringId` compare (the `pool.str`
-            // survives only in the diagnostic).
-            if iterator.name != names.range {
+            let rejected = stmt_conditions_rejected(ast, stmt);
+            let start_ref = expr::gen_expr_d(b, ast, *start, names, pool, sink, depth + 1);
+            let end_ref = expr::gen_expr_d(b, ast, *end, names, pool, sink, depth + 1);
+            let body_refs = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, *body, names, pool, sink, depth + 1)
+            };
+            if !rejected && iterator.name != names.range {
                 sink.emit(Diag::error(
                     iterator.span,
                     DiagCode::ParseError,
@@ -772,11 +811,6 @@ fn gen_stmt_d(
                     ),
                 ));
             }
-            let start_ref = expr::gen_expr_d(b, ast, *start, names, pool, sink, depth + 1);
-            let mut rejected = expr_has_rejected_syntax(ast, *start);
-            let end_ref = expr::gen_expr_d(b, ast, *end, names, pool, sink, depth + 1);
-            rejected |= expr_has_rejected_syntax(ast, *end);
-            let body_refs = lower_block_d(b, ast, *body, names, pool, sink, depth + 1);
             let r = if rejected {
                 b.unreachable(span)
             } else {

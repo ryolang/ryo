@@ -374,7 +374,10 @@ where
         });
 
         let while_stmt = just(Token::While)
-            .ignore_then(expr.clone())
+            .ignore_then(with_postfix_recovery_context(
+                expr.clone(),
+                recovery_condition(),
+            ))
             .then(block_header(
                 "while",
                 "the condition",
@@ -400,11 +403,12 @@ where
                 }),
             )
             .then_ignore(just(Token::LParen))
-            .then(
+            .then(with_postfix_recovery_context(
                 expr.clone()
                     .separated_by(just(Token::Comma))
                     .collect::<Vec<_>>(),
-            )
+                recovery_delimiter(Token::RParen, true),
+            ))
             .then_ignore(just(Token::RParen))
             .then(block_header(
                 "for",
@@ -554,7 +558,10 @@ where
 
     let elif_branch = skip_newlines()
         .ignore_then(just(Token::Elif))
-        .ignore_then(expr.clone())
+        .ignore_then(with_postfix_recovery_context(
+            expr.clone(),
+            recovery_condition(),
+        ))
         .then(block_header("elif", "the condition", block.clone()));
 
     let else_block = skip_newlines()
@@ -562,7 +569,7 @@ where
         .ignore_then(block_header("else", "else", block.clone()));
 
     just(Token::If)
-        .ignore_then(expr)
+        .ignore_then(with_postfix_recovery_context(expr, recovery_condition()))
         .then(block_header("if", "the condition", block))
         .then(elif_branch.repeated().collect::<Vec<_>>())
         .then(else_block.or_not())

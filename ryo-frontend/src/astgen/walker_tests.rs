@@ -601,3 +601,32 @@ fn rejected_statement_lowering_matches_at_every_depth_limit() {
         }
     }
 }
+
+#[test]
+fn rejected_control_statements_suppress_discarded_body_diagnostics() {
+    for src in [
+        "fn main():\n\tfor i in other(obj.field{value=1}, 2):\n\t\tx = 0\n",
+        "fn main():\n\tif obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\twhile obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tif true:\n\t\tx = 0\n\telif obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tmatch obj.field{value=1}:\n\t\t_:\n\t\t\tfor i in other(0, 1):\n\t\t\t\tx = 0\n",
+        "fn main():\n\tx = obj.field{value=1} catch as err:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tx = obj.field{value=1} catch:\n\t\tNotFound:\n\t\t\tfor i in other(0, 1):\n\t\t\t\tx = 0\n",
+    ] {
+        let (uir, diags) = lower(src);
+        assert_eq!(diags.len(), 1, "{src}: {diags:?}");
+        assert_eq!(diags[0].code, DiagCode::ParseError, "{src}");
+        assert!(
+            !diags[0].message.contains("only `range(...)`"),
+            "discarded body diagnostic: {diags:?}"
+        );
+        let body = &uir.func_bodies[0];
+        let statements = uir.body_stmts(body);
+        assert_eq!(statements.len(), 1, "{src}");
+        assert_eq!(
+            uir.inst(statements.at(0)).tag,
+            InstTag::Unreachable,
+            "{src}"
+        );
+    }
+}

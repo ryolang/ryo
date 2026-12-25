@@ -55,6 +55,9 @@ where
             expected.push(RichPattern::Token(MaybeRef::Val(Token::Colon)));
         }
         expected.push(RichPattern::Token(MaybeRef::Val(delimiter.close)));
+        if delimiter.something_else {
+            expected.push(RichPattern::SomethingElse);
+        }
     } else {
         expected.push(RichPattern::SomethingElse);
         if in_function {
@@ -139,19 +142,33 @@ where
         ])
         .boxed()
     } else {
-        none_of([
-            Token::LParen,
-            Token::RParen,
-            Token::LBrace,
-            Token::RBrace,
-            Token::LBracket,
-            Token::RBracket,
-            Token::Newline,
-            Token::Indent,
-            Token::Dedent,
-            Token::Catch,
-        ])
-        .boxed()
+        any()
+            .try_map_with(|token, e: &mut Mx<'a, '_, I>| {
+                let separator = e.ctx().delimiter.is_some_and(|delimiter| {
+                    delimiter.close == token
+                        || (delimiter.comma && token == Token::Comma)
+                        || (delimiter.colon && token == Token::Colon)
+                });
+                if matches!(
+                    token,
+                    Token::LParen
+                        | Token::RParen
+                        | Token::LBrace
+                        | Token::RBrace
+                        | Token::LBracket
+                        | Token::RBracket
+                        | Token::Newline
+                        | Token::Indent
+                        | Token::Dedent
+                        | Token::Catch
+                ) || separator
+                {
+                    Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
+                } else {
+                    Ok(token)
+                }
+            })
+            .boxed()
     };
     rejected_group(nested)
         .or(atom.ignored())

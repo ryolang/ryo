@@ -212,7 +212,7 @@ Expected: PASS. Existing fixture words are unchanged; new flags are 0, 8, 16, an
 - [ ] **Step 5: Commit the recovery representation**
 
 ```bash
-git add ryo-core/src/ast/stmts.rs ryo-core/src/ast.rs ryo-core/src/uir ryo-frontend/src/astgen.rs ryo-frontend/src/astgen ryo-frontend/src/sema/expr/candidates.rs
+git add ryo-core/src/ast/stmts.rs ryo-core/src/ast.rs ryo-core/src/uir.rs ryo-core/src/uir ryo-frontend/src/astgen.rs ryo-frontend/src/astgen ryo-frontend/src/sema/expr/candidates.rs
 git commit -m "refactor: add candidate recovery metadata"
 ```
 

@@ -50,7 +50,10 @@ where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
     just(Token::Match)
-        .ignore_then(expr)
+        .ignore_then(with_postfix_recovery_context(
+            expr,
+            recovery_delimiter(Token::Colon, false),
+        ))
         .then_ignore(just(Token::Colon))
         .then(with_postfix_recovery_context(
             arms,

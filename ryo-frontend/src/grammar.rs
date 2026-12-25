@@ -52,6 +52,7 @@ struct RecoveryDelimiter {
     close: Token,
     comma: bool,
     colon: bool,
+    something_else: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -229,6 +230,19 @@ fn recovery_delimiter(
             close,
             comma,
             colon: false,
+            something_else: false,
+        }),
+        ..*context
+    }
+}
+
+fn recovery_condition() -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close: Token::Colon,
+            comma: false,
+            colon: false,
+            something_else: true,
         }),
         ..*context
     }
@@ -242,6 +256,7 @@ fn recovery_slice_bound(
             close: Token::RBracket,
             comma: false,
             colon: first,
+            something_else: false,
         }),
         ..*context
     }
@@ -470,6 +485,16 @@ where
         |receiver, op, e: &mut Mx<'a, '_, I>| {
             let source = e.state().source();
             let start = e.state().expr_span(receiver).start;
+            if matches!(
+                &op,
+                PostfixOp::NamedConstruct(..)
+                    | PostfixOp::RecoveredPositionalBraces(..)
+                    | PostfixOp::RecoveredMissingParens(..)
+            ) && bare_ident(receiver, e).is_none()
+            {
+                e.state().postfix_head_ident = bare_ident(receiver, e).map(|id| id.name);
+                return receiver;
+            }
             let result = match op {
                 PostfixOp::Method(method, args, span) => {
                     let receiver_type = bare_ident(receiver, e);
