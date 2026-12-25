@@ -106,7 +106,10 @@ where
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
             if e.state().postfix_head_ident.is_some() {
-                Ok(Ident::new(name, crate::spans::cspan(e.span())))
+                Ok((
+                    Ident::new(name, crate::spans::cspan(e.span())),
+                    e.state().postfix_head_ident,
+                ))
             } else {
                 Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
             }
@@ -114,9 +117,10 @@ where
         .then(open_brace)
         .then(named_content.or(positional_content))
         .map_with(
-            |((variant, (token, token_span)), content), e: &mut Mx<'a, '_, I>| {
+            |(((variant, receiver_name), (token, token_span)), content), e: &mut Mx<'a, '_, I>| {
                 let span = e.span();
-                let rejected = !errors::is_uppercase_name(variant.name, &e.state().pool);
+                let rejected = receiver_name
+                    .is_some_and(|name| !errors::is_uppercase_name(name, &e.state().pool));
                 if rejected {
                     let in_function = e.state().function_statement_depth.is_some();
                     e.emit(unexpected_postfix_token::<I>(
@@ -164,7 +168,10 @@ where
     select! { Token::Ident(name) => name }
         .try_map_with(|name, e: &mut Mx<'a, '_, I>| {
             if e.state().postfix_head_ident.is_some() {
-                Ok(Ident::new(name, crate::spans::cspan(e.span())))
+                Ok((
+                    Ident::new(name, crate::spans::cspan(e.span())),
+                    e.state().postfix_head_ident,
+                ))
             } else {
                 Err(Rich::custom(e.span(), ParseDiag::ExpectedEnumTypeName))
             }
@@ -178,8 +185,9 @@ where
             ),
         )
         .map_with(
-            |(variant, ((token, token_span), arg)), e: &mut Mx<'a, '_, I>| {
-                let rejected = !errors::is_uppercase_name(variant.name, &e.state().pool);
+            |((variant, receiver_name), ((token, token_span), arg)), e: &mut Mx<'a, '_, I>| {
+                let rejected = receiver_name
+                    .is_some_and(|name| !errors::is_uppercase_name(name, &e.state().pool));
                 if rejected {
                     let in_function = e.state().function_statement_depth.is_some();
                     e.emit(unexpected_postfix_token::<I>(

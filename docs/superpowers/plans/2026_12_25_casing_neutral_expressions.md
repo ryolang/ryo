@@ -697,7 +697,7 @@ Expected: only planned files and no whitespace errors. Verify every finding agai
 - [ ] **Step 5: Commit final compatibility and verification updates**
 
 ```bash
-git add ryo-core ryo-frontend docs/dev/guide_compiler.md docs/superpowers/plans/2026-12-25-casing-neutral-expressions.md
+git add ryo-core ryo-frontend docs/dev/guide_compiler.md docs/superpowers/plans/2026_12_25_casing_neutral_expressions.md
 git commit -m "test: verify casing neutral expression compatibility"
 ```
 

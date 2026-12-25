@@ -55,7 +55,7 @@ pub struct ParseState {
     source: ryo_core::source::SourceId,
     /// Receiver-shape hint for the M11 postfix gates: `Some(name)`
     /// while the expression the postfix ops are folding is a bare
-    /// uppercase-led identifier (`EnumName.Variant{...}` candidates
+    /// identifier (`EnumName.Variant{...}` candidates
     /// and enum-flavor argument-list recovery), `None` otherwise.
     /// The postfix fold sets this after the head atom and re-derives
     /// it after every folded op; only the `.name{`-gated postfix op
@@ -64,7 +64,8 @@ pub struct ParseState {
     /// ops — a speculative inner parse that wrote the hint is always
     /// followed by the next fold refresh), so the value is never
     /// stale at a read.
-    postfix_head_enum: Option<StringId>,
+    postfix_head_ident: Option<StringId>,
+    function_statement_depth: Option<usize>,
     /// Statement-entry arena lengths. Nested statement lists push and
     /// pop in LIFO order when each line either succeeds or recovers.
     recovery_checkpoints: Vec<AstCheckpoint>,
@@ -82,7 +83,8 @@ impl ParseState {
             ast: Ast::new(),
             pool,
             source,
-            postfix_head_enum: None,
+            postfix_head_ident: None,
+            function_statement_depth: None,
             recovery_checkpoints: Vec::new(),
         }
     }
@@ -104,6 +106,12 @@ impl ParseState {
             && rollback
         {
             self.ast.rollback(checkpoint);
+        }
+        if self
+            .function_statement_depth
+            .is_some_and(|depth| self.recovery_checkpoints.len() < depth)
+        {
+            self.function_statement_depth = None;
         }
     }
 }
@@ -174,14 +182,7 @@ type PExtra<'a> = extra::Full<Rich<'a, Token, SimpleSpan, ParseDiag>, ParseState
 /// otherwise cannot infer.
 type Mx<'a, 'b, I> = MapExtra<'a, 'b, I, PExtra<'a>>;
 
-/// If `expr` is a bare identifier led by an uppercase ASCII byte —
-/// the spec §1 PascalCase type convention — return it as an
-/// [`Ident`]. This is the M11 disambiguation (R4): only such a
-/// receiver can open enum variant construction, so
-/// `Url.parse(x)`/`Shape.Rectangle{..}` construct while
-/// `obj.field(...)` stays an ordinary method call. Reads the intern
-/// pool, so it takes `MapExtra`, not just the `Ast`.
-fn type_name_ident<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> Option<Ident>
+fn bare_ident<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> Option<Ident>
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
@@ -189,14 +190,7 @@ where
         ExprKind::Ident(name) => name,
         _ => return None,
     };
-    let is_type_name = e
-        .state()
-        .pool
-        .str(name)
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_uppercase);
-    is_type_name.then(|| Ident::new(name, e.state().expr_span(expr)))
+    Some(Ident::new(name, e.state().expr_span(expr)))
 }
 
 /// Canonical field name for a positional key: the numeric VALUE in
@@ -238,24 +232,29 @@ where
 }
 enum PostfixOp {
     /// `.name(args)`. The name keeps its token span: an
-    /// uppercase-led receiver folds this into a
+    /// bare receiver folds this into a
     /// `VariantConstruct` whose variant span must be the name
     /// token's, exactly like the standalone form. Args carry
     /// the `name = value` recovery markers; ordinary calls diagnose
-    /// them here, while uppercase-led receivers preserve named fields
+    /// them here, while bare receivers preserve named fields
     /// for AstGen's enum-versus-error-family resolution.
     Method(Ident, Vec<enums::ParenArg>, SimpleSpan),
     /// `.name{inits}` (M11 named variant construction); emitted
     /// only when the receiver gate passes.
-    NamedConstruct(Ident, Vec<(StringId, ExprId)>, SimpleSpan),
+    NamedConstruct(
+        Ident,
+        Vec<(StringId, ExprId)>,
+        SimpleSpan,
+        CandidateRecovery,
+    ),
     /// `.name{value, ...}` (M11): positional values in the brace
     /// form; E0127 fired when the op parsed, the values are
     /// promoted as positional arguments.
-    RecoveredPositionalBraces(Ident, Vec<ExprId>, SimpleSpan),
+    RecoveredPositionalBraces(Ident, Vec<ExprId>, SimpleSpan, CandidateRecovery),
     /// `.name <expr-start on the same line>` (M11): a variant
     /// construction with the parens missing (E0126); the trailing
     /// expression is recovered as the payload argument.
-    RecoveredMissingParens(Ident, ExprId, SimpleSpan),
+    RecoveredMissingParens(Ident, ExprId, SimpleSpan, CandidateRecovery),
     Field(Ident, SimpleSpan),
     /// A diagnosed stray float after `.` (`pair.0.1`): the
     /// receiver is kept unchanged.
@@ -273,13 +272,11 @@ enum PostfixOp {
 /// `EnumName.Variant(...)` / `EnumName.Variant{...}` share their token
 /// shapes with method calls and field accesses, so instead of adding
 /// an atom-level alternative (tried for every identifier in a
-/// program), the receiver is re-examined when the op is folded: only
-/// a bare uppercase-led receiver constructs (R4 — see
-/// `type_name_ident`). The paren form reuses the `method_op` parse
-/// and swaps the node at fold time; the brace form is its own op,
-/// gated on `postfix_head_is_type` BEFORE the `{` is consumed so a
-/// lowercase receiver keeps its historical
-/// field-access-then-garbage parse.
+/// program), the receiver is re-examined when the op is folded: a
+/// bare receiver constructs (see `bare_ident`). The paren form reuses
+/// the `method_op` parse and swaps the node at fold time; the brace
+/// form is its own op, gated on `postfix_head_ident` before the `{` is
+/// consumed. Recovery metadata preserves legacy lowercase rejection.
 ///
 /// Extracted from `expression_parser` (which takes the shared `expr`
 /// handle, the shared `field_init`, and the atom parser as
@@ -376,7 +373,7 @@ where
             }
         });
 
-    // Seed the receiver gate (see `ParseState::postfix_head_enum`)
+    // Seed the receiver gate (see `ParseState::postfix_head_ident`)
     // from the head atom; the fold re-derives the hint after every
     // folded op before the next op parses. In check mode `map_with`
     // skips its closure, but no rule in this grammar runs an
@@ -385,7 +382,7 @@ where
     // go stale at a read — the gated ops only reach it on an
     // emit-mode postfix iteration.
     let atom = atom.map_with(|head, e: &mut Mx<'a, '_, I>| {
-        e.state().postfix_head_enum = type_name_ident(head, e).map(|id| id.name);
+        e.state().postfix_head_ident = bare_ident(head, e).map(|id| id.name);
         head
     });
 
@@ -405,7 +402,15 @@ where
             let start = e.state().expr_span(receiver).start;
             let result = match op {
                 PostfixOp::Method(method, args, span) => {
-                    let receiver_type = type_name_ident(receiver, e);
+                    let receiver_type = bare_ident(receiver, e);
+                    let legacy_method = receiver_type.as_ref().is_some_and(|receiver| {
+                        !errors::is_uppercase_name(receiver.name, &e.state().pool)
+                    });
+                    let recovery = if legacy_method {
+                        CandidateRecovery::MethodCall
+                    } else {
+                        CandidateRecovery::None
+                    };
                     let mut positional = Vec::with_capacity(args.len());
                     let mut named = Vec::new();
                     for arg in args {
@@ -416,7 +421,7 @@ where
                                 span: nspan,
                                 value,
                             } => {
-                                if receiver_type.is_none() {
+                                if receiver_type.is_none() || legacy_method {
                                     e.emit(Rich::custom(
                                         nspan,
                                         ParseDiag::NamedArgInParens {
@@ -446,11 +451,12 @@ where
                                     named_parens: true,
                                     mixed_fields: false,
                                 }),
+                                recovery,
                                 crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                             )
                         }
                         Some(_) => {
-                            if !named.is_empty() {
+                            if !named.is_empty() && !legacy_method {
                                 e.emit(Rich::custom(
                                     span,
                                     ParseDiag::Message(
@@ -473,6 +479,7 @@ where
                                     named_parens: false,
                                     mixed_fields: !named.is_empty(),
                                 }),
+                                recovery,
                                 crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                             )
                         }
@@ -484,15 +491,10 @@ where
                         ),
                     }
                 }
-                PostfixOp::NamedConstruct(variant, inits, span) => {
-                    // The parse-time gate already rejected
-                    // non-type receivers; the receiver `Ident`
-                    // node is promoted in place (no orphan).
-                    // Same contiguous-push seal rationale as
-                    // the paren form.
+                PostfixOp::NamedConstruct(variant, inits, span, recovery) => {
                     debug_assert!(
-                        type_name_ident(receiver, e).is_some(),
-                        "named construct is gated on a type receiver"
+                        bare_ident(receiver, e).is_some(),
+                        "named construct is gated on a bare receiver"
                     );
                     let list_start = e.state().struct_field_inits_len();
                     for &(name, value) in &inits {
@@ -508,19 +510,20 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
-                PostfixOp::RecoveredPositionalBraces(variant, values, span) => {
-                    // E0127; promote the values as positional args (a
-                    // named variant then gets its own E0123).
-                    let enum_name = type_name_ident(receiver, e)
-                        .expect("brace construct is gated on a type receiver")
-                        .name;
-                    e.emit(Rich::custom(
-                        span,
-                        ParseDiag::PositionalArgsInBraces { enum_name },
-                    ));
+                PostfixOp::RecoveredPositionalBraces(variant, values, span, recovery) => {
+                    if recovery == CandidateRecovery::None {
+                        let enum_name = bare_ident(receiver, e)
+                            .expect("brace construct is gated on a bare receiver")
+                            .name;
+                        e.emit(Rich::custom(
+                            span,
+                            ParseDiag::PositionalArgsInBraces { enum_name },
+                        ));
+                    }
                     let list_start = e.state().expr_lists_len();
                     for &value in &values {
                         e.state().push_expr_list_item(value);
@@ -535,24 +538,22 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
-                PostfixOp::RecoveredMissingParens(variant, arg, span) => {
-                    // E0126 fires here (enum and variant names are
-                    // fold-time knowledge); the trailing expression
-                    // becomes the payload argument, so a valid payload
-                    // type-checks and the enclosing statement still
-                    // declares its bindings.
-                    let enum_id = type_name_ident(receiver, e)
-                        .expect("missing-parens op is gated on a type receiver");
-                    e.emit(Rich::custom(
-                        SimpleSpan::new(source, start..span.end),
-                        ParseDiag::MissingArgListOnVariant {
-                            enum_name: enum_id.name,
-                            variant: variant.name,
-                        },
-                    ));
+                PostfixOp::RecoveredMissingParens(variant, arg, span, recovery) => {
+                    if recovery == CandidateRecovery::None {
+                        let enum_id = bare_ident(receiver, e)
+                            .expect("missing-parens op is gated on a bare receiver");
+                        e.emit(Rich::custom(
+                            SimpleSpan::new(source, start..span.end),
+                            ParseDiag::MissingArgListOnVariant {
+                                enum_name: enum_id.name,
+                                variant: variant.name,
+                            },
+                        ));
+                    }
                     let list_start = e.state().expr_lists_len();
                     e.state().push_expr_list_item(arg);
                     let list = e.state().expr_list_from(list_start);
@@ -565,6 +566,7 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
@@ -586,7 +588,7 @@ where
                     crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                 ),
             };
-            e.state().postfix_head_enum = type_name_ident(result, e).map(|id| id.name);
+            e.state().postfix_head_ident = bare_ident(result, e).map(|id| id.name);
             result
         },
     )

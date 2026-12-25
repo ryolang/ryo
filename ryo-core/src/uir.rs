@@ -1204,7 +1204,7 @@ pub use match_::{
     UirVariantArgs, UirVariantArgsView, match_extra,
 };
 mod wires;
-pub use wires::variant_extra::UirVariantForm;
+pub use wires::variant_extra::{UirCandidateRecovery, UirVariantForm};
 pub(crate) use wires::{
     assign_or_decl_extra, call_extra, compound_assign_extra, compound_field_assign_extra,
     field_assign_extra, for_range_extra, if_stmt_extra, method_call_extra, struct_lit_extra,
@@ -1787,6 +1787,7 @@ mod tests {
                 positional: true,
                 named_parens: false,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(0, w), (1, h)],
             sp(),
@@ -1818,6 +1819,7 @@ mod tests {
                 positional: true,
                 named_parens: false,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(0, v)],
             sp(),

@@ -297,6 +297,37 @@ fn function_context_resets_before_top_level_recovery() {
 }
 
 #[test]
+fn recovery_uses_receiver_name_not_variant_name() {
+    for (src, missing_parens) in [("Url.parse{value=1}\n", false), ("Url.parse 1\n", true)] {
+        let (ok, ast, errs, _pool) = lex_and_parse_recovering(src);
+        assert!(ok);
+        let candidate = variant_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+        assert_eq!(candidate.recovery, CandidateRecovery::None);
+        if missing_parens {
+            assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+            assert!(matches!(
+                errs[0].reason(),
+                RichReason::Custom(ParseDiag::MissingArgListOnVariant { .. })
+            ));
+        } else {
+            assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+        }
+    }
+
+    for src in ["obj.Field{value=1}\n", "obj.Field 1\n"] {
+        let (ok, ast, errs, _pool) = lex_and_parse_recovering(src);
+        assert!(ok);
+        assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+        let candidate = variant_construct(&ast, expr_stmt(&ast, only_stmt(&ast)));
+        assert_eq!(candidate.recovery, CandidateRecovery::RejectedSyntax);
+        let found = if src.contains('{') { "{" } else { "1" };
+        let (_, diags) = public_diags(src);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].message, postfix_error(found, false));
+    }
+}
+
+#[test]
 fn mixed_payload_kinds_are_a_syntax_error() {
     // The first payload element decides the kind; mixing named and
     // tuple elements fails the line.
