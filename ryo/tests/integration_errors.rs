@@ -12,6 +12,15 @@ fn error_return_constructs_and_runs_jit() {
 }
 
 #[test]
+fn unqualified_catch_and_local_bindings_resolve_jit() {
+    assert_ryo_output(
+        "unqualified_catch_and_local_bindings",
+        "error NotFound\n\nfn fail() -> NotFound!int:\n\treturn NotFound\n\nfn identity(value: int) -> int:\n\treturn value\n\nfn main():\n\tcaught = fail() catch as err:\n\t\tmatch err:\n\t\t\tNotFound: 0\n\t\t\t_: 1\n\tprint(caught)\n\tprint(\"\\n\")\n\tprint(identity(7))\n\tprint(\"\\n\")\n",
+        "0\n7\n",
+    );
+}
+
+#[test]
 fn error_return_constructs_and_runs_aot() {
     let temp_dir = TempDir::new().expect("temp");
     let test_file = create_test_file(temp_dir.path(), "error_return_aot.ryo", ERROR_RETURN);

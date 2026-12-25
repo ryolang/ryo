@@ -35,6 +35,15 @@ fn match_unwrap_or_spec_example_both_variants_jit() {
 }
 
 #[test]
+fn match_unqualified_arm_binding_resolves_to_payload_jit() {
+    assert_ryo_output(
+        "match_unqualified_arm_binding",
+        "enum Option:\n\tSome(int)\n\tNone\n\nfn unwrap(value: Option) -> int:\n\tmatch value:\n\t\tOption.Some(v): return v\n\t\tOption.None: return 0\n\nfn main():\n\tprint(unwrap(Option.Some(7)))\n\tprint(\"\\n\")\n",
+        "7\n",
+    );
+}
+
+#[test]
 fn match_value_producing_expr_arms_scalar_merge_jit() {
     // A value-producing match: expression arms evaluate and jump to the
     // merge block, which carries one scalar block param per predecessor.
