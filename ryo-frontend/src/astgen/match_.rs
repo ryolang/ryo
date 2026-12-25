@@ -583,9 +583,18 @@ fn lower_match_pattern(
                         ast::PatternKind::Bind(ident) => UirFieldTarget::Bind(ident.name),
                         ast::PatternKind::Wildcard => UirFieldTarget::Wildcard,
                         ast::PatternKind::Literal(lit) => UirFieldTarget::Literal(lit),
-                        ast::PatternKind::Anon { .. }
-                        | ast::PatternKind::Positional(_)
-                        | ast::PatternKind::Variant { .. } => {
+                        ast::PatternKind::Variant {
+                            variant,
+                            recovery: ast::CandidateRecovery::UnqualifiedName,
+                            args: None,
+                            ..
+                        } => UirFieldTarget::Bind(variant),
+                        ast::PatternKind::Variant {
+                            recovery: ast::CandidateRecovery::None,
+                            ..
+                        }
+                        | ast::PatternKind::Anon { .. }
+                        | ast::PatternKind::Positional(_) => {
                             sink.emit(Diag::error(
                                 elem_pat.span,
                                 DiagCode::ParseError,
@@ -593,6 +602,7 @@ fn lower_match_pattern(
                             ));
                             UirFieldTarget::Wildcard
                         }
+                        ast::PatternKind::Variant { .. } => UirFieldTarget::Wildcard,
                     };
                     UirAnonField {
                         selector: i as u32,
@@ -609,8 +619,11 @@ fn lower_match_pattern(
             enum_name,
             variant,
             args,
-            ..
+            recovery,
         } => {
+            if *recovery != ast::CandidateRecovery::None {
+                return OwnedPattern::Wildcard;
+            }
             let (enum_name, variant) = (*enum_name, *variant);
             let args = args.map(|a| {
                 let args = ast
