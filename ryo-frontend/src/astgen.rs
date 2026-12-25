@@ -829,7 +829,7 @@ mod type_literal_tests {
         .expect("AstGen must not resolve annotation names");
         assert_eq!(
             uir.dump(&pool).to_string(),
-            "fn convert(value: Later) -> Failure!{pair: (int, str)}\n  body: %2\nfn main() -> void\n  body:\n\ninstructions:\n  %1 = var value\n  %2 = var_decl local: (Later, int) = %1\n"
+            "fn convert(value: Later) -> Failure!{pair: (int, str)}\n  body: %2\nfn main() -> void\n  body:\n\ninstructions:\n  %1 = error_construct value named\n  %2 = var_decl local: (Later, int) = %1\n"
         );
     }
 }

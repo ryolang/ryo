@@ -2,7 +2,7 @@ use super::preparation::SemaPreparation;
 use super::*;
 use crate::astgen;
 use ryo_core::compilation::CompilationContext;
-use ryo_core::uir::{CallView, InstRef, InstTag, Uir};
+use ryo_core::uir::{CallView, ExtraList, InstRef, InstTag, Uir};
 use std::path::PathBuf;
 
 fn lower(context: &mut CompilationContext, input: &str) -> (Uir, InternPool, DiagSink) {
@@ -24,10 +24,19 @@ fn lower_source(
     (uir, pool, sink)
 }
 
-fn first_call(uir: &Uir) -> CallView<'_> {
+fn prepare_first_call(sema: &mut Sema<'_>, uir: &Uir) -> CallPlan {
     for (index, inst) in uir.instructions.iter().enumerate().skip(1) {
-        if inst.tag == InstTag::Call {
-            return uir.call_view(InstRef::from_raw(index as u32));
+        if inst.tag == InstTag::ErrorConstruct {
+            let (name, _, _, view) = uir.error_construct_view(InstRef::from_raw(index as u32));
+            if !view.form.positional || view.fields().next().is_none() {
+                continue;
+            }
+            let words = view.fields().map(|(_, arg)| arg.raw()).collect::<Vec<_>>();
+            let view = CallView {
+                name,
+                args: ExtraList::new(&words),
+            };
+            return prepare_call(sema, &view, Span::EMPTY);
         }
     }
     panic!("expected a direct call")
@@ -54,7 +63,7 @@ fn direct_call_resolution_uses_declaration_identity() {
         sema.units().get(decl).signature().return_type,
         sema.pool.int()
     );
-    let plan = prepare_call(&mut sema, &first_call(&uir), Span::EMPTY);
+    let plan = prepare_first_call(&mut sema, &uir);
     match plan {
         CallPlan::User { callee, .. } => assert_eq!(callee, decl),
         _ => panic!("expected user call"),

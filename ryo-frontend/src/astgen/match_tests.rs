@@ -31,8 +31,8 @@ fn variant_and_wildcard_arms_lower_to_match() {
     let view = uir.match_view(m);
 
     match uir.inst(view.scrutinee).data {
-        InstData::Var(name) => assert_eq!(pool.str(name), "value"),
-        other => panic!("expected Var scrutinee, got {other:?}"),
+        InstData::ErrorConstruct { name, .. } => assert_eq!(pool.str(name), "value"),
+        other => panic!("expected bare-name scrutinee, got {other:?}"),
     }
     assert_eq!(view.arms.len(), 2);
 
@@ -59,7 +59,7 @@ fn variant_and_wildcard_arms_lower_to_match() {
     }
     match view.arms[0].body {
         UirArmBodyView::Expr(r) => match uir.inst(r).data {
-            InstData::Var(name) => assert_eq!(pool.str(name), "v"),
+            InstData::ErrorConstruct { name, .. } => assert_eq!(pool.str(name), "v"),
             other => panic!("arm body should be the `v` read, got {other:?}"),
         },
         other => panic!("expected expr body, got {other:?}"),

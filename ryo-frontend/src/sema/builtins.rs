@@ -499,10 +499,13 @@ pub(crate) fn materialize_name(
     fcx: &FuncCtx,
     arg_uir: InstRef,
 ) -> Option<&'static str> {
-    if fcx.uir().inst(arg_uir).tag != InstTag::Call {
-        return None;
-    }
-    let name = fcx.uir().call_view(arg_uir).name;
+    let name = match fcx.uir().inst(arg_uir).tag {
+        InstTag::Call => fcx.uir().call_view(arg_uir).name,
+        InstTag::ErrorConstruct => {
+            super::expr::candidates::unqualified_call_candidate_name(sema, &fcx.uir(), arg_uir)?
+        }
+        _ => return None,
+    };
     let owner_name = if name == sema.names.str_ {
         "str"
     } else if name == sema.names.bytes {
