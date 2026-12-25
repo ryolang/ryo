@@ -274,3 +274,45 @@ fn nested_pattern_in_arm_is_diagnosed() {
         "expected the nested-pattern diagnostic, got {err:?}"
     );
 }
+
+#[test]
+fn nested_unqualified_names_lower_to_bindings() {
+    let (uir, pool, m) = only_match_view("match value:\n\t(a, b): a\n");
+    let view = uir.match_view(m);
+    let UirPatternView::Anon { fields } = &view.arms[0].pattern else {
+        panic!("expected positional anonymous pattern");
+    };
+    let a = pool.find_str("a").unwrap();
+    let b = pool.find_str("b").unwrap();
+    assert!(fields.positional);
+    assert_eq!(
+        fields.fields().collect::<Vec<_>>(),
+        [(0, UirFieldTarget::Bind(a)), (1, UirFieldTarget::Bind(b)),]
+    );
+}
+
+#[test]
+fn rejected_unqualified_arms_lower_to_wildcards_without_cascades() {
+    for src in [
+        "match value:\n\tfoo: 1\n\t_: 0\n",
+        "match value:\n\tcircle(x): 1\n\t_: 0\n",
+        "match value:\n\tcircle{radius=x}: 1\n\t_: 0\n",
+    ] {
+        let mut pool = InternPool::new();
+        let (ast, parse_diags) = crate::parse::parse_source(src, &mut pool).unwrap();
+        assert_eq!(
+            parse_diags.len(),
+            1,
+            "unexpected diagnostics: {parse_diags:?}"
+        );
+        let mut sink = DiagSink::new();
+        let uir = generate(&ast, &mut pool, &mut sink);
+        assert!(!sink.has_errors(), "unexpected AstGen errors: {sink:?}");
+        let matches = match_insts(&uir);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            uir.match_view(matches[0]).arms[0].pattern,
+            UirPatternView::Wildcard
+        );
+    }
+}

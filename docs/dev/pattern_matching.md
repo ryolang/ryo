@@ -32,6 +32,8 @@ wire format downstream, never a re-parse of source:
 | TIR | `ryo-core/src/tir/match_.rs` | typed wire (discriminant + bindings + guards per arm), owner-token convention, decoded views |
 | Codegen | `ryo-backend/src/codegen/match_.rs` | tag dispatch / guard chains / literal chains, binding prologues, merge block; cleanup consumed as flow-positioned `DropOp`s (arm-start payload drops fire at the flow arm block's start) |
 
+Unqualified pattern names use `PatternKind::Variant` with AST-only recovery metadata rather than an ASCII-case parser gate. Nested unqualified names lower to `UirFieldTarget::Bind`; rejected whole-arm names and lowercase payload forms preserve their parser diagnostics and lower to wildcards. Qualified and valid unqualified variants retain the existing UIR encoding. No recovery tag is stored in the match wire.
+
 The matchable scrutinee kinds (E0136 gates the rest): enums and declared
 errors by variant, multi-member error sets by nominal error member, exact
 literals over `int` / `bool` / `str`, and anonymous structs by shape.

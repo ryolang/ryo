@@ -13,7 +13,7 @@
 //! The M10 destructuring STATEMENT keeps its bind-only grammar —
 //! literal and variant kinds parse only in match arms.
 
-use super::{Ast, ExprId, Ident, PatternId, StmtList};
+use super::{Ast, CandidateRecovery, ExprId, Ident, PatternId, StmtList};
 use crate::span::Span;
 use crate::types::StringId;
 
@@ -128,11 +128,14 @@ pub enum PatternKind {
     /// enum variant. `enum_name` is `None` for the unqualified
     /// spelling (`Red`), leaving the enum for sema to infer. `args` is
     /// `None` for unit variants; otherwise the payload bind list lives
-    /// in the `variant_arg_lists` side arena, in written order.
+    /// in the `variant_arg_lists` side arena, in written order. Recovery
+    /// preserves legacy unqualified-name handling; qualified patterns
+    /// and valid unqualified variants use `None`.
     Variant {
         enum_name: Option<StringId>,
         variant: StringId,
         args: Option<PatternVariantArgs>,
+        recovery: CandidateRecovery,
     },
 }
 
@@ -380,6 +383,7 @@ impl Ast {
         enum_name: Option<StringId>,
         variant: StringId,
         args: Option<PatternVariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> PatternId {
         self.push_pattern(
@@ -387,6 +391,7 @@ impl Ast {
                 enum_name,
                 variant,
                 args,
+                recovery,
             },
             span,
         )

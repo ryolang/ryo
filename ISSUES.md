@@ -970,19 +970,6 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-### I-297 — Eliminate parser casing heuristics and mid-Sema AST mutation for names and variants
-
-**Severity:** Correctness / Hygiene
-**Area:** frontend-parser
-
-**Files:** ryo-frontend/src/grammar.rs, ryo-frontend/src/grammar/errors.rs, ryo-frontend/src/grammar/enums.rs, ryo-frontend/src/sema/expr/candidates.rs
-
-**Summary:** The parser uses ASCII uppercase heuristics (type_name_ident, postfix_head_enum, is_uppercase_name) to decide syntax categories during parsing, misclassifying lowercase enum or error names. To compensate, sema/expr/candidates.rs runs fallback variant/error resolution and mutates prior AST/sema state in place (such as setting sema.call_arg_refs on callee-like nodes during resolution).
-
-**Resolution:** Parse paths, member accesses, and qualified constructions uniformly into casing-neutral AST nodes regardless of identifier case. Defer variant, error, type, and function disambiguation cleanly to semantic resolution without mutating upstream parse artifacts or AST tables mid-pass.
-
----
-
 ### I-298 — Deduplicate deep expression-walker state machines across compiler passes
 
 **Severity:** Cleanup

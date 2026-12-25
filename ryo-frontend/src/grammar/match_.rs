@@ -37,7 +37,11 @@
 //!   shapes — there is no struct-literal meaning in pattern position.
 
 use super::*;
-use chumsky::input::ValueInput;
+use chumsky::{
+    error::{LabelError, RichPattern},
+    input::ValueInput,
+    util::MaybeRef,
+};
 
 /// `match scrutinee:` + indented arm block (M12). `arms` is the
 /// shared [`match_arms_parser`] instance, built once per expression
@@ -276,58 +280,67 @@ where
             .delimited_by(just(Token::LBrace), just(Token::RBrace))
             .map_with(|args, e: &mut Mx<'a, '_, I>| e.state().variant_pattern_args(false, &args));
 
-        let args = choice((paren_args, brace_args)).or_not();
+        let args = choice((
+            paren_args.map_with(|args, e: &mut Mx<'a, '_, I>| (args, Token::LParen, e.span())),
+            brace_args.map_with(|args, e: &mut Mx<'a, '_, I>| (args, Token::LBrace, e.span())),
+        ))
+        .or_not();
 
-        // `A.B` (qualified) or `B` (unqualified, gate: uppercase-led per
-        // the spec §1 PascalCase convention — a lowercase-led bare
-        // identifier is a bind for nested positions and never reaches
-        // here whole). The gate error rides a discarded alternative.
+        // Every unqualified name uses the same candidate node. Case only
+        // selects recovery metadata and the legacy lowercase diagnostic.
         let variant = choice((
             ident
                 .then_ignore(just(Token::Dot))
                 .then(ident)
                 .map(|((enum_name, _), (variant, _))| (Some(enum_name), variant)),
-            ident.try_map_with(|(name, span), e: &mut Mx<'a, '_, I>| {
-                let is_variant = e
-                    .state()
-                    .pool
-                    .str(name)
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_uppercase);
-                if is_variant {
-                    Ok((None, name))
-                } else {
-                    Err(Rich::custom(span, ParseDiag::ExpectedEnumTypeName))
-                }
-            }),
+            ident.map(|(name, _)| (None, name)),
         ))
         .then(args)
         .map_with(|((enum_name, variant), args), e: &mut Mx<'a, '_, I>| {
+            let unqualified =
+                enum_name.is_none() && !errors::is_uppercase_name(variant, &e.state().pool);
+            let recovery = if !unqualified {
+                CandidateRecovery::None
+            } else if args.is_some() {
+                CandidateRecovery::RejectedSyntax
+            } else {
+                CandidateRecovery::UnqualifiedName
+            };
+            if recovery == CandidateRecovery::RejectedSyntax {
+                let (_, token, args_span) = args.as_ref().expect("rejected payload has args");
+                let error = <Rich<'a, Token, SimpleSpan, ParseDiag> as LabelError<
+                    'a,
+                    I,
+                    RichPattern<'a, Token>,
+                >>::expected_found(
+                    [
+                        RichPattern::Token(MaybeRef::Val(Token::Dot)),
+                        RichPattern::Token(MaybeRef::Val(Token::Colon)),
+                    ],
+                    Some(MaybeRef::Val(*token)),
+                    SimpleSpan::new(args_span.context, args_span.start..args_span.start + 1),
+                );
+                e.emit(error);
+            }
             let span = crate::spans::cspan(e.span());
-            e.state().variant_pattern(enum_name, variant, args, span)
-        });
-
-        // A bare binding — legal in NESTED positions (positional
-        // elements, field targets go through their own sub-parsers), so
-        // the whole-arm rejection lives on the arm line, not here.
-        let bind = ident.map_with(|(name, span), e: &mut Mx<'a, '_, I>| {
-            e.state().pattern_bind(
-                Ident::new(name, crate::spans::cspan(span)),
-                crate::spans::cspan(span),
+            e.state().variant_pattern(
+                enum_name,
+                variant,
+                args.map(|(args, _, _)| args),
+                recovery,
+                span,
             )
         });
 
-        choice((wildcard, literal, anon, positional, variant, bind)).boxed()
+        choice((wildcard, literal, anon, positional, variant)).boxed()
     });
 
     // ---- Arms ----
     //
-    // A whole-arm bare binding (`foo: 1`) is the classic mistake:
+    // A whole-arm bare lowercase name (`foo: 1`) is the classic mistake:
     // patterns test shapes, bindings live in payload positions.
-    // Diagnose with a did-you-mean variant note and recover as the
-    // binding so the rest of the arm still parses (the diagnostic
-    // fails the build).
+    // Diagnose with a did-you-mean variant note and retain the recovery
+    // metadata so the rest of the arm still parses.
     let arm_pattern = pat.validate(|pat_id, e: &mut Mx<'a, '_, I>, emitter| {
         let pattern = e.state().pattern(pat_id).kind;
         match pattern {
@@ -340,8 +353,12 @@ where
                     ),
                 ));
             }
-            PatternKind::Bind(ident) => {
-                let name = e.state().pool.str(ident.name).to_string();
+            PatternKind::Variant {
+                variant,
+                recovery: CandidateRecovery::UnqualifiedName,
+                ..
+            } => {
+                let name = e.state().pool.str(variant).to_string();
                 emitter.emit(Rich::custom(
                     e.span(),
                     ParseDiag::Message(format!(
