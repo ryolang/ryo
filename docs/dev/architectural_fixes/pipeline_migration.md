@@ -849,16 +849,15 @@ The remaining structural work uses small PRs in this dependency order:
    complete batches and exact content/Flow identity at publication and raw backend input. TIR order
    still determines output order; parallel execution is a later consumer, not a migration
    requirement.
-3. Complete casing-neutral parsing and removal of mid-Sema recovery mutation in I-297.
-4. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
+3. Make Flow self-contained in I-286. Remove redundant expression walkers under I-298 only
    where the executable representation makes them unnecessary.
-5. Unify builtin specifications and shared call checking in I-296 before ownership separation;
+4. Unify builtin specifications and shared call checking in I-296 before ownership separation;
    the same catalog feeds typed runtime identities in I-289.
-6. Separate ownership and cleanup in I-287, including conditional moves and replacements in I-294.
-7. Separate semantic types from target layout and ABI in I-293 and I-289.
-8. Carry an explicit entry `DeclId` under I-295 and add core-owned backend fixtures and
+5. Separate ownership and cleanup in I-287, including conditional moves and replacements in I-294.
+6. Separate semantic types from target layout and ABI in I-293 and I-289.
+7. Carry an explicit entry `DeclId` under I-295 and add core-owned backend fixtures and
    structured backend diagnostics under I-302 during backend migration.
-9. Introduce execution and task contexts in I-290 and I-201.
+8. Introduce execution and task contexts in I-290 and I-201.
 
 I-300 belongs to the future symbolic-analysis phase. I-301 follows verified self-contained
 Flow. I-303 remains deferred performance work rather than a prerequisite for these contracts.
