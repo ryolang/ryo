@@ -602,9 +602,9 @@ pub enum ParseDiag {
     /// (receiver is a bare type-name identifier) carries the enum and
     /// variant names and shows both correct spellings; a plain call
     /// carries neither and says named arguments are unsupported.
-    /// Ordinary calls recover in the parser; uppercase-led receivers
-    /// recover in Sema after enum-versus-error-family resolution.
-    /// The value becomes positional in either recovery.
+    /// Ordinary calls recover in the parser. Nominal candidates recover
+    /// in Sema after name resolution. The value becomes positional in
+    /// either recovery.
     NamedArgInParens {
         enum_name: Option<crate::types::StringId>,
         variant: Option<crate::types::StringId>,
@@ -630,12 +630,10 @@ pub enum ParseDiag {
     /// block; there is no comma form. The parser recovers by
     /// declaring the variants anyway.
     CommaSeparatedVariants,
-    /// Internal guard failure for the enum variant-construction atom's
-    /// uppercase-receiver check. The `Rich` error rides a discarded
-    /// `Choice` alternative (a lowercase-led receiver parses as an
-    /// ordinary identifier instead), so this payload never surfaces in
-    /// a rendered diagnostic; it is a unit variant so the per-attempt
-    /// failure allocates nothing.
+    /// Internal guard failure for postfix candidate receiver and
+    /// recovery checks. The `Rich` error rides a discarded `Choice`
+    /// alternative, so this payload never surfaces in a rendered
+    /// diagnostic. The unit variant keeps each failed check allocation-free.
     ExpectedEnumTypeName,
     /// Escape hatch for one-off messages (e.g. lexer diagnostics
     /// re-wrapped as parser errors in tests).

@@ -40,10 +40,10 @@ pub(crate) fn analyze_variant_candidate_with_skips(
         Candidate::Error(error) => super::super::errors::analyze_resolved_error_construct(
             sema, fcx, scope, span, context, error, diagnosed,
         ),
-        Candidate::Method => {
+        Candidate::Method { direct_call_args } => {
             let view = fcx.uir().enum_lit_view(r);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            methods::analyze_uppercase_candidate(
+            methods::analyze_qualified_method_candidate(
                 sema,
                 fcx,
                 scope,
@@ -54,6 +54,7 @@ pub(crate) fn analyze_variant_candidate_with_skips(
                 span,
                 context,
                 method_receiver,
+                direct_call_args,
             )
         }
         Candidate::Recovery { analyze_args } => {

@@ -508,3 +508,125 @@ fn siblings_do_not_consume_nesting_budget() {
         "{diags:?}"
     );
 }
+
+#[test]
+fn rejected_statement_lowering_matches_at_every_depth_limit() {
+    let cases: &[(&str, &[InstTag])] = &[
+        (
+            "fn main():\n\tx = identity(obj.field{value=1})\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tmut x = 0\n\tx = obj.field{value=1}\n",
+            &[InstTag::VarDecl, InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tmut x = 0\n\tx += obj.field{value=1}\n",
+            &[InstTag::VarDecl, InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tp.x = obj.field{value=1}\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tp.x += obj.field{value=1}\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\treturn obj.field{value=1}\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tobj.field{value=1}\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tif obj.field{value=1}:\n\t\tx = 1\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tif true:\n\t\tx = 1\n\telif obj.field{value=1}:\n\t\tx = 2\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\twhile obj.field{value=1}:\n\t\tx = 1\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tfor i in range(obj.field{value=1}, 2):\n\t\tx = 1\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\tfor i in range(0, obj.field{value=1}):\n\t\tx = 1\n",
+            &[InstTag::Unreachable],
+        ),
+        (
+            "fn main():\n\t(a, b) = obj.field{value=1}\n",
+            &[InstTag::Unreachable],
+        ),
+    ];
+
+    for &(src, expected_statements) in cases {
+        let lowered = lower(src);
+        assert_eq!(lowered.1.len(), 1, "{src}: {:?}", lowered.1);
+        assert_eq!(lowered.1[0].code, DiagCode::ParseError, "{src}");
+        let body = &lowered.0.func_bodies[0];
+        let stmts = lowered.0.body_stmts(body);
+        let statements = (0..stmts.len())
+            .map(|index| lowered.0.inst(stmts.at(index)).tag)
+            .collect::<Vec<_>>();
+        assert_eq!(statements.as_slice(), expected_statements, "{src}");
+
+        let rejected = (1..lowered.0.instructions.len())
+            .map(|index| InstRef::from_raw(index as u32))
+            .filter(|&inst| {
+                lowered.0.inst(inst).tag == InstTag::EnumLit
+                    && lowered.0.enum_lit_view(inst).form.recovery
+                        == ryo_core::uir::UirCandidateRecovery::RejectedSyntax
+            })
+            .collect::<Vec<_>>();
+        assert!(!rejected.is_empty(), "metadata was not retained: {src}");
+        let body_map = lowered.0.compute_body_map().expect("valid UIR body map");
+        for inst in rejected {
+            assert_eq!(body_map.slot(inst), None, "owned candidate: {src}");
+        }
+
+        let baseline = snapshot(lowered);
+        for limit in [0, 1, 64] {
+            assert_eq!(
+                snapshot(lower_with_expr_limit(src, limit)),
+                baseline,
+                "rejected statement differed at expression depth limit {limit}: {src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_control_statements_suppress_discarded_body_diagnostics() {
+    for src in [
+        "fn main():\n\tfor i in other(obj.field{value=1}, 2):\n\t\tx = 0\n",
+        "fn main():\n\tif obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\twhile obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tif true:\n\t\tx = 0\n\telif obj.field{value=1}:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tmatch obj.field{value=1}:\n\t\t_:\n\t\t\tfor i in other(0, 1):\n\t\t\t\tx = 0\n",
+        "fn main():\n\tx = obj.field{value=1} catch as err:\n\t\tfor i in other(0, 1):\n\t\t\tx = 0\n",
+        "fn main():\n\tx = obj.field{value=1} catch:\n\t\tNotFound:\n\t\t\tfor i in other(0, 1):\n\t\t\t\tx = 0\n",
+    ] {
+        let (uir, diags) = lower(src);
+        assert_eq!(diags.len(), 1, "{src}: {diags:?}");
+        assert_eq!(diags[0].code, DiagCode::ParseError, "{src}");
+        assert!(
+            !diags[0].message.contains("only `range(...)`"),
+            "discarded body diagnostic: {diags:?}"
+        );
+        let body = &uir.func_bodies[0];
+        let statements = uir.body_stmts(body);
+        assert_eq!(statements.len(), 1, "{src}");
+        assert_eq!(
+            uir.inst(statements.at(0)).tag,
+            InstTag::Unreachable,
+            "{src}"
+        );
+    }
+}

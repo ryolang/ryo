@@ -88,6 +88,7 @@ pub(super) struct MatchState {
     next_arm: usize,
     owned: Vec<(OwnedPattern, OwnedBody)>,
     pending_pattern: Option<OwnedPattern>,
+    rejected: bool,
     span: Span,
 }
 
@@ -97,13 +98,27 @@ pub(super) enum MatchStep {
     Complete(InstRef),
 }
 
-pub(super) fn prepare_match(arms: ast::MatchArmList, span: Span) -> MatchState {
+fn match_rejected(ast: &ast::Ast, scrutinee: ast::ExprId, arms: ast::MatchArmList) -> bool {
+    super::expr_has_rejected_syntax(ast, scrutinee)
+        || ast.match_arms(arms).iter().any(|arm| match arm.body {
+            ast::MatchArmBody::Expr(body) => super::expr_has_rejected_syntax(ast, body),
+            ast::MatchArmBody::Stmts(_) => false,
+        })
+}
+
+pub(super) fn prepare_match(
+    ast: &ast::Ast,
+    scrutinee: ast::ExprId,
+    arms: ast::MatchArmList,
+    span: Span,
+) -> MatchState {
     MatchState {
         scrutinee: None,
         arms,
         next_arm: 0,
         owned: Vec::new(),
         pending_pattern: None,
+        rejected: match_rejected(ast, scrutinee, arms),
         span,
     }
 }
@@ -162,7 +177,10 @@ fn resume_match_arm(
     sink: &mut DiagSink,
 ) -> MatchStep {
     let source_arms = ast.match_arms(state.arms);
-    if state.next_arm < source_arms.len() {
+    loop {
+        if state.next_arm >= source_arms.len() {
+            return MatchStep::Complete(finish_match(state, b, ast));
+        }
         let arm = source_arms[state.next_arm];
         state.next_arm += 1;
         let pattern = lower_match_pattern(ast, arm.pattern, names, pool, sink);
@@ -172,12 +190,15 @@ fn resume_match_arm(
                 return MatchStep::Body(state, expr);
             }
             ast::MatchArmBody::Stmts(list) => {
-                state.pending_pattern = Some(pattern);
-                return MatchStep::Stmts(state, list);
+                if state.rejected {
+                    state.owned.push((pattern, OwnedBody::Stmts(Vec::new())));
+                } else {
+                    state.pending_pattern = Some(pattern);
+                    return MatchStep::Stmts(state, list);
+                }
             }
         }
     }
-    MatchStep::Complete(finish_match(state, b, ast))
 }
 
 fn finish_match(state: MatchState, b: &mut UirBuilder, ast: &ast::Ast) -> InstRef {
@@ -232,7 +253,7 @@ pub(super) fn gen_match_d(
 ) -> InstRef {
     let scrutinee_ref = super::expr::gen_expr_d(b, ast, scrutinee, names, pool, sink, depth + 1);
     let step = resume_match_scrutinee(
-        prepare_match(arms, span),
+        prepare_match(ast, scrutinee, arms, span),
         scrutinee_ref,
         b,
         ast,
@@ -277,16 +298,30 @@ pub(super) struct CatchState {
     ok: Option<StringId>,
     err: Option<StringId>,
     success_ref: Option<InstRef>,
+    rejected: bool,
 }
 
 pub(super) enum CatchStep {
     Body(CatchState, ast::ExprId),
     Stmts(CatchState, ast::StmtList),
     Match(CatchState, MatchStep),
+    Complete(InstRef),
 }
 
-pub(super) fn prepare_catch(catch: ast::CatchExpr, span: Span) -> CatchState {
+fn catch_rejected(ast: &ast::Ast, catch: &ast::CatchExpr) -> bool {
+    super::expr_has_rejected_syntax(ast, catch.operand)
+        || match catch.body {
+            ast::CatchBody::Handler(ast::MatchArmBody::Expr(body)) => {
+                super::expr_has_rejected_syntax(ast, body)
+            }
+            ast::CatchBody::Handler(ast::MatchArmBody::Stmts(_)) => false,
+            ast::CatchBody::Arms(arms) => match_rejected(ast, catch.operand, arms),
+        }
+}
+
+pub(super) fn prepare_catch(ast: &ast::Ast, catch: ast::CatchExpr, span: Span) -> CatchState {
     CatchState {
+        rejected: catch_rejected(ast, &catch),
         catch,
         span,
         operand: None,
@@ -320,7 +355,13 @@ pub(super) fn resume_catch_operand(
     state.success_ref = Some(b.temp_var_ref(success, state.span));
     match state.catch.body {
         ast::CatchBody::Handler(ast::MatchArmBody::Expr(expr)) => CatchStep::Body(state, expr),
-        ast::CatchBody::Handler(ast::MatchArmBody::Stmts(list)) => CatchStep::Stmts(state, list),
+        ast::CatchBody::Handler(ast::MatchArmBody::Stmts(list)) => {
+            if state.rejected {
+                CatchStep::Complete(finish_catch(state, OwnedBody::Stmts(Vec::new()), b))
+            } else {
+                CatchStep::Stmts(state, list)
+            }
+        }
         ast::CatchBody::Arms(arms) => {
             let error_span = state
                 .catch
@@ -329,7 +370,7 @@ pub(super) fn resume_catch_operand(
                 .unwrap_or(state.span);
             let error_ref = b.temp_var_ref(error, error_span);
             let step = resume_match_scrutinee(
-                prepare_match(arms, state.span),
+                prepare_match(ast, state.catch.operand, arms, state.span),
                 error_ref,
                 b,
                 ast,
@@ -446,7 +487,7 @@ pub(super) fn gen_catch_d(
 ) -> InstRef {
     let operand = super::expr::gen_expr_d(b, ast, catch.operand, names, pool, sink, depth + 1);
     let step = resume_catch_operand(
-        prepare_catch(catch, span),
+        prepare_catch(ast, catch, span),
         operand,
         b,
         ast,
@@ -467,6 +508,7 @@ pub(super) fn gen_catch_d(
             let direct = gen_match_step(step, b, ast, names, pool, sink, depth);
             resume_catch_match(state, direct, b)
         }
+        CatchStep::Complete(result) => result,
     }
 }
 

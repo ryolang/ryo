@@ -249,6 +249,35 @@ fn call_wire_fixture() {
 }
 
 #[test]
+fn call_args_borrowed_views_match_wire() {
+    let a = InstRef::from_raw(21);
+    let bb = InstRef::from_raw(22);
+    let expected = [a, bb];
+    let uir = shell_view(&[7, 2, 21, 22], InstTag::Call, 4);
+    let wired = uir.call_view(shell_ref(&uir));
+
+    for args in [wired.args, CallArgs::Values(&expected)] {
+        assert_eq!(args.len(), 2);
+        assert!(!args.is_empty());
+        assert_eq!(args.at(0), a);
+        assert_eq!(args.at(1), bb);
+        assert_eq!(args.iter().len(), 2);
+        assert_eq!(args.iter().collect::<Vec<_>>(), expected);
+        assert_eq!(args.iter().rev().collect::<Vec<_>>(), [bb, a]);
+    }
+
+    let empty_uir = shell_view(&[7, 0], InstTag::Call, 2);
+    let empty_wired = empty_uir.call_view(shell_ref(&empty_uir));
+    for args in [empty_wired.args, CallArgs::Values(&[])] {
+        assert_eq!(args.len(), 0);
+        assert!(args.is_empty());
+        assert_eq!(args.iter().len(), 0);
+        assert_eq!(args.iter().next(), None);
+        assert_eq!(args.iter().next_back(), None);
+    }
+}
+
+#[test]
 fn method_call_wire_fixture() {
     let mut b = UirBuilder::new();
     b.uir.extra.extend([0xAAAA_AAAA; 5]);
@@ -440,6 +469,7 @@ fn enum_lit_wire_fixture() {
         positional: true,
         named_parens: false,
         mixed_fields: false,
+        recovery: UirCandidateRecovery::None,
     };
     let uir = shell_view(
         &[3, 4, 1, 1, 7, 9, 10, 11, 8, 10, 12, 13, 0, 21],
@@ -464,6 +494,7 @@ fn error_construct_wire_fixture() {
         positional: false,
         named_parens: true,
         mixed_fields: false,
+        recovery: UirCandidateRecovery::None,
     };
     let error = b.error_construct(
         name,
@@ -500,6 +531,59 @@ fn error_construct_wire_fixture() {
         view.fields().collect::<Vec<_>>(),
         vec![(code.raw(), value), (message.raw(), text)]
     );
+}
+
+#[test]
+fn unqualified_name_candidate_is_inline() {
+    let mut b = UirBuilder::new();
+    b.uir.extra.extend([0xAAAA_AAAA; 5]);
+    let name = StringId::from_raw(3);
+    let candidate = b.unqualified_error_candidate(name, sp());
+
+    assert_eq!(b.uir.extra, [0xAAAA_AAAA; 5]);
+    let InstData::ErrorConstruct { args, .. } = b.uir.inst(candidate).data else {
+        panic!("unqualified name must remain an error candidate");
+    };
+    assert_eq!(
+        args,
+        ExtraRange {
+            offset: u32::MAX,
+            len: 0,
+        }
+    );
+    let (decoded_name, root, member, view) = b.uir.error_construct_view(candidate);
+    assert_eq!(decoded_name, name);
+    assert_eq!((root, member), (None, None));
+    assert_eq!(view.form.recovery, UirCandidateRecovery::UnqualifiedName);
+    assert!(!view.form.positional);
+    assert_eq!(view.fields().next(), None);
+
+    b.add_function(name, vec![], None, &[candidate], sp());
+    let uir = b.finish();
+    assert!(uir.compute_body_map().is_ok());
+}
+
+#[test]
+fn candidate_recovery_wire_fixture() {
+    for (recovery, flags) in [
+        (UirCandidateRecovery::None, 0),
+        (UirCandidateRecovery::UnqualifiedName, 8),
+        (UirCandidateRecovery::MethodCall, 16),
+        (UirCandidateRecovery::RejectedSyntax, 24),
+    ] {
+        let form = UirVariantForm {
+            positional: false,
+            named_parens: false,
+            mixed_fields: false,
+            recovery,
+        };
+        let mut extra = Vec::new();
+        let range = variant_extra::encode_error(&mut extra, None, None, form, &[]);
+        assert_eq!(extra, vec![u32::MAX, u32::MAX, flags, 0]);
+        assert_eq!(range, ExtraRange { offset: 0, len: 4 });
+        let (_, _, view) = variant_extra::decode_error(&extra);
+        assert_eq!(view.form, form);
+    }
 }
 
 #[test]

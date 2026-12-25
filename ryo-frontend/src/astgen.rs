@@ -20,8 +20,9 @@ use ryo_core::ast;
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::types::{InternPool, StringId};
 use ryo_core::uir::{
-    InstRef, InstTag, Uir, UirBuilder, UirEnumDecl, UirEnumField, UirEnumVariant, UirErrorDecl,
-    UirErrorFamilyDecl, UirErrorMemberLink, UirParam, UirStructDecl, UirStructField,
+    InstRef, InstTag, Uir, UirBuilder, UirCandidateRecovery, UirEnumDecl, UirEnumField,
+    UirEnumVariant, UirErrorDecl, UirErrorFamilyDecl, UirErrorMemberLink, UirParam, UirStructDecl,
+    UirStructField,
 };
 
 type Span = ryo_core::span::Span;
@@ -29,6 +30,15 @@ type Span = ryo_core::span::Span;
 struct Names {
     main: StringId,
     range: StringId,
+}
+
+pub(super) fn candidate_recovery(recovery: ast::CandidateRecovery) -> UirCandidateRecovery {
+    match recovery {
+        ast::CandidateRecovery::None => UirCandidateRecovery::None,
+        ast::CandidateRecovery::UnqualifiedName => UirCandidateRecovery::UnqualifiedName,
+        ast::CandidateRecovery::MethodCall => UirCandidateRecovery::MethodCall,
+        ast::CandidateRecovery::RejectedSyntax => UirCandidateRecovery::RejectedSyntax,
+    }
 }
 
 fn copy_type_expr(
@@ -488,6 +498,121 @@ fn lower_destructure_pattern(
     }
 }
 
+fn push_variant_expr_children(
+    ast: &ast::Ast,
+    args: Option<ast::VariantArgs>,
+    pending: &mut Vec<ast::ExprId>,
+) {
+    let Some(args) = args else {
+        return;
+    };
+    if let Some(positional) = args.positional {
+        pending.extend(ast.expr_list(positional).iter().copied());
+    }
+    if let Some(named) = args.named {
+        pending.extend(ast.struct_field_inits(named).iter().map(|field| field.1));
+    }
+}
+
+/// Statement-bodied match arms recover through their own statement path.
+#[inline(always)]
+fn expr_has_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
+    ast.has_rejected_syntax() && expr_contains_rejected_syntax(ast, root)
+}
+
+fn expr_contains_rejected_syntax(ast: &ast::Ast, root: ast::ExprId) -> bool {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match ast.expr(expr).kind {
+            ast::ExprKind::Literal(_) | ast::ExprKind::Ident(_) => {}
+            ast::ExprKind::BinaryOp(lhs, _, rhs) => pending.extend([lhs, rhs]),
+            ast::ExprKind::UnaryOp(_, operand)
+            | ast::ExprKind::Borrow(operand)
+            | ast::ExprKind::Try(operand) => pending.push(operand),
+            ast::ExprKind::Call(_, args) => {
+                pending.extend(ast.expr_list(args).iter().copied());
+            }
+            ast::ExprKind::MethodCall { receiver, args, .. } => {
+                pending.push(receiver);
+                pending.extend(ast.expr_list(args).iter().copied());
+            }
+            ast::ExprKind::Slice { base, start, end } => {
+                pending.push(base);
+                pending.extend(start.iter());
+                pending.extend(end.iter());
+            }
+            ast::ExprKind::Index { base, index } => pending.extend([base, index]),
+            ast::ExprKind::StructLiteral(literal) => {
+                pending.extend(
+                    ast.struct_field_inits(literal.fields)
+                        .iter()
+                        .map(|field| field.1),
+                );
+            }
+            ast::ExprKind::FieldAccess { object, .. } => pending.push(object),
+            ast::ExprKind::VariantConstruct(candidate) => {
+                if candidate.recovery == ast::CandidateRecovery::RejectedSyntax {
+                    return true;
+                }
+                push_variant_expr_children(ast, candidate.args, &mut pending);
+            }
+            ast::ExprKind::ErrorConstruct(candidate) => {
+                if candidate.recovery == ast::CandidateRecovery::RejectedSyntax {
+                    return true;
+                }
+                push_variant_expr_children(ast, candidate.args, &mut pending);
+            }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                pending.push(scrutinee);
+                for arm in ast.match_arms(arms) {
+                    if let ast::MatchArmBody::Expr(body) = arm.body {
+                        pending.push(body);
+                    }
+                }
+            }
+            ast::ExprKind::Catch(catch) => {
+                pending.push(catch.operand);
+                match catch.body {
+                    ast::CatchBody::Handler(ast::MatchArmBody::Expr(body)) => {
+                        pending.push(body);
+                    }
+                    ast::CatchBody::Handler(ast::MatchArmBody::Stmts(_)) => {}
+                    ast::CatchBody::Arms(arms) => {
+                        for arm in ast.match_arms(arms) {
+                            if let ast::MatchArmBody::Expr(body) = arm.body {
+                                pending.push(body);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn stmt_conditions_rejected(ast: &ast::Ast, stmt: ast::StmtId) -> bool {
+    ast.has_rejected_syntax() && stmt_conditions_have_rejected_syntax(ast, stmt)
+}
+
+fn stmt_conditions_have_rejected_syntax(ast: &ast::Ast, stmt: ast::StmtId) -> bool {
+    match &ast.stmt(stmt).kind {
+        ast::StmtKind::IfStmt(if_stmt) => {
+            expr_has_rejected_syntax(ast, if_stmt.cond)
+                || ast
+                    .elif_list(if_stmt.elif_branches)
+                    .iter()
+                    .any(|branch| expr_has_rejected_syntax(ast, branch.cond))
+        }
+        ast::StmtKind::WhileLoop { cond, .. } => expr_has_rejected_syntax(ast, *cond),
+        ast::StmtKind::ForRange { start, end, .. } => {
+            expr_has_rejected_syntax(ast, *start) || expr_has_rejected_syntax(ast, *end)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gen_stmt(
     b: &mut UirBuilder,
@@ -523,6 +648,10 @@ fn gen_stmt_d(
         ast::StmtKind::VarDecl(decl) => {
             let initializer =
                 expr::gen_expr_d(b, ast, decl.initializer, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, decl.initializer) {
+                out.push(b.unreachable(span));
+                return;
+            }
             let type_expr = decl
                 .type_annotation
                 .as_ref()
@@ -533,6 +662,10 @@ fn gen_stmt_d(
         ast::StmtKind::Return(value) => match value {
             Some(expr) => {
                 let value = expr::gen_expr_d(b, ast, *expr, names, pool, sink, depth + 1);
+                if expr_has_rejected_syntax(ast, *expr) {
+                    out.push(b.unreachable(span));
+                    return;
+                }
                 out.push(b.unary(InstTag::Return, value, span));
             }
             None => {
@@ -540,8 +673,12 @@ fn gen_stmt_d(
             }
         },
         ast::StmtKind::ExprStmt(value) => {
-            let value = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
-            out.push(b.unary(InstTag::ExprStmt, value, span));
+            let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
+            out.push(b.unary(InstTag::ExprStmt, value_ref, span));
         }
         ast::StmtKind::FunctionDef(_) => {
             sink.emit(Diag::error(
@@ -552,34 +689,58 @@ fn gen_stmt_d(
         }
         ast::StmtKind::AssignOrDecl { target, value } => {
             let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
             let r = b.assign_or_decl(target.name, value_ref, span);
             out.push(r);
         }
         ast::StmtKind::CompoundAssign { target, op, value } => {
             let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
             let r = b.compound_assign(target.name, *op, value_ref, span);
             out.push(r);
         }
         ast::StmtKind::FieldAssign { target, value } => {
             let target_ref = expr::gen_expr_d(b, ast, *target, names, pool, sink, depth + 1);
             let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *target) || expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
             let r = b.field_assign(target_ref, value_ref, span);
             out.push(r);
         }
         ast::StmtKind::CompoundFieldAssign { target, op, value } => {
             let target_ref = expr::gen_expr_d(b, ast, *target, names, pool, sink, depth + 1);
             let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *target) || expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
             let r = b.compound_field_assign(target_ref, *op, value_ref, span);
             out.push(r);
         }
         ast::StmtKind::Destructure { target, value } => {
             let value_ref = expr::gen_expr_d(b, ast, *value, names, pool, sink, depth + 1);
+            if expr_has_rejected_syntax(ast, *value) {
+                out.push(b.unreachable(span));
+                return;
+            }
             lower_destructure_pattern(b, ast, pool, *target, value_ref, span, sink, out);
         }
         ast::StmtKind::IfStmt(if_stmt) => {
+            let rejected = stmt_conditions_rejected(ast, stmt);
             let cond = expr::gen_expr_d(b, ast, if_stmt.cond, names, pool, sink, depth + 1);
-            let then_stmts =
-                lower_block_d(b, ast, if_stmt.then_block, names, pool, sink, depth + 1);
+            let then_stmts = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, if_stmt.then_block, names, pool, sink, depth + 1)
+            };
 
             let elif_branches: Vec<_> = ast
                 .elif_list(if_stmt.elif_branches)
@@ -587,28 +748,49 @@ fn gen_stmt_d(
                 .map(|elif| {
                     let elif_cond =
                         expr::gen_expr_d(b, ast, elif.cond, names, pool, sink, depth + 1);
-                    let elif_body = lower_block_d(b, ast, elif.block, names, pool, sink, depth + 1);
+                    let elif_body = if rejected {
+                        Vec::new()
+                    } else {
+                        lower_block_d(b, ast, elif.block, names, pool, sink, depth + 1)
+                    };
                     (elif_cond, elif_body)
                 })
                 .collect();
 
-            let else_stmts = if_stmt
-                .else_block
-                .map(|stmts| lower_block_d(b, ast, stmts, names, pool, sink, depth + 1));
+            let else_stmts = if rejected {
+                if_stmt.else_block.map(|_| Vec::new())
+            } else {
+                if_stmt
+                    .else_block
+                    .map(|stmts| lower_block_d(b, ast, stmts, names, pool, sink, depth + 1))
+            };
 
-            let r = b.if_stmt(
-                cond,
-                &then_stmts,
-                &elif_branches,
-                else_stmts.as_deref(),
-                span,
-            );
+            let r = if rejected {
+                b.unreachable(span)
+            } else {
+                b.if_stmt(
+                    cond,
+                    &then_stmts,
+                    &elif_branches,
+                    else_stmts.as_deref(),
+                    span,
+                )
+            };
             out.push(r);
         }
         ast::StmtKind::WhileLoop { cond, body } => {
+            let rejected = stmt_conditions_rejected(ast, stmt);
             let cond_ref = expr::gen_expr_d(b, ast, *cond, names, pool, sink, depth + 1);
-            let body_refs = lower_block_d(b, ast, *body, names, pool, sink, depth + 1);
-            let r = b.while_loop(cond_ref, &body_refs, span);
+            let body_refs = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, *body, names, pool, sink, depth + 1)
+            };
+            let r = if rejected {
+                b.unreachable(span)
+            } else {
+                b.while_loop(cond_ref, &body_refs, span)
+            };
             out.push(r);
         }
         ast::StmtKind::ForRange {
@@ -618,10 +800,15 @@ fn gen_stmt_d(
             end,
             body,
         } => {
-            // `names.range` is interned once by `generate`; the
-            // per-loop probe is a `StringId` compare (the `pool.str`
-            // survives only in the diagnostic).
-            if iterator.name != names.range {
+            let rejected = stmt_conditions_rejected(ast, stmt);
+            let start_ref = expr::gen_expr_d(b, ast, *start, names, pool, sink, depth + 1);
+            let end_ref = expr::gen_expr_d(b, ast, *end, names, pool, sink, depth + 1);
+            let body_refs = if rejected {
+                Vec::new()
+            } else {
+                lower_block_d(b, ast, *body, names, pool, sink, depth + 1)
+            };
+            if !rejected && iterator.name != names.range {
                 sink.emit(Diag::error(
                     iterator.span,
                     DiagCode::ParseError,
@@ -631,10 +818,11 @@ fn gen_stmt_d(
                     ),
                 ));
             }
-            let start_ref = expr::gen_expr_d(b, ast, *start, names, pool, sink, depth + 1);
-            let end_ref = expr::gen_expr_d(b, ast, *end, names, pool, sink, depth + 1);
-            let body_refs = lower_block_d(b, ast, *body, names, pool, sink, depth + 1);
-            let r = b.for_range(var.name, start_ref, end_ref, &body_refs, span);
+            let r = if rejected {
+                b.unreachable(span)
+            } else {
+                b.for_range(var.name, start_ref, end_ref, &body_refs, span)
+            };
             out.push(r);
         }
         ast::StmtKind::Break => {
@@ -819,7 +1007,7 @@ mod type_literal_tests {
         .expect("AstGen must not resolve annotation names");
         assert_eq!(
             uir.dump(&pool).to_string(),
-            "fn convert(value: Later) -> Failure!{pair: (int, str)}\n  body: %2\nfn main() -> void\n  body:\n\ninstructions:\n  %1 = var value\n  %2 = var_decl local: (Later, int) = %1\n"
+            "fn convert(value: Later) -> Failure!{pair: (int, str)}\n  body: %2\nfn main() -> void\n  body:\n\ninstructions:\n  %1 = error_construct value named\n  %2 = var_decl local: (Later, int) = %1\n"
         );
     }
 }

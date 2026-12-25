@@ -54,6 +54,7 @@ pub(super) enum ErrorStep {
 pub(super) struct ErrorState {
     name: StringId,
     args: ast::VariantArgs,
+    recovery: ast::CandidateRecovery,
     span: Span,
     next: usize,
     arg_refs: Vec<(u32, InstRef)>,
@@ -67,11 +68,17 @@ pub(super) fn prepare_error_construct(
 ) -> ErrorStep {
     let name = c.name.name;
     let Some(args) = c.args else {
+        if c.recovery == ast::CandidateRecovery::UnqualifiedName {
+            return ErrorStep::Complete(b.unqualified_error_candidate(name, span));
+        }
         return ErrorStep::Complete(b.error_construct(
             name,
             None,
             None,
-            UirVariantForm::default(),
+            UirVariantForm {
+                recovery: candidate_recovery(c.recovery),
+                ..UirVariantForm::default()
+            },
             &[],
             span,
         ));
@@ -80,6 +87,7 @@ pub(super) fn prepare_error_construct(
         ErrorState {
             name,
             args,
+            recovery: c.recovery,
             span,
             next: 0,
             arg_refs: Vec::new(),
@@ -127,6 +135,7 @@ fn next_error_step(state: ErrorState, b: &mut UirBuilder, ast: &ast::Ast) -> Err
         positional: state.args.positional.is_some(),
         named_parens: state.args.named_parens,
         mixed_fields: state.args.mixed_fields,
+        recovery: candidate_recovery(state.recovery),
     };
     ErrorStep::Complete(b.error_construct(
         state.name,

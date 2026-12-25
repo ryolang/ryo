@@ -766,10 +766,12 @@ fn decode_children(
             let InstData::ErrorConstruct { args, .. } = data else {
                 return malformed(body, inst);
             };
-            let mut cursor = WireCursor::new(uir, args, body, inst)?;
-            cursor.skip(2)?;
-            decode_variant_args(&mut cursor, variant_extra::ERROR_HEADER_LEN, children)?;
-            cursor.finish()?;
+            if args != variant_extra::UNQUALIFIED_NAME_ARGS {
+                let mut cursor = WireCursor::new(uir, args, body, inst)?;
+                cursor.skip(2)?;
+                decode_variant_args(&mut cursor, variant_extra::ERROR_HEADER_LEN, children)?;
+                cursor.finish()?;
+            }
         }
         InstTag::FieldAccess => {
             let InstData::FieldAccess { object, .. } = data else {
@@ -1268,7 +1270,7 @@ mod body_view_tests {
 mod unresolved_variant_tests {
     use super::BodyMapError;
     use crate::types::InternPool;
-    use crate::uir::{InstData, InstTag, Span, UirBuilder, UirVariantForm};
+    use crate::uir::{InstData, InstTag, Span, UirBuilder, UirCandidateRecovery, UirVariantForm};
 
     #[test]
     fn body_map_owns_unresolved_variant_arguments() {
@@ -1290,6 +1292,7 @@ mod unresolved_variant_tests {
                 positional: false,
                 named_parens: false,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(height.raw(), height_value)],
             Span::EMPTY,
@@ -1304,6 +1307,7 @@ mod unresolved_variant_tests {
                 positional: false,
                 named_parens: true,
                 mixed_fields: false,
+                recovery: UirCandidateRecovery::None,
             },
             &[(code.raw(), code_value)],
             Span::EMPTY,

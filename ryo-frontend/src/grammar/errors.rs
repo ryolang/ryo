@@ -112,7 +112,7 @@ where
     family.or(invalid_member_visibility).boxed()
 }
 
-fn is_uppercase_name(name: StringId, pool: &InternPool) -> bool {
+pub(super) fn is_uppercase_name(name: StringId, pool: &InternPool) -> bool {
     pool.str(name)
         .as_bytes()
         .first()
@@ -133,8 +133,7 @@ where
     }
 }
 
-/// Parse a plain call or an uppercase-led error-construction candidate.
-/// Named parens preserve field names only for the candidate form.
+/// Parse a direct name and argument list as an unresolved candidate.
 pub(super) fn call_or_error_construct_parser<'a, I>(
     expr: impl Parser<'a, I, ExprId, PExtra<'a>> + Clone + 'a,
 ) -> impl Parser<'a, I, ExprId, PExtra<'a>> + Clone + 'a
@@ -143,32 +142,43 @@ where
 {
     select! { Token::Ident(name) => name }
         .map_with(|name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())))
-        .then(
+        .then(with_postfix_recovery_context(
             enums::paren_arg(expr)
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
                 .collect::<Vec<_>>()
                 .delimited_by(just(Token::LParen), just(Token::RParen)),
-        )
+            recovery_delimiter(Token::RParen, true),
+        ))
         .map_with(|(name, args), e: &mut Mx<'a, '_, I>| {
             let span = crate::spans::cspan(e.span());
-            if !is_uppercase_name(name.name, &e.state().pool) {
-                let args = enums::unwrap_paren_args(args, e);
-                return e.state().call(name.name, &args, span);
+            let unqualified = !is_uppercase_name(name.name, &e.state().pool);
+            if !unqualified {
+                reject_hidden_alternative(
+                    name.name,
+                    SimpleSpan::new(name.span.source, name.span.start..name.span.end),
+                    e,
+                );
             }
-
-            reject_hidden_alternative(
-                name.name,
-                SimpleSpan::new(name.span.source, name.span.start..name.span.end),
-                e,
-            );
             let positional = args
                 .iter()
                 .all(|arg| matches!(arg, enums::ParenArg::Expr(_)));
             let named = args
                 .iter()
                 .all(|arg| matches!(arg, enums::ParenArg::NamedSyntax { .. }));
-            if !positional && !named {
+            if unqualified && !positional {
+                for arg in &args {
+                    if let enums::ParenArg::NamedSyntax { span, .. } = arg {
+                        e.emit(Rich::custom(
+                            *span,
+                            ParseDiag::NamedArgInParens {
+                                enum_name: None,
+                                variant: None,
+                            },
+                        ));
+                    }
+                }
+            } else if !positional && !named {
                 e.emit(Rich::custom(
                     SimpleSpan::new(name.span.source, span.start..span.end),
                     ParseDiag::Message(
@@ -176,6 +186,11 @@ where
                     ),
                 ));
             }
+            let recovery = if unqualified {
+                CandidateRecovery::UnqualifiedName
+            } else {
+                CandidateRecovery::None
+            };
 
             if named && !positional {
                 let start = e.state().struct_field_inits_len();
@@ -193,6 +208,7 @@ where
                         named_parens: true,
                         mixed_fields: false,
                     }),
+                    recovery,
                     span,
                 )
             } else {
@@ -214,27 +230,36 @@ where
                         named_parens: false,
                         mixed_fields: !positional && !named,
                     }),
+                    recovery,
                     span,
                 )
             }
         })
 }
 
-/// Convert a finished bare uppercase-led identifier into a unit error
-/// candidate. Postfix expressions remain ordinary field/method chains.
+/// Convert a finished bare identifier into a unit candidate. Postfix
+/// expressions remain ordinary field/method chains.
 pub(super) fn finish_error_candidate<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> ExprId
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
-    let Some(name) = type_name_ident(expr, e) else {
+    let Some(name) = bare_ident(expr, e) else {
         return expr;
     };
-    reject_hidden_alternative(
-        name.name,
-        SimpleSpan::new(name.span.source, name.span.start..name.span.end),
-        e,
-    );
-    e.state().promote_ident_to_error_construct(expr)
+    let unqualified = !is_uppercase_name(name.name, &e.state().pool);
+    if !unqualified {
+        reject_hidden_alternative(
+            name.name,
+            SimpleSpan::new(name.span.source, name.span.start..name.span.end),
+            e,
+        );
+    }
+    let recovery = if unqualified {
+        CandidateRecovery::UnqualifiedName
+    } else {
+        CandidateRecovery::None
+    };
+    e.state().promote_ident_to_error_construct(expr, recovery)
 }
 
 pub(super) fn try_parser<'a, I>(
@@ -244,7 +269,12 @@ where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
     just(Token::Try)
-        .ignore_then(operand)
+        .ignore_then(with_postfix_recovery_context(operand, |context| {
+            PostfixRecoveryContext {
+                catch: true,
+                ..*context
+            }
+        }))
         .map_with(|operand, e: &mut Mx<'a, '_, I>| {
             let span = crate::spans::cspan(e.span());
             e.state().try_expr(operand, span)
@@ -282,14 +312,18 @@ where
             |name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())),
         ))
         .or_not();
-    let arms = arms.map(CatchBody::Arms);
-    let handler = skip_newlines()
-        .ignore_then(arm_body)
-        .delimited_by(
+    let arms = with_postfix_recovery_context(
+        arms.map(CatchBody::Arms),
+        enter_arm_recovery(ArmRecovery::Catch),
+    );
+    let handler = with_postfix_recovery_context(
+        skip_newlines().ignore_then(arm_body).delimited_by(
             skip_newlines().ignore_then(just(Token::Indent)),
             just(Token::Dedent),
-        )
-        .map(CatchBody::Handler);
+        ),
+        enter_arm_recovery(ArmRecovery::Handler),
+    )
+    .map(CatchBody::Handler);
 
     just(Token::Catch)
         .ignore_then(binding)

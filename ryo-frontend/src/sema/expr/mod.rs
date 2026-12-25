@@ -168,6 +168,13 @@ fn analyze_expr_allow_never_with(
     if let Some(t) = cached {
         return t;
     }
+    if inst.tag == InstTag::ErrorConstruct
+        && let Some(name) = super::candidates::unqualified_variable_candidate_name(&fcx.uir(), r)
+    {
+        let emitted = resolve_var_read(sema, fcx, scope, name, fcx.uir().span(r));
+        fcx.set(r, emitted);
+        return emitted;
+    }
 
     if context.depth >= context.limit && is_generic_expr_tag(inst.tag) {
         return analyze_expr_machine(sema, fcx, scope, r, context);
@@ -1024,33 +1031,29 @@ fn analyze_field_access(
     // the same name wins, matching ordinary shadowing). An identifier
     // that names a struct keeps its field-access meaning; one that
     // names nothing falls through to the usual undefined-variable path.
-    if let InstTag::Var = fcx.uir().inst(object).tag {
-        let name = match fcx.uir().inst(object).data {
-            InstData::Var(name) => name,
-            _ => unreachable!("Var must carry InstData::Var"),
-        };
-        if scope.lookup(name).is_none() {
-            if let Some(&ety) = sema.enum_types.get(&name) {
-                return analyze_unit_variant_access(sema, fcx, ety, field, span);
-            }
-            if let Some(error) = super::errors::analyze_bare_qualified_error(
-                sema, fcx, scope, name, field, span, context,
-            ) {
-                return error;
-            }
-            if sema.struct_types.contains_key(&name) {
-                // `Point.Red` where Point is a struct: the enum-specific
-                // wording beats the misleading "undefined variable".
-                sema.sink.emit(Diag::error(
-                    span,
-                    DiagCode::UnknownEnum,
-                    format!(
-                        "unknown enum: '{}' is a struct, not an enum",
-                        sema.pool.str(name),
-                    ),
-                ));
-                return fcx.builder.unreachable(sema.pool.error_type(), span);
-            }
+    if let Some(name) = super::candidates::unqualified_variable_candidate_name(&fcx.uir(), object)
+        && scope.lookup(name).is_none()
+    {
+        if let Some(&ety) = sema.enum_types.get(&name) {
+            return analyze_unit_variant_access(sema, fcx, ety, field, span);
+        }
+        if let Some(error) = super::errors::analyze_bare_qualified_error(
+            sema, fcx, scope, name, field, span, context,
+        ) {
+            return error;
+        }
+        if sema.struct_types.contains_key(&name) {
+            // `Point.Red` where Point is a struct: the enum-specific
+            // wording beats the misleading "undefined variable".
+            sema.sink.emit(Diag::error(
+                span,
+                DiagCode::UnknownEnum,
+                format!(
+                    "unknown enum: '{}' is a struct, not an enum",
+                    sema.pool.str(name),
+                ),
+            ));
+            return fcx.builder.unreachable(sema.pool.error_type(), span);
         }
     }
     let obj = analyze_expr_with(sema, fcx, scope, object, NeverMode::Reject, context.child());

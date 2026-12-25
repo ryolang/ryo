@@ -52,7 +52,7 @@ fn destructure_positional_parses() {
     assert_eq!(bind_name(&ast, &pool, elems[0]), "a");
     assert_eq!(bind_name(&ast, &pool, elems[1]), "b");
     assert!(
-        matches!(ast.expr(value).kind, ExprKind::Call(_, _)),
+        matches!(ast.expr(value).kind, ExprKind::ErrorConstruct(_)),
         "value should be the f() call, got {:?}",
         ast.expr(value).kind
     );
@@ -66,7 +66,7 @@ fn destructure_positional_parses() {
     assert_eq!(bind_name(&ast, &pool, elems[0]), "x");
     assert_eq!(bind_name(&ast, &pool, elems[1]), "y");
     assert!(
-        matches!(ast.expr(value).kind, ExprKind::Call(_, _)),
+        matches!(ast.expr(value).kind, ExprKind::ErrorConstruct(_)),
         "value should be the f() call, got {:?}",
         ast.expr(value).kind
     );
@@ -177,7 +177,12 @@ fn single_paren_not_a_pattern() {
     let (ast, _pool) = lex_and_parse("(a)\n").unwrap();
     match &ast.stmt(only_stmt(&ast)).kind {
         StmtKind::ExprStmt(value) => assert!(
-            matches!(ast.expr(*value).kind, ExprKind::Ident(_)),
+            matches!(
+                ast.expr(*value).kind,
+                ExprKind::ErrorConstruct(candidate)
+                    if candidate.args.is_none()
+                        && candidate.recovery == CandidateRecovery::UnqualifiedName
+            ),
             "expected the bare inner expression, got {:?}",
             ast.expr(*value).kind
         ),

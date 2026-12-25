@@ -4,7 +4,7 @@ use super::{FuncCtx, Scope, Sema, borrow_target_reason};
 use ryo_core::diag::{Diag, DiagCode};
 use ryo_core::tir::{ParamMode, TirData, TirRef, TirTag};
 use ryo_core::types::{StringId, TypeId, TypeKind, ViewKind};
-use ryo_core::uir::{CallView, ExtraList, InstData, InstRef, InstTag, Span};
+use ryo_core::uir::{CallArgs, CallView, InstData, InstRef, InstTag, Span};
 
 pub(crate) fn utf8_error_union(sema: &mut Sema<'_>) -> Option<TypeId> {
     let error = super::resolution::utf8_error(sema);
@@ -466,7 +466,7 @@ fn check_builtin_borrow_modes(
     sema: &mut Sema<'_>,
     fcx: &FuncCtx,
     name: StringId,
-    args: &ExtraList<'_, InstRef>,
+    args: &CallArgs<'_>,
 ) {
     let push_modes = name == sema.names.str_push || name == sema.names.bytes_push;
     for (idx, arg_uir) in args.iter().enumerate() {
@@ -499,10 +499,13 @@ pub(crate) fn materialize_name(
     fcx: &FuncCtx,
     arg_uir: InstRef,
 ) -> Option<&'static str> {
-    if fcx.uir().inst(arg_uir).tag != InstTag::Call {
-        return None;
-    }
-    let name = fcx.uir().call_view(arg_uir).name;
+    let name = match fcx.uir().inst(arg_uir).tag {
+        InstTag::Call => fcx.uir().call_view(arg_uir).name,
+        InstTag::ErrorConstruct => {
+            super::expr::candidates::unqualified_call_candidate_name(sema, &fcx.uir(), arg_uir)?
+        }
+        _ => return None,
+    };
     let owner_name = if name == sema.names.str_ {
         "str"
     } else if name == sema.names.bytes {

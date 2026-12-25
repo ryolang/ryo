@@ -106,6 +106,7 @@ fn next_variant_step(state: VariantState, b: &mut UirBuilder, ast: &ast::Ast) ->
         positional: state.args.positional.is_some() || state.args.named_parens,
         named_parens: state.args.named_parens,
         mixed_fields: state.args.mixed_fields,
+        recovery: candidate_recovery(state.c.recovery),
     };
     VariantStep::Complete(b.enum_lit(
         state.c.enum_name.name,

@@ -5,7 +5,7 @@ use ryo_core::tir::{
     Discriminant, MatchBinding, TirData, TirRef, TirTag, TypedMatchArm, TypedMatchBody,
 };
 use ryo_core::types::{StringId, TypeId, TypeKind, VariantKind};
-use ryo_core::uir::{CallView, ExtraList, InstData, InstRef, Span};
+use ryo_core::uir::{CallArgs, CallView, InstData, InstRef, Span};
 
 pub(super) fn is_error_union(sema: &Sema<'_>, ty: TypeId) -> bool {
     matches!(
@@ -289,10 +289,9 @@ pub(super) fn analyze_error_candidate_with_skips(
         Candidate::Call => {
             let (name, _, _, view) = fcx.uir().error_construct_view(r);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             check_call(sema, fcx, scope, &view, span, context)
         }
@@ -312,7 +311,7 @@ pub(super) fn analyze_error_candidate_with_skips(
             }
             fcx.builder.unreachable(sema.pool.error_type(), span)
         }
-        Candidate::Enum(_) | Candidate::Method => {
+        Candidate::Enum(_) | Candidate::Method { .. } => {
             unreachable!("unqualified candidates do not use qualified fallbacks")
         }
     }
@@ -682,7 +681,10 @@ pub(super) fn analyze_bare_qualified_error(
             analyze_resolved_error_construct(sema, fcx, scope, span, context, error, None)
         }
         Candidate::Recovery { .. } => fcx.builder.unreachable(sema.pool.error_type(), span),
-        Candidate::Enum(_) | Candidate::Method | Candidate::Call | Candidate::Variable(_) => {
+        Candidate::Enum(_)
+        | Candidate::Method { .. }
+        | Candidate::Call
+        | Candidate::Variable(_) => {
             unreachable!("qualified bare candidate")
         }
     })

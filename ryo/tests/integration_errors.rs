@@ -12,6 +12,15 @@ fn error_return_constructs_and_runs_jit() {
 }
 
 #[test]
+fn unqualified_catch_and_local_bindings_resolve_jit() {
+    assert_ryo_output(
+        "unqualified_catch_and_local_bindings",
+        "error NotFound\n\nfn fail() -> NotFound!int:\n\treturn NotFound\n\nfn identity(value: int) -> int:\n\treturn value\n\nfn main():\n\tcaught = fail() catch as err:\n\t\tmatch err:\n\t\t\tNotFound: 0\n\t\t\t_: 1\n\tprint(caught)\n\tprint(\"\\n\")\n\tprint(identity(7))\n\tprint(\"\\n\")\n",
+        "0\n7\n",
+    );
+}
+
+#[test]
 fn error_return_constructs_and_runs_aot() {
     let temp_dir = TempDir::new().expect("temp");
     let test_file = create_test_file(temp_dir.path(), "error_return_aot.ryo", ERROR_RETURN);
@@ -30,6 +39,22 @@ fn error_return_constructs_and_runs_aot() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "ok\n");
+}
+
+#[test]
+fn rejected_missing_parens_span_renders_without_internal_error() {
+    let src = "fn main():\n\tx = obj.field 1\n";
+    let temp_dir = TempDir::new().expect("temp");
+    let test_file = create_test_file(temp_dir.path(), "rejected_missing_parens.ryo", src);
+    let output = run_ryo_command(&["run", "rejected_missing_parens.ryo"], &test_file)
+        .expect("run rejected missing-parens source");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("E0100"), "unexpected diagnostics: {stderr}");
+    assert!(
+        !stderr.contains("internal compiler error"),
+        "invalid rejected-token span: {stderr}"
+    );
 }
 
 #[test]

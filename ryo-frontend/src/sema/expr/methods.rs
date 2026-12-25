@@ -10,18 +10,14 @@ use super::{FuncCtx, NeverMode, Scope, Sema, SemaExprContext, analyze_expr_with}
 use ryo_core::diag::{Diag, DiagCode};
 use ryo_core::tir::{ParamMode, TirRef};
 use ryo_core::types::{StringId, TypeId, TypeKind, ViewKind};
-use ryo_core::uir::{InstData, InstRef, InstTag, MethodCallView, Span};
+use ryo_core::uir::{InstRef, MethodCallView, Span};
 
-/// M11: `color.red(5)` where `color` is an enum — the parser only
-/// claims uppercase-led receivers for variant construction (spec §1
-/// PascalCase convention; a lowercase receiver keeps its method-call
-/// meaning), so a lowercase-named enum lands in the method-call path
-/// with its *type* as the receiver. Name the enum and point at the
-/// constructor spelling instead of the misleading "undefined
+/// M11: `color.red(5)` where `color` is an enum. Method analysis can
+/// receive the enum *type* as the receiver. Name the enum and point at
+/// the constructor spelling instead of the misleading "undefined
 /// variable". A bound variable of the same name still wins, matching
-/// the FieldAccess reinterpretation. Returns the error-typed
-/// recovery TIR when the check fired, `None` to continue ordinary
-/// method analysis.
+/// the FieldAccess reinterpretation. Returns the error-typed recovery
+/// TIR when the check fired, `None` to continue ordinary method analysis.
 pub(super) fn lowercase_enum_method_receiver_recovery(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
@@ -30,11 +26,8 @@ pub(super) fn lowercase_enum_method_receiver_recovery(
     method: StringId,
     span: Span,
 ) -> Option<TirRef> {
-    if let InstTag::Var = fcx.uir().inst(receiver).tag {
-        let name = match fcx.uir().inst(receiver).data {
-            InstData::Var(name) => name,
-            _ => unreachable!("Var must carry InstData::Var"),
-        };
+    if let Some(name) = super::candidates::unqualified_variable_candidate_name(&fcx.uir(), receiver)
+    {
         if scope.lookup(name).is_none() && sema.enum_types.contains_key(&name) {
             let raw = sema.pool.str(name);
             let mut chars = raw.chars();
@@ -177,7 +170,7 @@ pub(super) fn bridge_method_call(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn analyze_uppercase_candidate(
+pub(super) fn analyze_qualified_method_candidate(
     sema: &mut Sema<'_>,
     fcx: &mut FuncCtx,
     scope: &Scope,
@@ -188,20 +181,34 @@ pub(super) fn analyze_uppercase_candidate(
     span: Span,
     context: SemaExprContext,
     precomputed_receiver: Option<TirRef>,
+    direct_call_args: bool,
 ) -> TirRef {
+    let argument_context = if direct_call_args {
+        context.call_arg()
+    } else {
+        context.child()
+    };
     if precomputed_receiver.is_none()
         && let Some(recovery) =
             type_method_receiver_recovery(sema, fcx, scope, receiver_name, method, span)
     {
         for &arg in args {
-            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, context.child());
+            analyze_expr_with(sema, fcx, scope, arg, NeverMode::Reject, argument_context);
         }
         return recovery;
     }
     let receiver = precomputed_receiver
         .unwrap_or_else(|| super::resolve_var_read(sema, fcx, scope, receiver_name, receiver_span));
     analyze_method_values(
-        sema, fcx, scope, receiver, method, args, span, context, false,
+        sema,
+        fcx,
+        scope,
+        receiver,
+        method,
+        args,
+        span,
+        context,
+        direct_call_args,
     )
 }
 

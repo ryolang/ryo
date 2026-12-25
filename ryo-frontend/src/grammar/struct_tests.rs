@@ -214,13 +214,20 @@ fn parse_struct_literal_empty_fields() {
 
 #[test]
 fn struct_literal_does_not_shadow_call_or_ident() {
-    // `call` keeps winning for `f(...)`; a bare ident stays an Ident.
     let (ast, _) = lex_and_parse("a = f(1)\nb = g\n").unwrap();
     let stmts = ast.top_level_stmts();
     let call_init = var_decl(&ast, stmts[0]).initializer;
-    assert!(matches!(ast.expr(call_init).kind, ExprKind::Call(_, _)));
+    let ExprKind::ErrorConstruct(call) = ast.expr(call_init).kind else {
+        panic!("expected a direct-call candidate");
+    };
+    assert_eq!(call.recovery, CandidateRecovery::UnqualifiedName);
+    assert!(call.args.is_some());
     let ident_init = var_decl(&ast, stmts[1]).initializer;
-    assert!(matches!(ast.expr(ident_init).kind, ExprKind::Ident(_)));
+    let ExprKind::ErrorConstruct(ident) = ast.expr(ident_init).kind else {
+        panic!("expected a bare-name candidate");
+    };
+    assert_eq!(ident.recovery, CandidateRecovery::UnqualifiedName);
+    assert!(ident.args.is_none());
 }
 
 #[test]
@@ -349,7 +356,12 @@ fn bare_chained_positional_errors_with_paren_hint() {
     // recovered expression is the bare receiver.
     let init = decl_init(&ast);
     assert!(
-        matches!(ast.expr(init).kind, ExprKind::Ident(_)),
+        matches!(
+            ast.expr(init).kind,
+            ExprKind::ErrorConstruct(candidate)
+                if candidate.args.is_none()
+                    && candidate.recovery == CandidateRecovery::UnqualifiedName
+        ),
         "expected the partial AST to keep the receiver, got {:?}",
         ast.expr(init).kind
     );
@@ -399,7 +411,11 @@ fn method_call_still_parses_as_method_call() {
     let (ast, _) = lex_and_parse("fn main():\n\tn = s.len()\n").unwrap();
     let f = fn_def(&ast, only_stmt(&ast));
     let init = assign_value(&ast, fn_body(&ast, f)[0]);
-    assert!(matches!(ast.expr(init).kind, ExprKind::MethodCall { .. }));
+    assert!(matches!(
+        ast.expr(init).kind,
+        ExprKind::VariantConstruct(candidate)
+            if candidate.recovery == CandidateRecovery::MethodCall
+    ));
 }
 #[test]
 fn parse_field_assignment() {

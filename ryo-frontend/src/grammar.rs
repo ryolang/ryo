@@ -40,6 +40,28 @@ use statements::*;
 // Stable entry point — external callers use `crate::grammar::program_parser`.
 pub use statements::program_parser;
 
+#[derive(Clone, Copy, Debug)]
+enum ArmRecovery {
+    Match,
+    Catch,
+    Handler,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryDelimiter {
+    close: Token,
+    comma: bool,
+    colon: bool,
+    something_else: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PostfixRecoveryContext {
+    delimiter: Option<RecoveryDelimiter>,
+    arm: Option<ArmRecovery>,
+    catch: bool,
+}
+
 /// Chumsky parse state: the [`Ast`] arenas under construction plus
 /// the compilation's intern pool. Identifiers and string literals
 /// arrive pre-interned from the lexer, but positional field keys
@@ -55,7 +77,7 @@ pub struct ParseState {
     source: ryo_core::source::SourceId,
     /// Receiver-shape hint for the M11 postfix gates: `Some(name)`
     /// while the expression the postfix ops are folding is a bare
-    /// uppercase-led identifier (`EnumName.Variant{...}` candidates
+    /// identifier (`EnumName.Variant{...}` candidates
     /// and enum-flavor argument-list recovery), `None` otherwise.
     /// The postfix fold sets this after the head atom and re-derives
     /// it after every folded op; only the `.name{`-gated postfix op
@@ -64,7 +86,8 @@ pub struct ParseState {
     /// ops — a speculative inner parse that wrote the hint is always
     /// followed by the next fold refresh), so the value is never
     /// stale at a read.
-    postfix_head_enum: Option<StringId>,
+    postfix_head_ident: Option<StringId>,
+    function_statement_depth: Option<usize>,
     /// Statement-entry arena lengths. Nested statement lists push and
     /// pop in LIFO order when each line either succeeds or recovers.
     recovery_checkpoints: Vec<AstCheckpoint>,
@@ -82,7 +105,8 @@ impl ParseState {
             ast: Ast::new(),
             pool,
             source,
-            postfix_head_enum: None,
+            postfix_head_ident: None,
+            function_statement_depth: None,
             recovery_checkpoints: Vec::new(),
         }
     }
@@ -105,6 +129,12 @@ impl ParseState {
         {
             self.ast.rollback(checkpoint);
         }
+        if self
+            .function_statement_depth
+            .is_some_and(|depth| self.recovery_checkpoints.len() < depth)
+        {
+            self.function_statement_depth = None;
+        }
     }
 }
 
@@ -121,34 +151,30 @@ impl std::ops::DerefMut for ParseState {
     }
 }
 
-/// Chumsky parser-state integration: the rewind-truncation no-op
-/// `Inspector` hooks. The parser builds directly into the `Ast`
-/// arenas via `map_with`/`foldl_with` closures that call
+/// Chumsky parser-state integration. The parser builds directly into
+/// the `Ast` arenas via `map_with`/`foldl_with` closures that call
 /// `e.state()`; the `ParseState` is the arena half of the parser
 /// state, paired with the intern pool.
 ///
-/// The `Inspector` hooks are deliberately no-ops. A failed
-/// alternative (`or`/`choice` backtracking, `repeated` iteration
-/// rollbacks, error recovery) can push nodes before it fails, and
-/// those nodes stay in the arenas as unreachable orphans: the arenas
-/// are append-only and ids are stable, so a rewind can never
-/// invalidate a node that a kept id still references — the failed
-/// branch's ids simply never escape into a kept node. Orphans cost
-/// nothing downstream: consumers reach nodes only by following ids
-/// out of `top_level`, and the whole `Ast` is dropped once astgen
-/// has lowered it. On valid inputs speculation almost never pushes
-/// before failing (alternatives die on their first token), so the
-/// orphan count is zero in practice; the parser tests in
-/// `arena_tests.rs` assert that over the example corpus.
+/// AST rollback stays a no-op. A failed alternative can push nodes
+/// before it fails, and those nodes stay in the arenas as unreachable
+/// orphans: the arenas are append-only and ids are stable, so a rewind
+/// can never invalidate a node that a kept id still references — the
+/// failed branch's ids simply never escape into a kept node. Orphans
+/// cost nothing downstream: consumers reach nodes only by following ids
+/// out of `top_level`, and the whole `Ast` is dropped once astgen has
+/// lowered it. On valid inputs speculation almost never pushes before
+/// failing (alternatives die on their first token), so the orphan count
+/// is zero in practice; the parser tests in `arena_tests.rs` assert
+/// that over the example corpus.
 ///
-/// The alternative — snapshotting the arena lengths in `on_save` and
-/// truncating in `on_rewind`, chumsky's `TruncateState` pattern —
-/// was measured to cost ~20% of total parse time
-/// (`parse_large` in `ryo-frontend/benches/frontend.rs`): chumsky
-/// checkpoints at every `choice`/`repeated` boundary, so the hooks
-/// fire constantly even though they almost always truncate nothing.
-/// Exact arenas are not worth that; the `Ast` is a transient
-/// parse-to-astgen buffer, not a long-lived structure.
+/// Chumsky `map_ctx` scopes and restores postfix recovery contexts on
+/// every parser exit, so Inspector checkpoints remain free of recovery
+/// state. Snapshotting and truncating every arena instead was measured
+/// to cost ~20% of total parse time (`parse_large` in
+/// `ryo-frontend/benches/frontend.rs`): chumsky checkpoints at every
+/// `choice`/`repeated` boundary. Exact arenas are not worth that; the
+/// `Ast` is a transient parse-to-astgen buffer, not a long-lived structure.
 impl<'src, I: chumsky::input::Input<'src>> chumsky::inspector::Inspector<'src, I> for ParseState {
     type Checkpoint = ();
 
@@ -163,25 +189,83 @@ impl<'src, I: chumsky::input::Input<'src>> chumsky::inspector::Inspector<'src, I
     }
 }
 
-/// Parser extra: `Rich` errors carrying a typed [`ParseDiag`] payload
-/// (chumsky 0.13's `RichReason::Custom(C)` parameter), the [`Ast`]
-/// arena as state, no context. Every grammar rule below is
-/// parameterized over it.
-type PExtra<'a> = extra::Full<Rich<'a, Token, SimpleSpan, ParseDiag>, ParseState, ()>;
+/// Parser extra: `Rich` errors carrying a typed [`ParseDiag`] payload,
+/// the [`Ast`] arena as state, and the scoped postfix recovery context.
+type PExtra<'a> =
+    extra::Full<Rich<'a, Token, SimpleSpan, ParseDiag>, ParseState, PostfixRecoveryContext>;
 
 /// `MapExtra` with our extra config. Annotating `map_with` closure
 /// parameters with it pins the `E` type parameter that `e.state()`
 /// otherwise cannot infer.
 type Mx<'a, 'b, I> = MapExtra<'a, 'b, I, PExtra<'a>>;
 
-/// If `expr` is a bare identifier led by an uppercase ASCII byte —
-/// the spec §1 PascalCase type convention — return it as an
-/// [`Ident`]. This is the M11 disambiguation (R4): only such a
-/// receiver can open enum variant construction, so
-/// `Url.parse(x)`/`Shape.Rectangle{..}` construct while
-/// `obj.field(...)` stays an ordinary method call. Reads the intern
-/// pool, so it takes `MapExtra`, not just the `Ast`.
-fn type_name_ident<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> Option<Ident>
+fn with_postfix_recovery_context<'a, I, P, O>(
+    parser: P,
+    update: impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone + 'a,
+) -> impl Parser<'a, I, O, PExtra<'a>> + Clone + 'a
+where
+    I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
+    P: Parser<'a, I, O, PExtra<'a>> + Clone + 'a,
+    O: 'a,
+{
+    map_ctx(update, parser)
+}
+
+fn enter_arm_recovery(
+    arm: ArmRecovery,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |_| PostfixRecoveryContext {
+        arm: Some(arm),
+        delimiter: None,
+        catch: false,
+    }
+}
+
+fn recovery_delimiter(
+    close: Token,
+    comma: bool,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close,
+            comma,
+            colon: false,
+            something_else: false,
+        }),
+        arm: context.arm,
+        catch: false,
+    }
+}
+
+fn recovery_condition() -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close: Token::Colon,
+            comma: false,
+            colon: false,
+            something_else: true,
+        }),
+        arm: context.arm,
+        catch: false,
+    }
+}
+
+fn recovery_slice_bound(
+    first: bool,
+) -> impl Fn(&PostfixRecoveryContext) -> PostfixRecoveryContext + Clone {
+    move |context| PostfixRecoveryContext {
+        delimiter: Some(RecoveryDelimiter {
+            close: Token::RBracket,
+            comma: false,
+            colon: first,
+            something_else: false,
+        }),
+        arm: context.arm,
+        catch: false,
+    }
+}
+
+fn bare_ident<'a, 'b, I>(expr: ExprId, e: &mut Mx<'a, 'b, I>) -> Option<Ident>
 where
     I: ValueInput<'a, Token = Token, Span = SimpleSpan>,
 {
@@ -189,14 +273,7 @@ where
         ExprKind::Ident(name) => name,
         _ => return None,
     };
-    let is_type_name = e
-        .state()
-        .pool
-        .str(name)
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_uppercase);
-    is_type_name.then(|| Ident::new(name, e.state().expr_span(expr)))
+    Some(Ident::new(name, e.state().expr_span(expr)))
 }
 
 /// Canonical field name for a positional key: the numeric VALUE in
@@ -238,24 +315,29 @@ where
 }
 enum PostfixOp {
     /// `.name(args)`. The name keeps its token span: an
-    /// uppercase-led receiver folds this into a
+    /// bare receiver folds this into a
     /// `VariantConstruct` whose variant span must be the name
     /// token's, exactly like the standalone form. Args carry
     /// the `name = value` recovery markers; ordinary calls diagnose
-    /// them here, while uppercase-led receivers preserve named fields
+    /// them here, while bare receivers preserve named fields
     /// for AstGen's enum-versus-error-family resolution.
     Method(Ident, Vec<enums::ParenArg>, SimpleSpan),
     /// `.name{inits}` (M11 named variant construction); emitted
     /// only when the receiver gate passes.
-    NamedConstruct(Ident, Vec<(StringId, ExprId)>, SimpleSpan),
+    NamedConstruct(
+        Ident,
+        Vec<(StringId, ExprId)>,
+        SimpleSpan,
+        CandidateRecovery,
+    ),
     /// `.name{value, ...}` (M11): positional values in the brace
     /// form; E0127 fired when the op parsed, the values are
     /// promoted as positional arguments.
-    RecoveredPositionalBraces(Ident, Vec<ExprId>, SimpleSpan),
+    RecoveredPositionalBraces(Ident, Vec<ExprId>, SimpleSpan, CandidateRecovery),
     /// `.name <expr-start on the same line>` (M11): a variant
     /// construction with the parens missing (E0126); the trailing
     /// expression is recovered as the payload argument.
-    RecoveredMissingParens(Ident, ExprId, SimpleSpan),
+    RecoveredMissingParens(Ident, ExprId, SimpleSpan, CandidateRecovery),
     Field(Ident, SimpleSpan),
     /// A diagnosed stray float after `.` (`pair.0.1`): the
     /// receiver is kept unchanged.
@@ -273,13 +355,11 @@ enum PostfixOp {
 /// `EnumName.Variant(...)` / `EnumName.Variant{...}` share their token
 /// shapes with method calls and field accesses, so instead of adding
 /// an atom-level alternative (tried for every identifier in a
-/// program), the receiver is re-examined when the op is folded: only
-/// a bare uppercase-led receiver constructs (R4 — see
-/// `type_name_ident`). The paren form reuses the `method_op` parse
-/// and swaps the node at fold time; the brace form is its own op,
-/// gated on `postfix_head_is_type` BEFORE the `{` is consumed so a
-/// lowercase receiver keeps its historical
-/// field-access-then-garbage parse.
+/// program), the receiver is re-examined when the op is folded: a
+/// bare receiver constructs (see `bare_ident`). The paren form reuses
+/// the `method_op` parse and swaps the node at fold time; the brace
+/// form is its own op, gated on `postfix_head_ident` before the `{` is
+/// consumed. Recovery metadata preserves legacy lowercase rejection.
 ///
 /// Extracted from `expression_parser` (which takes the shared `expr`
 /// handle, the shared `field_init`, and the atom parser as
@@ -297,13 +377,14 @@ where
     // `.` is far cheaper than one per alternative (`with_span` below).
     let method_op = select! { Token::Ident(name) => name }
         .map_with(|name, e: &mut Mx<'a, '_, I>| Ident::new(name, crate::spans::cspan(e.span())))
-        .then(
+        .then(with_postfix_recovery_context(
             enums::paren_arg(expr.clone())
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
                 .collect::<Vec<_>>()
                 .delimited_by(just(Token::LParen), just(Token::RParen)),
-        )
+            recovery_delimiter(Token::RParen, true),
+        ))
         .map_with(|(method, args), e: &mut Mx<'a, '_, I>| {
             PostfixOp::Method(method, args, e.span())
         });
@@ -356,11 +437,15 @@ where
     // Trying slice before index (or vice versa) would push the
     // leading expression's arena nodes and then fail on the
     // missing `:`/`]`, leaking orphan nodes.
+    let first_bound =
+        with_postfix_recovery_context(expr.clone().or_not(), recovery_slice_bound(true));
+    let second_bound =
+        with_postfix_recovery_context(expr.clone().or_not(), recovery_slice_bound(false));
     let bracket_op = just(Token::LBracket)
-        .ignore_then(expr.clone().or_not())
+        .ignore_then(first_bound)
         .then(
             just(Token::Colon)
-                .ignore_then(expr.clone().or_not())
+                .ignore_then(second_bound)
                 .then_ignore(just(Token::RBracket))
                 .map(Some)
                 .or(just(Token::RBracket).to(None)),
@@ -376,7 +461,7 @@ where
             }
         });
 
-    // Seed the receiver gate (see `ParseState::postfix_head_enum`)
+    // Seed the receiver gate (see `ParseState::postfix_head_ident`)
     // from the head atom; the fold re-derives the hint after every
     // folded op before the next op parses. In check mode `map_with`
     // skips its closure, but no rule in this grammar runs an
@@ -385,7 +470,7 @@ where
     // go stale at a read — the gated ops only reach it on an
     // emit-mode postfix iteration.
     let atom = atom.map_with(|head, e: &mut Mx<'a, '_, I>| {
-        e.state().postfix_head_enum = type_name_ident(head, e).map(|id| id.name);
+        e.state().postfix_head_ident = bare_ident(head, e).map(|id| id.name);
         head
     });
 
@@ -403,9 +488,27 @@ where
         |receiver, op, e: &mut Mx<'a, '_, I>| {
             let source = e.state().source();
             let start = e.state().expr_span(receiver).start;
+            if matches!(
+                &op,
+                PostfixOp::NamedConstruct(..)
+                    | PostfixOp::RecoveredPositionalBraces(..)
+                    | PostfixOp::RecoveredMissingParens(..)
+            ) && bare_ident(receiver, e).is_none()
+            {
+                e.state().postfix_head_ident = bare_ident(receiver, e).map(|id| id.name);
+                return receiver;
+            }
             let result = match op {
                 PostfixOp::Method(method, args, span) => {
-                    let receiver_type = type_name_ident(receiver, e);
+                    let receiver_type = bare_ident(receiver, e);
+                    let legacy_method = receiver_type.as_ref().is_some_and(|receiver| {
+                        !errors::is_uppercase_name(receiver.name, &e.state().pool)
+                    });
+                    let recovery = if legacy_method {
+                        CandidateRecovery::MethodCall
+                    } else {
+                        CandidateRecovery::None
+                    };
                     let mut positional = Vec::with_capacity(args.len());
                     let mut named = Vec::new();
                     for arg in args {
@@ -416,7 +519,7 @@ where
                                 span: nspan,
                                 value,
                             } => {
-                                if receiver_type.is_none() {
+                                if receiver_type.is_none() || legacy_method {
                                     e.emit(Rich::custom(
                                         nspan,
                                         ParseDiag::NamedArgInParens {
@@ -446,11 +549,12 @@ where
                                     named_parens: true,
                                     mixed_fields: false,
                                 }),
+                                recovery,
                                 crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                             )
                         }
                         Some(_) => {
-                            if !named.is_empty() {
+                            if !named.is_empty() && !legacy_method {
                                 e.emit(Rich::custom(
                                     span,
                                     ParseDiag::Message(
@@ -473,6 +577,7 @@ where
                                     named_parens: false,
                                     mixed_fields: !named.is_empty(),
                                 }),
+                                recovery,
                                 crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                             )
                         }
@@ -484,15 +589,10 @@ where
                         ),
                     }
                 }
-                PostfixOp::NamedConstruct(variant, inits, span) => {
-                    // The parse-time gate already rejected
-                    // non-type receivers; the receiver `Ident`
-                    // node is promoted in place (no orphan).
-                    // Same contiguous-push seal rationale as
-                    // the paren form.
+                PostfixOp::NamedConstruct(variant, inits, span, recovery) => {
                     debug_assert!(
-                        type_name_ident(receiver, e).is_some(),
-                        "named construct is gated on a type receiver"
+                        bare_ident(receiver, e).is_some(),
+                        "named construct is gated on a bare receiver"
                     );
                     let list_start = e.state().struct_field_inits_len();
                     for &(name, value) in &inits {
@@ -508,19 +608,20 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
-                PostfixOp::RecoveredPositionalBraces(variant, values, span) => {
-                    // E0127; promote the values as positional args (a
-                    // named variant then gets its own E0123).
-                    let enum_name = type_name_ident(receiver, e)
-                        .expect("brace construct is gated on a type receiver")
-                        .name;
-                    e.emit(Rich::custom(
-                        span,
-                        ParseDiag::PositionalArgsInBraces { enum_name },
-                    ));
+                PostfixOp::RecoveredPositionalBraces(variant, values, span, recovery) => {
+                    if recovery == CandidateRecovery::None {
+                        let enum_name = bare_ident(receiver, e)
+                            .expect("brace construct is gated on a bare receiver")
+                            .name;
+                        e.emit(Rich::custom(
+                            span,
+                            ParseDiag::PositionalArgsInBraces { enum_name },
+                        ));
+                    }
                     let list_start = e.state().expr_lists_len();
                     for &value in &values {
                         e.state().push_expr_list_item(value);
@@ -535,24 +636,22 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
-                PostfixOp::RecoveredMissingParens(variant, arg, span) => {
-                    // E0126 fires here (enum and variant names are
-                    // fold-time knowledge); the trailing expression
-                    // becomes the payload argument, so a valid payload
-                    // type-checks and the enclosing statement still
-                    // declares its bindings.
-                    let enum_id = type_name_ident(receiver, e)
-                        .expect("missing-parens op is gated on a type receiver");
-                    e.emit(Rich::custom(
-                        SimpleSpan::new(source, start..span.end),
-                        ParseDiag::MissingArgListOnVariant {
-                            enum_name: enum_id.name,
-                            variant: variant.name,
-                        },
-                    ));
+                PostfixOp::RecoveredMissingParens(variant, arg, span, recovery) => {
+                    if recovery == CandidateRecovery::None {
+                        let enum_id = bare_ident(receiver, e)
+                            .expect("missing-parens op is gated on a bare receiver");
+                        e.emit(Rich::custom(
+                            SimpleSpan::new(source, start..span.end),
+                            ParseDiag::MissingArgListOnVariant {
+                                enum_name: enum_id.name,
+                                variant: variant.name,
+                            },
+                        ));
+                    }
                     let list_start = e.state().expr_lists_len();
                     e.state().push_expr_list_item(arg);
                     let list = e.state().expr_list_from(list_start);
@@ -565,6 +664,7 @@ where
                             named_parens: false,
                             mixed_fields: false,
                         }),
+                        recovery,
                         crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                     )
                 }
@@ -586,7 +686,7 @@ where
                     crate::spans::cspan(SimpleSpan::new(source, start..span.end)),
                 ),
             };
-            e.state().postfix_head_enum = type_name_ident(result, e).map(|id| id.name);
+            e.state().postfix_head_ident = bare_ident(result, e).map(|id| id.name);
             result
         },
     )
@@ -639,14 +739,15 @@ where
                 .map_with(|name, e: &mut Mx<'a, '_, I>| {
                     Ident::new(name, crate::spans::cspan(e.span()))
                 })
-                .then(
+                .then(with_postfix_recovery_context(
                     field_init
                         .clone()
                         .separated_by(just(Token::Comma))
                         .allow_trailing()
                         .collect::<Vec<_>>()
                         .delimited_by(just(Token::LBrace), just(Token::RBrace)),
-                )
+                    recovery_delimiter(Token::RBrace, true),
+                ))
                 .map_with(|(name, fields), e: &mut Mx<'a, '_, I>| {
                     let span = crate::spans::cspan(e.span());
                     e.state().struct_literal(Some(name), &fields, span)
@@ -659,22 +760,25 @@ where
             // consume input. `{}` stays reserved for the future
             // empty map literal: diagnosed, and recovered as an
             // empty literal so the rest of the file still parses.
-            let anon_struct_literal = field_init
-                .clone()
-                .separated_by(just(Token::Comma))
-                .allow_trailing()
-                .collect::<Vec<_>>()
-                .delimited_by(just(Token::LBrace), just(Token::RBrace))
-                .validate(|fields, e: &mut Mx<'a, '_, I>, emitter| {
-                    if fields.is_empty() {
-                        emitter.emit(Rich::custom(e.span(), ParseDiag::EmptyAnonStruct));
-                    }
-                    fields
-                })
-                .map_with(|fields, e: &mut Mx<'a, '_, I>| {
-                    let span = crate::spans::cspan(e.span());
-                    e.state().struct_literal(None, &fields, span)
-                });
+            let anon_struct_literal = with_postfix_recovery_context(
+                field_init
+                    .clone()
+                    .separated_by(just(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+                recovery_delimiter(Token::RBrace, true),
+            )
+            .validate(|fields, e: &mut Mx<'a, '_, I>, emitter| {
+                if fields.is_empty() {
+                    emitter.emit(Rich::custom(e.span(), ParseDiag::EmptyAnonStruct));
+                }
+                fields
+            })
+            .map_with(|fields, e: &mut Mx<'a, '_, I>| {
+                let span = crate::spans::cspan(e.span());
+                e.state().struct_literal(None, &fields, span)
+            });
 
             let ident_expr =
                 select! { Token::Ident(name) => name }.map_with(|name, e: &mut Mx<'a, '_, I>| {
@@ -730,7 +834,7 @@ where
             // behind (the Ast checkpoint hooks are deliberate no-ops
             // — see `successful_parses_leave_no_orphan_nodes`).
             let paren_or_tuple = just(Token::LParen)
-                .ignore_then(
+                .ignore_then(with_postfix_recovery_context(
                     just(Token::RParen).to(None).or(expr
                         .clone()
                         .then(
@@ -746,7 +850,8 @@ where
                                 .or(just(Token::RParen).to(None)),
                         )
                         .map(Some)),
-                )
+                    recovery_delimiter(Token::RParen, true),
+                ))
                 .validate(|body, e: &mut Mx<'a, '_, I>, emitter| {
                     if body.is_none() {
                         emitter.emit(Rich::custom(e.span(), ParseDiag::UnitParen));

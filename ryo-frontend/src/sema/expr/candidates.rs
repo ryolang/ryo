@@ -2,7 +2,7 @@ use super::{FuncCtx, Scope, Sema};
 use ryo_core::diag::{Diag, DiagCode, ParseDiag};
 use ryo_core::extra::enum_lit_extra;
 use ryo_core::types::{StringId, TypeId, VariantKind};
-use ryo_core::uir::{InstRef, Span, UirVariantForm};
+use ryo_core::uir::{InstData, InstRef, InstTag, Span, UirCandidateRecovery, UirVariantForm};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedEnumLit {
@@ -32,7 +32,7 @@ impl ResolvedErrorConstruct {
 pub(crate) enum Candidate {
     Enum(ResolvedEnumLit),
     Error(ResolvedErrorConstruct),
-    Method,
+    Method { direct_call_args: bool },
     Call,
     Variable(StringId),
     Recovery { analyze_args: bool },
@@ -45,6 +45,19 @@ pub(crate) fn resolve_variant(
     node: InstRef,
 ) -> Candidate {
     let view = fcx.uir().enum_lit_view(node);
+    match view.form.recovery {
+        UirCandidateRecovery::MethodCall => {
+            return Candidate::Method {
+                direct_call_args: true,
+            };
+        }
+        UirCandidateRecovery::RejectedSyntax | UirCandidateRecovery::UnqualifiedName => {
+            return Candidate::Recovery {
+                analyze_args: false,
+            };
+        }
+        UirCandidateRecovery::None => {}
+    }
     if let Some(&ty) = sema.enum_types.get(&view.enum_name) {
         if view.form.positional && scope.lookup_full(view.enum_name).is_some() {
             if view.form.named_parens {
@@ -58,7 +71,9 @@ pub(crate) fn resolve_variant(
                     .message(sema.pool),
                 ));
             }
-            return Candidate::Method;
+            return Candidate::Method {
+                direct_call_args: false,
+            };
         }
         if sema.pool.is_error(ty) {
             return Candidate::Recovery { analyze_args: true };
@@ -170,7 +185,9 @@ pub(crate) fn resolve_variant(
                 .message(sema.pool),
             ));
         }
-        return Candidate::Method;
+        return Candidate::Method {
+            direct_call_args: false,
+        };
     }
 
     sema.sink.emit(Diag::error(
@@ -188,6 +205,20 @@ pub(crate) fn resolve_error(
     node: InstRef,
 ) -> Candidate {
     let (name, family_root, family_member, view) = fcx.uir().error_construct_view(node);
+    if matches!(
+        view.form.recovery,
+        UirCandidateRecovery::MethodCall | UirCandidateRecovery::RejectedSyntax
+    ) {
+        return Candidate::Recovery {
+            analyze_args: false,
+        };
+    }
+    if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
+        if view.form.positional || view.form.named_parens || view.form.mixed_fields {
+            return Candidate::Call;
+        }
+        return Candidate::Variable(name);
+    }
     if view.form.mixed_fields {
         return Candidate::Recovery { analyze_args: true };
     }
@@ -409,12 +440,44 @@ pub(crate) fn resolve_optional_match_error_path(
     Some(Err(()))
 }
 
+pub(crate) fn unqualified_variable_candidate_name(
+    uir: &ryo_core::uir::UirBody<'_>,
+    node: InstRef,
+) -> Option<StringId> {
+    match uir.inst(node).tag {
+        InstTag::Var => match uir.inst(node).data {
+            InstData::Var(name) => Some(name),
+            _ => None,
+        },
+        InstTag::ErrorConstruct => {
+            let (name, _, _, view) = uir.error_construct_view(node);
+            (view.form.recovery == UirCandidateRecovery::UnqualifiedName
+                && !view.form.positional
+                && !view.form.named_parens
+                && !view.form.mixed_fields
+                && view.fields().next().is_none())
+            .then_some(name)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn unqualified_call_candidate_name(
     sema: &Sema<'_>,
     uir: &ryo_core::uir::UirBody<'_>,
     node: InstRef,
 ) -> Option<StringId> {
     let (name, family_root, family_member, view) = uir.error_construct_view(node);
+    if matches!(
+        view.form.recovery,
+        UirCandidateRecovery::MethodCall | UirCandidateRecovery::RejectedSyntax
+    ) {
+        return None;
+    }
+    if view.form.recovery == UirCandidateRecovery::UnqualifiedName {
+        return (view.form.positional || view.form.named_parens || view.form.mixed_fields)
+            .then_some(name);
+    }
     if family_root.is_some()
         || family_member.is_some()
         || !view.form.positional

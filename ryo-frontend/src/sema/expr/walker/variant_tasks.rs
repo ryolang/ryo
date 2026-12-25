@@ -10,7 +10,7 @@ use ryo_core::extra::enum_lit_extra;
 use ryo_core::spine::ChainSpine;
 use ryo_core::tir::TirRef;
 use ryo_core::types::{StringId, StructField, TypeKind, VariantKind};
-use ryo_core::uir::{CallView, ExtraList, InstRef, InstTag};
+use ryo_core::uir::{CallArgs, CallView, InstRef, InstTag};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct VariantState {
@@ -66,6 +66,10 @@ impl VariantState {
         mode: NeverMode,
         direct_call_arg: bool,
     ) -> bool {
+        if super::super::candidates::unqualified_variable_candidate_name(&fcx.uir(), node).is_some()
+        {
+            return false;
+        }
         let candidate = match fcx.uir().inst(node).tag {
             InstTag::EnumLit => resolve_variant(sema, fcx, scope, node),
             InstTag::ErrorConstruct => resolve_error(sema, fcx, scope, node),
@@ -78,10 +82,9 @@ impl VariantState {
         if matches!(candidate, Candidate::Call) {
             let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             let plan = prepare_call(sema, &view, fcx.uir().span(node));
             calls.insert(node, plan);
@@ -92,7 +95,7 @@ impl VariantState {
             }
             return true;
         }
-        if matches!(candidate, Candidate::Method) {
+        if matches!(candidate, Candidate::Method { .. }) {
             let view = fcx.uir().enum_lit_view(node);
             if let Some(recovery) = super::super::methods::type_method_receiver_recovery(
                 sema,
@@ -133,7 +136,7 @@ impl VariantState {
                     true
                 }
             }
-            Candidate::Method | Candidate::Call => true,
+            Candidate::Method { .. } | Candidate::Call => true,
             Candidate::Variable(_) => false,
             Candidate::Recovery { analyze_args } => *analyze_args,
         };
@@ -160,13 +163,19 @@ impl VariantState {
         let Some((selector, child)) = (match candidate {
             Candidate::Enum(resolved) => resolved.fields.get(index).copied(),
             Candidate::Error(error) => error.fields.get(index).copied(),
-            Candidate::Method | Candidate::Call | Candidate::Recovery { .. } => {
+            Candidate::Method { .. } | Candidate::Call | Candidate::Recovery { .. } => {
                 source_field(fcx, node, index)
             }
             Candidate::Variable(_) => None,
         }) else {
             return;
         };
+        let direct_call_args = matches!(
+            candidate,
+            Candidate::Method {
+                direct_call_args: true
+            }
+        );
 
         if let Candidate::Enum(resolved) = candidate
             && selector != enum_lit_extra::ORPHANED_FIELD
@@ -194,7 +203,7 @@ impl VariantState {
                 };
                 sema.sink
                     .emit(Diag::error(span, DiagCode::UnknownVariantField, message));
-                self.schedule(tasks, node, index, child, scope_id);
+                self.schedule(tasks, node, index, child, scope_id, direct_call_args);
                 return;
             };
             if resolved
@@ -215,7 +224,7 @@ impl VariantState {
                 ));
             }
         }
-        self.schedule(tasks, node, index, child, scope_id);
+        self.schedule(tasks, node, index, child, scope_id, direct_call_args);
     }
 
     fn schedule(
@@ -225,11 +234,16 @@ impl VariantState {
         index: usize,
         child: InstRef,
         scope_id: ScopeId,
+        direct_call_args: bool,
     ) {
         self.diagnosed.entry(node).or_default().insert(index);
         tasks.push(Task::VariantField(node, index + 1, scope_id));
         tasks.push(Task::AfterVariantField(node, index, scope_id));
-        tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
+        if direct_call_args {
+            tasks.push(Task::call_arg_node(child, scope_id, NeverMode::Reject));
+        } else {
+            tasks.push(Task::nested(child, scope_id, NeverMode::Reject));
+        }
     }
 
     pub(super) fn after_field(
@@ -248,7 +262,7 @@ impl VariantState {
                 self.after_enum(sema, fcx, analyzed, node, index, resolved)
             }
             Candidate::Error(error) => self.after_error(sema, fcx, analyzed, node, index, error),
-            Candidate::Method
+            Candidate::Method { .. }
             | Candidate::Call
             | Candidate::Variable(_)
             | Candidate::Recovery { .. } => {}
@@ -412,10 +426,9 @@ impl VariantState {
         if matches!(candidate, Candidate::Call) {
             let (name, _, _, view) = fcx.uir().error_construct_view(node);
             let args: Vec<_> = view.fields().map(|(_, value)| value).collect();
-            let words: Vec<_> = args.iter().map(|arg| arg.raw()).collect();
             let view = CallView {
                 name,
-                args: ExtraList::new(&words),
+                args: CallArgs::Values(&args),
             };
             let plan = calls
                 .remove(&node)

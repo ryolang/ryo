@@ -363,9 +363,9 @@ pub enum ExprKind {
     },
     /// Enum variant construction `EnumName.Variant(...)` (positional
     /// payload) or `EnumName.Variant{...}` (named payload) (M11). The
-    /// parser only builds this node when the receiver is a bare
-    /// uppercase-led identifier — the spec §1 PascalCase type
-    /// convention — so `obj.method(...)` keeps its meaning; bare
+    /// parser uses this node for bare identifier receivers and stores
+    /// the legacy interpretation in `CandidateRecovery`. Computed
+    /// receivers keep their method or field meaning. Bare
     /// `EnumName.Variant` stays [`ExprKind::FieldAccess`] (sema
     /// reinterprets it as a unit-variant value).
     VariantConstruct(VariantConstruct),
@@ -611,6 +611,7 @@ pub struct AstCheckpoint {
     enum_variants: usize,
     top_level: usize,
     span: Span,
+    rejected_syntax: bool,
 }
 
 /// A complete Ryo program: the typed expression/statement arenas,
@@ -639,6 +640,7 @@ pub struct Ast {
     /// `0..0` for an empty program. Kept for the pretty-printer's
     /// `Program (start..end)` header.
     span: Span,
+    rejected_syntax: bool,
 }
 
 impl Default for Ast {
@@ -684,6 +686,7 @@ impl Ast {
             enum_variants: Vec::new(),
             top_level: Vec::new(),
             span: Span::EMPTY,
+            rejected_syntax: false,
         }
     }
 
@@ -708,6 +711,7 @@ impl Ast {
             enum_variants: self.enum_variants.len(),
             top_level: self.top_level.len(),
             span: self.span,
+            rejected_syntax: self.rejected_syntax,
         }
     }
 
@@ -737,11 +741,17 @@ impl Ast {
         self.enum_variants.truncate(checkpoint.enum_variants);
         self.top_level.truncate(checkpoint.top_level);
         self.span = checkpoint.span;
+        self.rejected_syntax = checkpoint.rejected_syntax;
     }
 
     /// Lookup an expression by id.
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.exprs[id.index()]
+    }
+
+    #[inline]
+    pub fn has_rejected_syntax(&self) -> bool {
+        self.rejected_syntax
     }
 
     /// Lookup a statement by id.
@@ -1328,13 +1338,16 @@ impl Ast {
         enum_name: Ident,
         variant: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         self.push_expr(
             ExprKind::VariantConstruct(VariantConstruct {
                 enum_name,
                 variant,
                 args,
+                recovery,
             }),
             span,
         )
@@ -1354,8 +1367,10 @@ impl Ast {
         id: ExprId,
         variant: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         let node = &mut self.exprs[id.index()];
         let ExprKind::Ident(enum_name) = node.kind else {
             unreachable!("variant construct receiver must be a bare ident node");
@@ -1364,6 +1379,7 @@ impl Ast {
             enum_name: Ident::new(enum_name, node.span),
             variant,
             args,
+            recovery,
         });
         node.span = span;
         id
@@ -1375,17 +1391,28 @@ impl Ast {
         &mut self,
         name: Ident,
         args: Option<VariantArgs>,
+        recovery: CandidateRecovery,
         span: Span,
     ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         self.push_expr(
-            ExprKind::ErrorConstruct(ErrorConstruct { name, args }),
+            ExprKind::ErrorConstruct(ErrorConstruct {
+                name,
+                args,
+                recovery,
+            }),
             span,
         )
     }
 
-    /// Promote a bare uppercase-led identifier to a unit error
-    /// candidate without discarding its existing arena node.
-    pub fn promote_ident_to_error_construct(&mut self, id: ExprId) -> ExprId {
+    /// Promote a bare identifier to a unit error candidate without
+    /// discarding its existing arena node.
+    pub fn promote_ident_to_error_construct(
+        &mut self,
+        id: ExprId,
+        recovery: CandidateRecovery,
+    ) -> ExprId {
+        self.rejected_syntax |= recovery == CandidateRecovery::RejectedSyntax;
         let node = &mut self.exprs[id.index()];
         let ExprKind::Ident(name) = node.kind else {
             unreachable!("error construct candidate must be a bare ident node");
@@ -1393,6 +1420,7 @@ impl Ast {
         node.kind = ExprKind::ErrorConstruct(ErrorConstruct {
             name: Ident::new(name, node.span),
             args: None,
+            recovery,
         });
         id
     }

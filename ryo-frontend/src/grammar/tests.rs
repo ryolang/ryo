@@ -796,7 +796,12 @@ fn parse_borrow_arg() {
         other => panic!("expected ExprStmt, got {other:?}"),
     };
     match ast.expr(call).kind {
-        ExprKind::Call(_, args) => {
+        ExprKind::ErrorConstruct(candidate) => {
+            assert_eq!(candidate.recovery, CandidateRecovery::UnqualifiedName);
+            let args = candidate
+                .args
+                .and_then(|args| args.positional)
+                .expect("direct call arguments");
             let args = ast.expr_list(args);
             assert_eq!(args.len(), 1);
             assert!(
@@ -821,6 +826,41 @@ fn parse_slice_full() {
             assert!(start.is_some() && end.is_some());
         }
         other => panic!("expected Slice, got {other:?}"),
+    }
+}
+
+#[test]
+fn index_on_field_access_does_not_enter_missing_parens_recovery() {
+    for (expression, expected_field) in [
+        ("obj.items[0]", "items"),
+        ("obj.field[0]", "field"),
+        ("(obj.field)[0]", "field"),
+    ] {
+        let src = format!("fn main():\n\tx = {expression}\n");
+        let (ast, pool) = lex_and_parse(&src).unwrap();
+        let f = fn_def(&ast, only_stmt(&ast));
+        let value = assign_value(&ast, fn_body(&ast, f)[0]);
+        let ExprKind::Index { base, index } = ast.expr(value).kind else {
+            panic!(
+                "expected index on a field access, got {:?}",
+                ast.expr(value).kind
+            );
+        };
+        let ExprKind::FieldAccess { object, field } = ast.expr(base).kind else {
+            panic!(
+                "expected a field-access base, got {:?}",
+                ast.expr(base).kind
+            );
+        };
+        assert_eq!(pool.str(field.name), expected_field);
+        assert!(matches!(
+            ast.expr(object).kind,
+            ExprKind::Ident(name) if pool.str(name) == "obj"
+        ));
+        assert!(matches!(
+            ast.expr(index).kind,
+            ExprKind::Literal(Literal::Int(0))
+        ));
     }
 }
 
@@ -852,7 +892,11 @@ fn parse_slice_after_method_call() {
     let value = assign_value(&ast, fn_body(&ast, f)[0]);
     match ast.expr(value).kind {
         ExprKind::Slice { base, .. } => {
-            assert!(matches!(ast.expr(base).kind, ExprKind::MethodCall { .. }));
+            assert!(matches!(
+                ast.expr(base).kind,
+                ExprKind::VariantConstruct(candidate)
+                    if candidate.recovery == CandidateRecovery::MethodCall
+            ));
         }
         other => panic!("expected Slice, got {other:?}"),
     }

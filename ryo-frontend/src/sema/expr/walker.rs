@@ -430,7 +430,7 @@ fn analyze_machine_inner(
                 {
                     continue;
                 }
-                if is_composite_tag(inst.tag)
+                if is_composite_node(fcx, node)
                     && !composite_has_leaf_recovery(sema, fcx, scope, node)
                 {
                     let children = composite_children(fcx, node);
@@ -480,7 +480,7 @@ fn analyze_machine_inner(
                             consts.insert(operand, const_eval_int(&fcx.uir(), operand));
                         }
                     }
-                    _ if is_composite_tag(inst.tag) => {
+                    _ if is_composite_node(fcx, node) => {
                         let value = analyze_expr_allow_never_with(
                             sema,
                             fcx,
@@ -742,7 +742,7 @@ fn analyze_machine_inner(
                         consts.insert(node, node_const);
                         fcx.set(node, next);
                     }
-                    _ if is_composite_tag(inst.tag) => {
+                    _ if is_composite_node(fcx, node) => {
                         let leaf_context = SemaExprContext {
                             depth: 0,
                             limit: u32::MAX,
@@ -799,6 +799,11 @@ fn is_composite_tag(tag: InstTag) -> bool {
             | InstTag::FieldAccess
             | InstTag::Try
     )
+}
+
+fn is_composite_node(fcx: &FuncCtx, node: InstRef) -> bool {
+    is_composite_tag(fcx.uir().inst(node).tag)
+        && super::candidates::unqualified_variable_candidate_name(&fcx.uir(), node).is_none()
 }
 
 fn composite_children(fcx: &FuncCtx, node: InstRef) -> Vec<InstRef> {

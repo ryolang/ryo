@@ -236,6 +236,7 @@ struct StmtState {
     then_stmts: Option<Vec<InstRef>>,
     elif_branches: Vec<(InstRef, Vec<InstRef>)>,
     next_elif: usize,
+    rejected: bool,
 }
 
 impl StmtState {
@@ -248,6 +249,7 @@ impl StmtState {
             then_stmts: None,
             elif_branches: Vec::new(),
             next_elif: 0,
+            rejected: false,
         }
     }
 }
@@ -325,14 +327,19 @@ fn finish_if(
     b: &mut UirBuilder,
     ast: &ast::Ast,
 ) -> InstRef {
-    let then_stmts = state.then_stmts.take().expect("if then block lowered");
-    b.if_stmt(
-        state.cond.take().expect("if condition lowered"),
-        &then_stmts,
-        &state.elif_branches,
-        else_stmts.as_deref(),
-        ast.stmt_span(state.stmt),
-    )
+    let span = ast.stmt_span(state.stmt);
+    if state.rejected {
+        b.unreachable(span)
+    } else {
+        let then_stmts = state.then_stmts.take().expect("if then block lowered");
+        b.if_stmt(
+            state.cond.take().expect("if condition lowered"),
+            &then_stmts,
+            &state.elif_branches,
+            else_stmts.as_deref(),
+            span,
+        )
+    }
 }
 
 fn schedule_if_branches(
@@ -351,8 +358,13 @@ fn schedule_if_branches(
         stack.push(ExprTask::ElifCond(state).at(depth));
         stack.push(ExprTask::Enter(cond).at(depth + 1));
     } else if let Some(else_block) = if_stmt.else_block {
-        stack.push(ExprTask::IfElse(state).at(depth));
-        stack.push(ExprTask::BlockEnter(else_block).at(depth + 1));
+        if state.rejected {
+            let result = finish_if(&mut state, Some(Vec::new()), b, ast);
+            statement_done(stack, state, Some(result), depth);
+        } else {
+            stack.push(ExprTask::IfElse(state).at(depth));
+            stack.push(ExprTask::BlockEnter(else_block).at(depth + 1));
+        }
     } else {
         let result = finish_if(&mut state, None, b, ast);
         statement_done(stack, state, Some(result), depth);
@@ -582,7 +594,10 @@ fn gen_machine(
                     // `astgen/match_.rs` for the pattern/body mapping.
                     ast::ExprKind::Match { scrutinee, arms } => {
                         stack.push(
-                            ExprTask::MatchScrutinee(match_::prepare_match(arms, span)).at(depth),
+                            ExprTask::MatchScrutinee(match_::prepare_match(
+                                ast, scrutinee, arms, span,
+                            ))
+                            .at(depth),
                         );
                         stack.push(ExprTask::Enter(scrutinee).at(depth + 1));
                     }
@@ -602,7 +617,8 @@ fn gen_machine(
                     }
                     ast::ExprKind::Catch(catch) => {
                         stack.push(
-                            ExprTask::CatchOperand(match_::prepare_catch(catch, span)).at(depth),
+                            ExprTask::CatchOperand(match_::prepare_catch(ast, catch, span))
+                                .at(depth),
                         );
                         stack.push(ExprTask::Enter(catch.operand).at(depth + 1));
                     }
@@ -663,6 +679,7 @@ fn gen_machine(
                         stack.push(ExprTask::CatchMatch(state).at(depth));
                         push_match_step(&mut stack, &mut results, step, depth);
                     }
+                    match_::CatchStep::Complete(result) => results.push(result),
                 }
             }
             ExprTask::CatchBody(state) => {
@@ -698,13 +715,14 @@ fn gen_machine(
             ExprTask::BlockNext(block) => {
                 advance_block(&mut stack, &mut block_results, ast, block, depth);
             }
-            ExprTask::StmtEnter(state) => {
+            ExprTask::StmtEnter(mut state) => {
                 let span = ast.stmt_span(state.stmt);
                 if exceeds_nesting_limit(sink, span, depth, &mut nesting_limit_reported) {
                     let result = b.unreachable(span);
                     statement_done(&mut stack, state, Some(result), depth);
                     continue;
                 }
+                state.rejected = super::stmt_conditions_rejected(ast, state.stmt);
                 match &ast.stmt(state.stmt).kind {
                     ast::StmtKind::VarDecl(decl) => {
                         stack.push(ExprTask::StmtValue(state).at(depth));
@@ -752,19 +770,7 @@ fn gen_machine(
                         stack.push(ExprTask::StmtValue(state).at(depth));
                         stack.push(ExprTask::Enter(*cond).at(depth + 1));
                     }
-                    ast::StmtKind::ForRange {
-                        iterator, start, ..
-                    } => {
-                        if iterator.name != names.range {
-                            sink.emit(Diag::error(
-                                iterator.span,
-                                DiagCode::ParseError,
-                                format!(
-                                    "only `range(...)` is supported in `for` loops in v0.1, got `{}`",
-                                    pool.str(iterator.name),
-                                ),
-                            ));
-                        }
+                    ast::StmtKind::ForRange { start, .. } => {
                         stack.push(ExprTask::ForStart(state).at(depth));
                         stack.push(ExprTask::Enter(*start).at(depth + 1));
                     }
@@ -798,6 +804,30 @@ fn gen_machine(
             ExprTask::StmtValue(mut state) => {
                 let value = results.pop().expect("statement expression lowered");
                 let span = ast.stmt_span(state.stmt);
+                let rejected = match &ast.stmt(state.stmt).kind {
+                    ast::StmtKind::VarDecl(decl) => {
+                        super::expr_has_rejected_syntax(ast, decl.initializer)
+                    }
+                    ast::StmtKind::Return(Some(expr)) | ast::StmtKind::ExprStmt(expr) => {
+                        super::expr_has_rejected_syntax(ast, *expr)
+                    }
+                    ast::StmtKind::AssignOrDecl { value, .. }
+                    | ast::StmtKind::CompoundAssign { value, .. }
+                    | ast::StmtKind::Destructure { value, .. } => {
+                        super::expr_has_rejected_syntax(ast, *value)
+                    }
+                    ast::StmtKind::FieldAssign { target, value }
+                    | ast::StmtKind::CompoundFieldAssign { target, value, .. } => {
+                        super::expr_has_rejected_syntax(ast, *target)
+                            || super::expr_has_rejected_syntax(ast, *value)
+                    }
+                    _ => false,
+                };
+                if rejected {
+                    let result = b.unreachable(span);
+                    statement_done(&mut stack, state, Some(result), depth);
+                    continue;
+                }
                 match &ast.stmt(state.stmt).kind {
                     ast::StmtKind::VarDecl(decl) => {
                         let type_expr = decl
@@ -848,19 +878,37 @@ fn gen_machine(
                         statement_done(&mut stack, state, None, depth);
                     }
                     ast::StmtKind::IfStmt(if_stmt) => {
+                        state.rejected |= super::expr_has_rejected_syntax(ast, if_stmt.cond);
                         state.cond = Some(value);
-                        stack.push(ExprTask::StmtBody(state).at(depth));
-                        stack.push(ExprTask::BlockEnter(if_stmt.then_block).at(depth + 1));
+                        if state.rejected {
+                            block_results.push(Vec::new());
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                        } else {
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                            stack.push(ExprTask::BlockEnter(if_stmt.then_block).at(depth + 1));
+                        }
                     }
-                    ast::StmtKind::WhileLoop { body, .. } => {
+                    ast::StmtKind::WhileLoop { cond, body } => {
+                        state.rejected |= super::expr_has_rejected_syntax(ast, *cond);
                         state.cond = Some(value);
-                        stack.push(ExprTask::StmtBody(state).at(depth));
-                        stack.push(ExprTask::BlockEnter(*body).at(depth + 1));
+                        if state.rejected {
+                            block_results.push(Vec::new());
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                        } else {
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                            stack.push(ExprTask::BlockEnter(*body).at(depth + 1));
+                        }
                     }
-                    ast::StmtKind::ForRange { body, .. } => {
+                    ast::StmtKind::ForRange { body, end, .. } => {
+                        state.rejected |= super::expr_has_rejected_syntax(ast, *end);
                         state.value = Some(value);
-                        stack.push(ExprTask::StmtBody(state).at(depth));
-                        stack.push(ExprTask::BlockEnter(*body).at(depth + 1));
+                        if state.rejected {
+                            block_results.push(Vec::new());
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                        } else {
+                            stack.push(ExprTask::StmtBody(state).at(depth));
+                            stack.push(ExprTask::BlockEnter(*body).at(depth + 1));
+                        }
                     }
                     other => unreachable!("unexpected statement value continuation: {other:?}"),
                 }
@@ -886,13 +934,31 @@ fn gen_machine(
                     }
                     ast::StmtKind::WhileLoop { .. } => {
                         let cond = state.cond.take().expect("while condition lowered");
-                        let result = b.while_loop(cond, &body, span);
+                        let result = if state.rejected {
+                            b.unreachable(span)
+                        } else {
+                            b.while_loop(cond, &body, span)
+                        };
                         statement_done(&mut stack, state, Some(result), depth);
                     }
-                    ast::StmtKind::ForRange { var, .. } => {
+                    ast::StmtKind::ForRange { var, iterator, .. } => {
                         let start = state.cond.take().expect("range start lowered");
                         let end = state.value.take().expect("range end lowered");
-                        let result = b.for_range(var.name, start, end, &body, span);
+                        if !state.rejected && iterator.name != names.range {
+                            sink.emit(Diag::error(
+                                iterator.span,
+                                DiagCode::ParseError,
+                                format!(
+                                    "only `range(...)` is supported in `for` loops in v0.1, got `{}`",
+                                    pool.str(iterator.name),
+                                ),
+                            ));
+                        }
+                        let result = if state.rejected {
+                            b.unreachable(span)
+                        } else {
+                            b.for_range(var.name, start, end, &body, span)
+                        };
                         statement_done(&mut stack, state, Some(result), depth);
                     }
                     other => unreachable!("unexpected statement body continuation: {other:?}"),
@@ -904,9 +970,15 @@ fn gen_machine(
                 let ast::StmtKind::IfStmt(if_stmt) = &ast.stmt(state.stmt).kind else {
                     unreachable!("elif continuation for non-if statement")
                 };
-                let block = ast.elif_list(if_stmt.elif_branches)[state.next_elif].block;
-                stack.push(ExprTask::ElifBody(state).at(depth));
-                stack.push(ExprTask::BlockEnter(block).at(depth + 1));
+                let branch = ast.elif_list(if_stmt.elif_branches)[state.next_elif];
+                state.rejected |= super::expr_has_rejected_syntax(ast, branch.cond);
+                if state.rejected {
+                    block_results.push(Vec::new());
+                    stack.push(ExprTask::ElifBody(state).at(depth));
+                } else {
+                    stack.push(ExprTask::ElifBody(state).at(depth));
+                    stack.push(ExprTask::BlockEnter(branch.block).at(depth + 1));
+                }
             }
             ExprTask::ElifBody(mut state) => {
                 let body = block_results.pop().expect("elif body lowered");
@@ -923,9 +995,15 @@ fn gen_machine(
             ExprTask::ForStart(mut state) => {
                 let start = results.pop().expect("range start lowered");
                 state.cond = Some(start);
-                let ast::StmtKind::ForRange { end, .. } = &ast.stmt(state.stmt).kind else {
+                let ast::StmtKind::ForRange {
+                    start: start_expr,
+                    end,
+                    ..
+                } = &ast.stmt(state.stmt).kind
+                else {
                     unreachable!("range continuation for non-range statement")
                 };
+                state.rejected |= super::expr_has_rejected_syntax(ast, *start_expr);
                 stack.push(ExprTask::StmtValue(state).at(depth));
                 stack.push(ExprTask::Enter(*end).at(depth + 1));
             }

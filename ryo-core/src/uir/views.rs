@@ -1,5 +1,5 @@
 pub use super::wires::assign_or_decl_extra::AssignOrDeclView;
-pub use super::wires::call_extra::CallView;
+pub use super::wires::call_extra::{CallArgs, CallArgsIter, CallView};
 pub use super::wires::compound_assign_extra::CompoundAssignView;
 pub use super::wires::compound_field_assign_extra::CompoundFieldAssignView;
 pub use super::wires::field_assign_extra::FieldAssignView;
@@ -144,6 +144,9 @@ impl Uir {
         let InstData::ErrorConstruct { name, args } = inst.data else {
             unreachable!("ErrorConstruct must carry its name and argument range")
         };
+        if args == variant_extra::UNQUALIFIED_NAME_ARGS {
+            return (name, None, None, variant_extra::unqualified_name_view());
+        }
         let (family_root, family_member, view) =
             variant_extra::decode_error(&self.extra[args.as_range()]);
         (name, family_root, family_member, view)

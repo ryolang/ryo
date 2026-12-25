@@ -148,7 +148,12 @@ fn single_element_tuple_requires_comma() {
     let (ast, _) = lex_and_parse("x = (v)\n").unwrap();
     let init = decl_init(&ast);
     assert!(
-        matches!(ast.expr(init).kind, ExprKind::Ident(_)),
+        matches!(
+            ast.expr(init).kind,
+            ExprKind::ErrorConstruct(candidate)
+                if candidate.args.is_none()
+                    && candidate.recovery == CandidateRecovery::UnqualifiedName
+        ),
         "expected the bare inner expression, got {:?}",
         ast.expr(init).kind
     );
@@ -161,7 +166,12 @@ fn single_element_tuple_requires_comma() {
             let fields = ast.struct_field_inits(lit.fields);
             assert_eq!(fields.len(), 1);
             assert_eq!(pool.str(fields[0].0), "0");
-            assert!(matches!(ast.expr(fields[0].1).kind, ExprKind::Ident(_)));
+            assert!(matches!(
+                ast.expr(fields[0].1).kind,
+                ExprKind::ErrorConstruct(candidate)
+                    if candidate.args.is_none()
+                        && candidate.recovery == CandidateRecovery::UnqualifiedName
+            ));
         }
         other => panic!("expected StructLiteral, got {:?}", other),
     }
@@ -261,7 +271,13 @@ fn pos_field_borrow_target_parses() {
     let (ast, pool) = lex_and_parse("x = f(&t.0)\n").unwrap();
     let init = decl_init(&ast);
     let arg = match ast.expr(init).kind {
-        ExprKind::Call(_, args) => ast.expr_list(args)[0],
+        ExprKind::ErrorConstruct(candidate) => {
+            let args = candidate
+                .args
+                .and_then(|args| args.positional)
+                .expect("direct call arguments");
+            ast.expr_list(args)[0]
+        }
         other => panic!("expected Call, got {other:?}"),
     };
     let inner = match ast.expr(arg).kind {

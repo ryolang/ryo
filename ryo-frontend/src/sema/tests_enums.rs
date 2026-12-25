@@ -342,12 +342,9 @@ fn construct_of_failed_enum_recovers_quietly() {
 
 #[test]
 fn construct_of_undeclared_name_recovers_as_undefined_variable() {
-    // `Shape.Circle(5.0)` where Shape is not a declared enum: the
-    // parser promotes every uppercase-led `Name.variant(args)`, and
-    // sema restores the pre-M11 method-call lowering for the paren
-    // form. With no value named Shape to bind, sema's ordinary
-    // undefined-variable diagnostic is the accurate one — and the
-    // only one.
+    // `Shape.Circle(5.0)` where Shape is not a declared enum remains an
+    // unresolved candidate. With no value or nominal type named Shape,
+    // sema's ordinary undefined-variable diagnostic is the accurate one.
     let src = "fn main():\n\ts = Shape.Circle(5.0)\n";
     let (_t, diags, _p) = run_with_errors(src);
     assert_eq!(diags.len(), 1, "expected exactly one error: {diags:?}");
@@ -393,12 +390,97 @@ fn struct_name_in_variant_position_is_unknown_enum() {
 }
 
 #[test]
+fn qualified_unqualified_recovery_cannot_construct_or_resolve_a_value() {
+    let mut pool = InternPool::new();
+    let object = pool.intern_str("obj");
+    let member = pool.intern_str("field");
+    let main = pool.intern_str("main");
+    let mut builder = ryo_core::uir::UirBuilder::new();
+    let candidate = builder.enum_lit(
+        object,
+        member,
+        sp(),
+        sp(),
+        ryo_core::uir::UirVariantForm {
+            positional: true,
+            named_parens: false,
+            mixed_fields: false,
+            recovery: ryo_core::uir::UirCandidateRecovery::UnqualifiedName,
+        },
+        &[],
+        sp(),
+    );
+    let statement = builder.unary(InstTag::ExprStmt, candidate, sp());
+    builder.add_function(main, vec![], None, &[statement], sp());
+    let uir = builder.finish().with_layout_context(&pool);
+    let mut context = CompilationContext::with_pool(pool);
+    let mut sink = DiagSink::new();
+    analyze(
+        &uir,
+        &mut sink,
+        "",
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    assert!(sink.into_diags().is_empty());
+}
+
+#[test]
+fn rejected_lowercase_brace_does_not_emit_semantic_cascades() {
+    let src = "fn main():\n\tx = obj.field{value=missing()}\n";
+    let mut pool = InternPool::new();
+    let (ast, parse_diags) = crate::parse::parse_source(src, &mut pool).expect("parser recovery");
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
+    let mut context = CompilationContext::with_pool(pool);
+    analyze(
+        &uir,
+        &mut sink,
+        src,
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    let diags = sink.into_diags();
+    assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].code, DiagCode::ParseError);
+    assert!(!any_code(&diags, DiagCode::UndefinedVariable));
+    assert!(!any_code(&diags, DiagCode::UndefinedFunction));
+}
+
+#[test]
+fn rejected_declaration_does_not_publish_its_binding() {
+    let src = "fn main():\n\tx = obj.field{value=1}\n\tprint(x)\n";
+    let mut pool = InternPool::new();
+    let (ast, parse_diags) = crate::parse::parse_source(src, &mut pool).expect("parser recovery");
+    let mut sink = DiagSink::new();
+    for diag in parse_diags {
+        sink.emit(diag);
+    }
+    let uir = crate::astgen::generate(&ast, &mut pool, &mut sink);
+    let mut context = CompilationContext::with_pool(pool);
+    analyze(
+        &uir,
+        &mut sink,
+        src,
+        std::path::Path::new("<test>"),
+        &mut context,
+    );
+    let diags = sink.into_diags();
+    assert_eq!(diags.len(), 2, "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags[0].code, DiagCode::ParseError);
+    assert_eq!(diags[1].code, DiagCode::UndefinedVariable);
+    assert!(diags[1].message.contains("'x'"));
+}
+
+#[test]
 fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
-    // `color.red(5)` parses as a method call — the variant-construct
-    // rule only claims uppercase-led receivers — and `color` is an
-    // enum type, not a variable. The enum wording beats the misleading
-    // "undefined variable: 'color'" and points at the PascalCase
-    // constructor spelling. (A shadowing variable still wins.)
+    // `color.red(5)` treats a lowercase enum type as a method receiver.
+    // The enum wording beats the misleading "undefined variable: 'color'"
+    // and points at the PascalCase constructor spelling. A shadowing
+    // variable still wins.
     let src = "enum color:\n\tred(v: int)\n\nfn main():\n\tc = color.red(5)\n";
     let (_t, diags, _p) = run_with_errors(src);
     let diag = diags
@@ -414,6 +496,28 @@ fn lowercase_enum_construct_names_enum_and_points_at_constructor() {
         .notes
         .iter()
         .map(|n| n.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("'Color'") && help.contains("'Color.red(...)'"),
+        "got {:?}",
+        help
+    );
+    assert_eq!(diags.len(), 1, "exactly one error: {diags:?}");
+}
+
+#[test]
+fn parenthesized_lowercase_enum_receiver_preserves_recovery() {
+    let src = "enum color:\n\tred(v: int)\n\nfn main():\n\tc = (color).red(5)\n";
+    let (_t, diags, _p) = run_with_errors(src);
+    let diag = diags
+        .iter()
+        .find(|d| d.code == DiagCode::UnknownEnum)
+        .expect("UnknownEnum must fire");
+    let help = diag
+        .notes
+        .iter()
+        .map(|note| note.message.as_str())
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
