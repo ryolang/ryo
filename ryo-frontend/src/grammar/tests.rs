@@ -831,30 +831,37 @@ fn parse_slice_full() {
 
 #[test]
 fn index_on_field_access_does_not_enter_missing_parens_recovery() {
-    let (ast, pool) = lex_and_parse("fn main():\n\tx = obj.items[0]\n").unwrap();
-    let f = fn_def(&ast, only_stmt(&ast));
-    let value = assign_value(&ast, fn_body(&ast, f)[0]);
-    let ExprKind::Index { base, index } = ast.expr(value).kind else {
-        panic!(
-            "expected index on a field access, got {:?}",
-            ast.expr(value).kind
-        );
-    };
-    let ExprKind::FieldAccess { object, field } = ast.expr(base).kind else {
-        panic!(
-            "expected a field-access base, got {:?}",
-            ast.expr(base).kind
-        );
-    };
-    assert_eq!(pool.str(field.name), "items");
-    assert!(matches!(
-        ast.expr(object).kind,
-        ExprKind::Ident(name) if pool.str(name) == "obj"
-    ));
-    assert!(matches!(
-        ast.expr(index).kind,
-        ExprKind::Literal(Literal::Int(0))
-    ));
+    for (expression, expected_field) in [
+        ("obj.items[0]", "items"),
+        ("obj.field[0]", "field"),
+        ("(obj.field)[0]", "field"),
+    ] {
+        let src = format!("fn main():\n\tx = {expression}\n");
+        let (ast, pool) = lex_and_parse(&src).unwrap();
+        let f = fn_def(&ast, only_stmt(&ast));
+        let value = assign_value(&ast, fn_body(&ast, f)[0]);
+        let ExprKind::Index { base, index } = ast.expr(value).kind else {
+            panic!(
+                "expected index on a field access, got {:?}",
+                ast.expr(value).kind
+            );
+        };
+        let ExprKind::FieldAccess { object, field } = ast.expr(base).kind else {
+            panic!(
+                "expected a field-access base, got {:?}",
+                ast.expr(base).kind
+            );
+        };
+        assert_eq!(pool.str(field.name), expected_field);
+        assert!(matches!(
+            ast.expr(object).kind,
+            ExprKind::Ident(name) if pool.str(name) == "obj"
+        ));
+        assert!(matches!(
+            ast.expr(index).kind,
+            ExprKind::Literal(Literal::Int(0))
+        ));
+    }
 }
 
 #[test]
