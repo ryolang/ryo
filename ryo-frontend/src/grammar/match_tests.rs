@@ -35,8 +35,16 @@ fn as_variant(
             enum_name,
             variant,
             args,
+            ..
         } => (enum_name, variant, args),
         other => panic!("expected Variant pattern, got {other:?}"),
+    }
+}
+
+fn variant_recovery(ast: &Ast, pattern: PatternId) -> CandidateRecovery {
+    match ast.pattern(pattern).kind {
+        PatternKind::Variant { recovery, .. } => recovery,
+        other => panic!("expected a variant candidate, got {other:?}"),
     }
 }
 
@@ -360,8 +368,12 @@ fn match_nested_binds_parse() {
     assert_eq!(elems.len(), 2);
     for (elem, want) in elems.iter().zip(["a", "b"]) {
         match ast.pattern(*elem).kind {
-            PatternKind::Bind(ident) => assert_eq!(pool.str(ident.name), want),
-            other => panic!("expected Bind({want}), got {other:?}"),
+            PatternKind::Variant {
+                variant,
+                recovery: CandidateRecovery::UnqualifiedName,
+                ..
+            } => assert_eq!(pool.str(variant), want),
+            other => panic!("expected an unqualified name candidate ({want}), got {other:?}"),
         }
     }
     let fields = anon_fields(&ast, arms[1].pattern);
@@ -376,4 +388,64 @@ fn match_nested_binds_parse() {
 fn intern(pool: &InternPool, s: &str) -> StringId {
     pool.find_str(s)
         .unwrap_or_else(|| panic!("{s:?} should be interned"))
+}
+
+#[test]
+fn qualified_patterns_have_no_recovery() {
+    let (ast, _pool) = lex_and_parse("match value:\n\tOption.Some(v): v\n").unwrap();
+    let (_, arms) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(
+        variant_recovery(&ast, ast.match_arms(arms)[0].pattern),
+        CandidateRecovery::None
+    );
+}
+
+#[test]
+fn nested_unqualified_names_keep_binding_recovery() {
+    let (ast, _pool) = lex_and_parse("match value:\n\t(a, b): a\n").unwrap();
+    let (_, arms) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    let elements = positional_elems(&ast, ast.match_arms(arms)[0].pattern);
+    assert_eq!(elements.len(), 2);
+    for element in elements {
+        assert_eq!(
+            variant_recovery(&ast, element),
+            CandidateRecovery::UnqualifiedName
+        );
+    }
+}
+
+#[test]
+fn lowercase_whole_arm_keeps_diagnostic_and_recovery() {
+    let (_ok, ast, errs, _pool) =
+        lex_and_parse_recovering("match value:\n\tfoo: 1\n\t_: 0\n");
+    assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
+    assert!(errs[0].to_string().contains("`foo` is not a pattern"));
+    let (_, arms) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
+    assert_eq!(
+        variant_recovery(&ast, ast.match_arms(arms)[0].pattern),
+        CandidateRecovery::UnqualifiedName
+    );
+}
+
+#[test]
+fn lowercase_payload_patterns_keep_legacy_diagnostics() {
+    for (src, opener) in [
+        ("match value:\n\tcircle(x): 1\n\t_: 0\n", '('),
+        ("match value:\n\tcircle{radius=x}: 1\n\t_: 0\n", '{'),
+    ] {
+        let mut pool = InternPool::new();
+        let (ast, diags) = crate::parse::parse_source(src, &mut pool).unwrap();
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(
+            diags[0].message,
+            format!("found '{opener}' expected '.', or ':'")
+        );
+        assert_eq!(diags[0].span.start, src.find(opener).unwrap());
+        assert_eq!(diags[0].span.end, src.find(opener).unwrap() + 1);
+        let (_, arms) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
+        assert_eq!(
+            variant_recovery(&ast, ast.match_arms(arms)[0].pattern),
+            CandidateRecovery::RejectedSyntax
+        );
+    }
 }

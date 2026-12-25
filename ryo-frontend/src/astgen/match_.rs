@@ -609,6 +609,7 @@ fn lower_match_pattern(
             enum_name,
             variant,
             args,
+            ..
         } => {
             let (enum_name, variant) = (*enum_name, *variant);
             let args = args.map(|a| {
