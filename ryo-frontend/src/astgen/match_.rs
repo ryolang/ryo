@@ -206,7 +206,8 @@ fn resume_match_arm(
             }
             ast::MatchArmBody::Stmts(list) => {
                 if state.rejected || rejected {
-                    state.owned.push((pattern, OwnedBody::Stmts(Vec::new())));
+                    let placeholder = vec![b.unreachable(ast.pattern_span(arm.pattern))];
+                    state.owned.push((pattern, OwnedBody::Stmts(placeholder)));
                 } else {
                     state.pending_pattern = Some(pattern);
                     return MatchStep::Stmts(state, list);

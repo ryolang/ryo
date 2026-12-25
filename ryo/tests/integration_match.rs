@@ -1215,7 +1215,9 @@ fn rejected_lowercase_payload_preserves_single_parser_diagnostic() {
         "stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("undefined variable") && !stderr.contains("E0131"),
+        !stderr.contains("undefined variable")
+            && !stderr.contains("E0131")
+            && !stderr.contains("E0135"),
         "recovered arm must not add semantic diagnostics: {stderr}"
     );
 }
@@ -1234,7 +1236,9 @@ fn rejected_lowercase_payload_skips_statement_body_diagnostics() {
         "stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("undefined variable") && !stderr.contains("E0131"),
+        !stderr.contains("undefined variable")
+            && !stderr.contains("E0131")
+            && !stderr.contains("E0135"),
         "recovered arm must not add semantic diagnostics: {stderr}"
     );
 }
