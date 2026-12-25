@@ -281,12 +281,8 @@ where
             .map_with(|args, e: &mut Mx<'a, '_, I>| e.state().variant_pattern_args(false, &args));
 
         let args = choice((
-            paren_args.map_with(|args, e: &mut Mx<'a, '_, I>| {
-                (args, Token::LParen, e.span())
-            }),
-            brace_args.map_with(|args, e: &mut Mx<'a, '_, I>| {
-                (args, Token::LBrace, e.span())
-            }),
+            paren_args.map_with(|args, e: &mut Mx<'a, '_, I>| (args, Token::LParen, e.span())),
+            brace_args.map_with(|args, e: &mut Mx<'a, '_, I>| (args, Token::LBrace, e.span())),
         ))
         .or_not();
 

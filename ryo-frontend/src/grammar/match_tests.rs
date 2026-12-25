@@ -416,8 +416,7 @@ fn nested_unqualified_names_keep_binding_recovery() {
 
 #[test]
 fn lowercase_whole_arm_keeps_diagnostic_and_recovery() {
-    let (_ok, ast, errs, _pool) =
-        lex_and_parse_recovering("match value:\n\tfoo: 1\n\t_: 0\n");
+    let (_ok, ast, errs, _pool) = lex_and_parse_recovering("match value:\n\tfoo: 1\n\t_: 0\n");
     assert_eq!(errs.len(), 1, "unexpected diagnostics: {errs:?}");
     assert!(errs[0].to_string().contains("`foo` is not a pattern"));
     let (_, arms) = match_expr(&ast, expr_stmt(&ast, only_stmt(&ast)));
