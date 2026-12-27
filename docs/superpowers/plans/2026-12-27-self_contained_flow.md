@@ -244,8 +244,8 @@ fn inout_call_fixture() -> (Tir, InternPool) {
     let x = pool.intern_str("x");
     let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
     let one = b.int_const(1, int, Span::EMPTY);
-    let decl = var_decl(&mut b, x, true, int, one, Span::EMPTY);
-    let binding = b.var_decl_view(decl).id;
+    let decl = crate::tir::test_bindings::var_decl(&mut b, x, true, int, one, Span::EMPTY);
+    let binding = crate::tir::BindingId::from_index(0);
     let arg = b.var(binding, int, Span::EMPTY);
     let callee = pool.intern_str("callee");
     let call = b.call(
@@ -312,10 +312,12 @@ After the value-arena PR passes CI, CodeRabbit, and CodSpeed, merge it and creat
 
 ```bash
 gh pr merge --squash --delete-branch
-git worktree remove /Users/pepe/Developer/ryo/.worktrees/feat-i-286-self-contained-flow
+repo_root=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
+cd "$repo_root"
+git worktree remove .worktrees/feat-i-286-self-contained-flow
 git branch -D feat/i-286-self-contained-flow
 git fetch origin main
-git worktree add /Users/pepe/Developer/ryo/.worktrees/feat-i-286-availability -b feat/i-286-availability origin/main
+git worktree add .worktrees/feat-i-286-availability -b feat/i-286-availability origin/main
 ```
 
 ---
@@ -349,7 +351,7 @@ fn sum_fixture() -> (Flow, InternPool, TirRef, TirRef) {
     let sum = b.binary(TirTag::IAdd, int, one, two, Span::EMPTY);
     let other = b.int_const(4, int, Span::EMPTY);
     let ret = b.unary(TirTag::Return, int, other, Span::EMPTY);
-    let tir = b.finish(&[ret]);
+    let tir = b.finish(&[sum, ret]);
     let flow = Flow::build(&tir, &pool);
     (flow, pool, sum, other)
 }
@@ -405,7 +407,7 @@ fn renumbered_blocks_preserve_availability() {
     let (flow, pool) = branch_fixture();
     let renumbered = flow
         .transform()
-        .renumber_blocks(&[2, 0, 1])
+        .renumber_blocks(&[2, 0, 1, 3])
         .finish()
         .expect("block renumbering preserves executable identity");
     renumbered.require_available(&pool).unwrap();
@@ -444,7 +446,7 @@ Run:
 ```bash
 cargo test -p ryo-core flow::availability_tests -- --nocapture
 cargo test -p ryo-core flow::version_tests -- --nocapture
-cargo test -p ryo flow::tests -- --nocapture
+cargo test -p ryo-core flow::tests -- --nocapture
 CARGO_INCREMENTAL=0 cargo test --workspace
 ```
 
@@ -463,10 +465,12 @@ After the availability PR passes CI, CodeRabbit, and CodSpeed, merge it and crea
 
 ```bash
 gh pr merge --squash --delete-branch
-git worktree remove /Users/pepe/Developer/ryo/.worktrees/feat-i-286-availability
+repo_root=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
+cd "$repo_root"
+git worktree remove .worktrees/feat-i-286-availability
 git branch -D feat/i-286-availability
 git fetch origin main
-git worktree add /Users/pepe/Developer/ryo/.worktrees/feat-i-286-ownership -b feat/i-286-ownership origin/main
+git worktree add .worktrees/feat-i-286-ownership -b feat/i-286-ownership origin/main
 ```
 
 ---
@@ -559,10 +563,12 @@ After the ownership PR passes CI, CodeRabbit, and CodSpeed, merge it and create 
 
 ```bash
 gh pr merge --squash --delete-branch
-git worktree remove /Users/pepe/Developer/ryo/.worktrees/feat-i-286-ownership
+repo_root=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
+cd "$repo_root"
+git worktree remove .worktrees/feat-i-286-ownership
 git branch -D feat/i-286-ownership
 git fetch origin main
-git worktree add /Users/pepe/Developer/ryo/.worktrees/feat-i-286-codegen -b feat/i-286-codegen origin/main
+git worktree add .worktrees/feat-i-286-codegen -b feat/i-286-codegen origin/main
 ```
 
 ---
