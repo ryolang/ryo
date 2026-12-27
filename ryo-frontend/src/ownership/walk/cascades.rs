@@ -408,9 +408,13 @@ pub(crate) fn rebind_to_init(own: &mut Ownership, home: PlaceId, init: ValueId) 
     // `Moved` state is never resurrected), and value-identity for the
     // free targets derived from it. A place-less initializer
     // (error-shaped TIR) seats the shared untracked owner.
-    let owner = match own.inst_place[init.index()] {
-        Some(p) => Owner(p),
-        None => Owner(UNTRACKED_PLACE),
+    let owner = if init.is_param() {
+        own.underlying_owner(init)
+    } else {
+        match own.inst_place[init.index()] {
+            Some(p) => Owner(p),
+            None => Owner(UNTRACKED_PLACE),
+        }
     };
     // The untracked sentinel never enters the lattice (nothing owns
     // it; stamping it Valid would put it in the exit-time passes).

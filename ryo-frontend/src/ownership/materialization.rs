@@ -40,6 +40,9 @@ pub(crate) fn is_materialize_call(
     ids: &SynthCalleeIds,
     r: ValueId,
 ) -> bool {
+    if r.is_param() {
+        return false;
+    }
     if regions.inst(r).tag != TirTag::Call {
         return false;
     }
@@ -55,6 +58,9 @@ pub(crate) fn is_materialize_call(
 /// match is unambiguous. `as_bytes()` lowers to a `ToView`, not a
 /// call, so it never matches here.
 pub(crate) fn is_to_bytes_call(regions: &FlowRegions, ids: &SynthCalleeIds, r: ValueId) -> bool {
+    if r.is_param() {
+        return false;
+    }
     if regions.inst(r).tag != TirTag::Call {
         return false;
     }

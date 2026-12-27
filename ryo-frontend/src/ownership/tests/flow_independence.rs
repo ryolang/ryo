@@ -223,10 +223,22 @@ fn early_return_does_not_duplicate_enclosing_match_owner_cleanup() {
         .iter()
         .filter(|drop| drop.target == owner)
         .collect();
+    let early_return = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| tirs[0].inst(value).tag == TirTag::Return)
+        .expect("outer early return");
     assert_eq!(
         releases.len(),
+        2,
+        "the inner None path and outer early return each need exactly one release: {releases:?}"
+    );
+    assert_eq!(
+        releases
+            .iter()
+            .filter(|drop| { drop.position.anchor_inst() == Some(ValueId::from_tir(early_return)) })
+            .count(),
         1,
-        "the enclosing match owner must have only its existing arm-local release: {releases:?}"
+        "the outer early return must keep its arm-local release: {releases:?}"
     );
 }
 
@@ -349,4 +361,86 @@ fn diagnostics_match_without_tir() {
         "\tprint(s)\n",
         "\tprint(t)\n",
     ));
+}
+
+fn move_str_home_fixture(
+    assignment: bool,
+) -> (
+    Flow,
+    ryo_core::types::InternPool,
+    Tir,
+    ryo_core::flow::PlaceId,
+) {
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+    let mut pool = ryo_core::types::InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let param = TirParam::new(
+        ryo_core::tir::BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, assignment);
+    let first = builder.str_const(pool.intern_str("first heap value"), str_ty, Span::EMPTY);
+    let second = builder.str_const(pool.intern_str("second heap value"), str_ty, Span::EMPTY);
+    let (target, replacement, roots) = if assignment {
+        let decl = builder.var_decl(local, true, str_ty, first, Span::EMPTY);
+        let assign = builder.assign(local, str_ty, second, Span::EMPTY);
+        let replacement = builder.assign(local, str_ty, TirRef::param(0), Span::EMPTY);
+        (assign, replacement, vec![decl, assign])
+    } else {
+        let decl = builder.var_decl(local, false, str_ty, first, Span::EMPTY);
+        let replacement = builder.var_decl(local, false, str_ty, TirRef::param(0), Span::EMPTY);
+        (decl, replacement, vec![decl])
+    };
+    let tir = builder.finish(&roots);
+    let flow = Flow::build(&tir, &pool);
+    let home = flow.resolve(local).expect("local home");
+    let transformed = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect("move-str parameter replacement must be availability-valid");
+    (transformed, pool, tir, home)
+}
+
+fn assert_move_str_home_storage(assignment: bool) {
+    use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
+    let (flow, pool, tir, home) = move_str_home_fixture(assignment);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    let plan = CleanupPlan::resolve(&flow, &sidecar, &pool)
+        .expect("parameter-targeted local cleanup must resolve");
+    let releases: Vec<_> = sidecar
+        .drops
+        .iter()
+        .zip(&plan.releases)
+        .filter(|(drop, _)| drop.target == ValueId::param(0))
+        .map(|(_, storage)| *storage)
+        .collect();
+    assert!(!releases.is_empty(), "expected parameter-targeted cleanup");
+    assert!(
+        releases
+            .iter()
+            .all(|storage| *storage == ReleaseStorage::Binding(home)),
+        "parameter cleanup must use the new local home: {releases:?}"
+    );
+}
+
+#[test]
+fn move_str_parameter_declaration_resolves_to_local_home() {
+    assert_move_str_home_storage(false);
+}
+
+#[test]
+fn move_str_parameter_assignment_resolves_to_local_home() {
+    assert_move_str_home_storage(true);
 }

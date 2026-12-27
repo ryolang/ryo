@@ -1405,3 +1405,54 @@ fn loop_directly_in_match_arm_walks_owned_use_after_exit() {
         "the post-match read must observe the move after the in-arm loop: {diags:?}"
     );
 }
+
+#[test]
+fn nested_match_sibling_last_use_does_not_cover_return_cleanup() {
+    let src = "fn finish(read: bool):\n\tif read:\n\t\ts = int_to_str(1) + \" heap payload that needs cleanup\"\n\t\tmatch read:\n\t\t\ttrue:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\tfalse:\n\t\t\t\treturn\n\tprint(\"after\\n\")\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let value_name = pool.intern_str("s");
+    let value_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == value_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("heap initializer");
+    let matched = find_match(tir);
+    let early_return = tir
+        .match_view(matched)
+        .arm(1)
+        .body
+        .stmts()
+        .find(|&stmt| tir.inst(stmt).tag == ryo_core::tir::TirTag::ReturnVoid)
+        .expect("second-arm return");
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    let return_drops: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.target == value_init
+                && drop.position.anchor_inst() == Some(ValueId::from_tir(early_return))
+        })
+        .collect();
+    assert_eq!(
+        return_drops.len(),
+        1,
+        "the sibling last-use drop must not cover the return path: {return_drops:?}"
+    );
+}

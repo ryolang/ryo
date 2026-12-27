@@ -733,7 +733,7 @@ impl<'a> Walk<'a> {
     ) {
         let view = self.regions.var_decl_view(r);
         let init = view.initializer;
-        let init_ty = self.regions.inst(init).ty;
+        let init_ty = self.regions.ty(init);
         // The declaration's write fact names the binding's home place.
         let home = self.step_facts(r).write.expect("VarDecl writes").place;
         if needs_tracking(init_ty, self.pool) {
@@ -814,7 +814,7 @@ impl<'a> Walk<'a> {
             ryo_core::flow::Place::Param { index, .. } => Some(ValueId::param(*index as usize)),
             _ => None,
         };
-        let value_ty = self.regions.inst(view.value).ty;
+        let value_ty = self.regions.ty(view.value);
         if needs_tracking(value_ty, self.pool) {
             // Capture the old owner before consume_for_assignment /
             // rebind overwrite current_owner[name]. Only emit the Free
@@ -867,15 +867,16 @@ impl<'a> Walk<'a> {
                     // Var resolves to the dying owner and the rhs is a
                     // different owner.
                     let old_valid = matches!(own.states.get(&old_owner), Some(OwnerState::Valid));
-                    let value_inst = self.regions.inst(view.value);
-                    if old_valid
-                        && matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
-                        && let TirData::BinOp { lhs, rhs } = value_inst.data
-                        && matches!(self.regions.inst(lhs).data, TirData::Var(_))
-                        && own.underlying_owner(lhs) == old_owner
-                        && own.underlying_owner(rhs) != old_owner
-                    {
-                        sidecar.consumed_concat_lhs[r.index()] = Some(view.value);
+                    if old_valid && !view.value.is_param() {
+                        let value_inst = self.regions.inst(view.value);
+                        if matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
+                            && let TirData::BinOp { lhs, rhs } = value_inst.data
+                            && matches!(self.regions.inst(lhs).data, TirData::Var(_))
+                            && own.underlying_owner(lhs) == old_owner
+                            && own.underlying_owner(rhs) != old_owner
+                        {
+                            sidecar.consumed_concat_lhs[r.index()] = Some(view.value);
+                        }
                     }
                     // W0003 case-B support: reassignment mutates the
                     // binding's owner — a defensive-copy hazard on it.

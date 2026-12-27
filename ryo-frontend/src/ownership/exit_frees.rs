@@ -308,9 +308,19 @@ fn return_has_direct_covering_drop(
             && path.return_block.is_some_and(|return_block| {
                 drop_precedes_return(flow, fire_points, drop, return_block)
             });
+        let reaches_return = flow
+            .step_block_of(anchor)
+            .or_else(|| flow.term_block_of(anchor))
+            .is_some_and(|anchor_block| {
+                path.return_block.is_some_and(|return_block| {
+                    anchor_block == return_block
+                        || return_block_reachable(flow, anchor_block, return_block)
+                })
+            });
         drop.target == owner
             && (path.on_path.contains(&anchor) || match_payload_drop)
             && !path.ancestors.contains(&anchor)
+            && (match_payload_drop || reaches_return)
             && (anchor == return_stmt
                 || drop_fires_on_return_path(regions, flow, fire_points, path, return_stmt, drop))
     })

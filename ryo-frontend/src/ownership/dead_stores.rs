@@ -328,9 +328,11 @@ fn collect_stores(
             if inout {
                 continue;
             }
-            let tracked = needs_tracking(regions.inst(value).ty, pool);
+            let param_index = value.as_param_index().map(|index| index as usize);
+            let value_ty = regions.ty(value);
+            let tracked = needs_tracking(value_ty, pool);
             if tracked
-                && regions.inst(value).tag == TirTag::Var
+                && (param_index.is_some() || regions.inst(value).tag == TirTag::Var)
                 && flow
                     .step_of(value)
                     .is_some_and(|step| step.facts.read == Some(home))
@@ -338,7 +340,8 @@ fn collect_stores(
                 continue;
             }
             let owner = if tracked {
-                let loop_carried = regions.inst(value).tag == TirTag::Match
+                let loop_carried = param_index.is_none()
+                    && regions.inst(value).tag == TirTag::Match
                     && match flow.place(home) {
                         Place::Local { decl, .. } => nesting
                             .ancestors_innermost_first(r)
@@ -445,7 +448,7 @@ fn build_transfers(
             kill_home(home, by_home, transfer);
             let inout = matches!(flow.place(home), Place::Param { index, .. } if regions.params()[*index as usize].mode == ParamMode::Inout);
             let self_assignment = regions.inst(r).tag == TirTag::Assign
-                && needs_tracking(regions.inst(regions.assign_view(r).value).ty, pool)
+                && needs_tracking(regions.ty(regions.assign_view(r).value), pool)
                 && flow
                     .step_of(regions.assign_view(r).value)
                     .is_some_and(|value_step| value_step.facts.read == Some(home));

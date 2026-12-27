@@ -22,6 +22,9 @@ pub(crate) fn format_binding(name: Option<StringId>, pool: &InternPool) -> Strin
 /// E0020/E0021/E0022 messages. Returns `None` for fresh producers
 /// (StrConst, StrConcat, Call), where there's no source binding.
 pub(crate) fn consumed_binding_name(regions: &FlowRegions, r: ValueId) -> Option<StringId> {
+    if let Some(index) = r.as_param_index() {
+        return Some(regions.params()[index as usize].name);
+    }
     match regions.inst(r).data {
         TirData::Var(n) => Some(regions.binding_name(n)),
         _ => None,

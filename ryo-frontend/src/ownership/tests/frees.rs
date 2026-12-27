@@ -958,3 +958,49 @@ fn reassign_inside_if_still_frees_binding_at_last_use() {
         sc.drops
     );
 }
+
+#[test]
+fn destructured_payload_last_read_in_one_if_arm_frees_after_if() {
+    let src = "fn run(read: bool):\n\t(payload, _) = {text = int_to_str(7) + \" heap payload that needs cleanup\", count = 0}\n\tif read:\n\t\tprint(payload + \"\\n\")\n\tprint(\"after\\n\")\n\nfn main():\n\trun(false)\n\trun(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let destructure = (1..tir.instructions.len())
+        .map(|i| TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == TirTag::Destructure)
+        .expect("destructure instruction");
+    let if_inst = (1..tir.instructions.len())
+        .map(|i| TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == TirTag::IfStmt)
+        .expect("if instruction");
+    let flow = build_flow(tir, pool);
+    let tokens = flow.token_places(ValueId::from_tir(destructure));
+    assert_eq!(tokens.len(), 1, "one heap-backed field token: {tokens:?}");
+    let ryo_core::flow::Place::Token { inst: owner, .. } = flow.place(tokens[0]) else {
+        panic!("destructure binding must have a token place")
+    };
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    let drops: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| drop.target == *owner)
+        .collect();
+    assert_eq!(drops.len(), 1, "one payload release: {drops:?}");
+    assert!(
+        matches!(
+            drops[0].position,
+            ryo_core::flow::DropPosition::AfterStep { inst }
+                if inst == ValueId::from_tir(if_inst)
+        ),
+        "the binding exists on both arms, so its release must follow the if: {drops:?}"
+    );
+}

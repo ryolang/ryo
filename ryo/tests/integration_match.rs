@@ -1283,14 +1283,14 @@ fn conditional_continue_releases_live_payload_aot() {
     );
 }
 
-const FOLLOWING_MATCH_ASSIGNMENTS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn direct(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn wrapped(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\tdirect(0)\n\tdirect(1)\n\twrapped(0)\n\twrapped(1)\n";
+const FOLLOWING_MATCH_ASSIGNMENTS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn direct(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn wrapped(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn joined(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = \"prefix \" + (match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\tdirect(0)\n\tdirect(1)\n\twrapped(0)\n\twrapped(1)\n\tjoined(0)\n\tjoined(1)\n";
 
 #[test]
 fn following_match_assignments_cover_loop_break_jit() {
     assert_ryo_output(
         "following_match_assignments_break.ryo",
         FOLLOWING_MATCH_ASSIGNMENTS,
-        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\n",
     );
 }
 
@@ -1299,6 +1299,26 @@ fn following_match_assignments_cover_loop_break_aot() {
     assert_match_aot_output(
         "following_match_assignments_break_aot.ryo",
         FOLLOWING_MATCH_ASSIGNMENTS,
-        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\n",
+    );
+}
+
+const NESTED_MATCH_SIBLING_RETURN: &str = "fn finish(read: bool):\n\tif read:\n\t\ts = int_to_str(1) + \" heap payload that needs cleanup\"\n\t\tmatch read:\n\t\t\ttrue:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\tfalse:\n\t\t\t\treturn\n\tprint(\"after\\n\")\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+#[test]
+fn nested_match_sibling_last_use_preserves_return_cleanup_jit() {
+    assert_ryo_output(
+        "nested_match_sibling_return.ryo",
+        NESTED_MATCH_SIBLING_RETURN,
+        "after\n1 heap payload that needs cleanup\nafter\n",
+    );
+}
+
+#[test]
+fn nested_match_sibling_last_use_preserves_return_cleanup_aot() {
+    assert_match_aot_output(
+        "nested_match_sibling_return_aot.ryo",
+        NESTED_MATCH_SIBLING_RETURN,
+        "after\n1 heap payload that needs cleanup\nafter\n",
     );
 }

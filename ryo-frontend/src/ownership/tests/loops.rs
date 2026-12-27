@@ -1673,7 +1673,8 @@ fn break_releases_reassigned_inner_shadow_without_touching_outer() {
 fn following_match_assignments_cover_loop_break_storage() {
     let direct = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
     let wrapped = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
-    for (label, src) in [("direct", direct), ("wrapped", wrapped)] {
+    let concat = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = \"prefix \" + (match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    for (label, src) in [("direct", direct), ("wrapped", wrapped), ("concat", concat)] {
         let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
         assert!(
             diags

@@ -190,6 +190,9 @@ pub(crate) fn check_field_move_out(
     access: ValueId,
     span: Span,
 ) -> bool {
+    if access.is_param() {
+        return false;
+    }
     if regions.inst(access).tag != TirTag::FieldAccess
         || !needs_tracking(regions.inst(access).ty, pool)
     {

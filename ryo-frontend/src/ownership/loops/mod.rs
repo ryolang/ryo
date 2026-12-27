@@ -849,7 +849,10 @@ pub(crate) fn owner_binding_decl(
         }
     }
     for (owner_inst, places) in regions.flow().token_places_iter() {
-        if regions.inst(owner_inst).tag != TirTag::Match {
+        if !matches!(
+            regions.inst(owner_inst).tag,
+            TirTag::Match | TirTag::Destructure
+        ) {
             continue;
         }
         for &place in places {

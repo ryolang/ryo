@@ -403,6 +403,9 @@ impl Ownership {
     /// to the shared `UNTRACKED` owner — `NotTracked` in the lattice,
     /// exactly the old `Owner::Inst` fallback's behavior.
     pub(crate) fn underlying_owner(&self, r: ValueId) -> Owner {
+        if let Some(index) = r.as_param_index() {
+            return Owner(self.param_places[index as usize]);
+        }
         match self.inst_place[r.index()] {
             Some(p) => self.current_owner.get(&p).copied().unwrap_or(Owner(p)),
             None => Owner(UNTRACKED_PLACE),

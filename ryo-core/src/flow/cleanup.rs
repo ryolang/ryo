@@ -141,14 +141,16 @@ impl CleanupPlan {
             if matches!(points.resolve(drop.position), FireVerdict::Unresolved) {
                 return Err(format!("unresolved cleanup position {:?}", drop.position));
             }
-            let home = if let Some(index) = drop.target.as_param_index() {
-                flow.places
-                    .iter()
-                    .position(|p| matches!(p, super::Place::Param { index: n, .. } if *n == index))
-                    .map(|index| PlaceId(index as u32))
-            } else {
-                homes.get(&drop.target).copied()
-            };
+            let home = homes.get(&drop.target).copied().or_else(|| {
+                drop.target.as_param_index().and_then(|index| {
+                    flow.places
+                        .iter()
+                        .position(
+                            |p| matches!(p, super::Place::Param { index: n, .. } if *n == index),
+                        )
+                        .map(|index| PlaceId(index as u32))
+                })
+            });
             if let Some(binding) = drop.binding {
                 if home != Some(binding) {
                     return Err(format!(

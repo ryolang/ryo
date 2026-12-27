@@ -6,6 +6,7 @@
 
 use ryo_core::flow::{BlockId, Flow, Place, Terminator, ValueId, ValueTable};
 use ryo_core::tir::{BindingId, TirTag};
+use ryo_core::types::TypeId;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -91,6 +92,13 @@ impl<'a> FlowRegions<'a> {
 
     fn tag(&self, value: ValueId) -> TirTag {
         self.flow.values().inst(value).tag
+    }
+
+    pub(crate) fn ty(&self, value: ValueId) -> TypeId {
+        if let Some(index) = value.as_param_index() {
+            return self.params()[index as usize].ty;
+        }
+        self.inst(value).ty
     }
 
     fn is_construct(&self, value: ValueId) -> bool {
@@ -516,11 +524,10 @@ impl<'a> FlowRegions<'a> {
             let Some(parent) = self.flow.parent_of(current) else {
                 return false;
             };
-            match self.tag(parent) {
-                TirTag::Assign => return true,
-                TirTag::Call => current = parent,
-                _ => return false,
+            if self.tag(parent) == TirTag::Assign {
+                return true;
             }
+            current = parent;
         }
     }
 
