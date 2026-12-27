@@ -39,6 +39,30 @@ impl ValueId {
     }
 }
 
+impl From<ValueId> for TirRef {
+    fn from(value: ValueId) -> Self {
+        value.source()
+    }
+}
+
+impl From<&ValueId> for TirRef {
+    fn from(value: &ValueId) -> Self {
+        value.source()
+    }
+}
+
+impl PartialEq<TirRef> for ValueId {
+    fn eq(&self, other: &TirRef) -> bool {
+        self.source() == *other
+    }
+}
+
+impl PartialEq<ValueId> for TirRef {
+    fn eq(&self, other: &ValueId) -> bool {
+        *self == other.source()
+    }
+}
+
 impl ExtraValue for ValueId {
     fn from_extra(raw: u32) -> Self {
         Self::from_tir(TirRef::from_raw(raw))
@@ -149,5 +173,136 @@ impl ValueTable {
             _ => unreachable!("EnumLit must carry TirData::Extra"),
         };
         crate::tir::enum_lit_extra::decode(&self.extra[range.as_range()])
+    }
+
+    pub(super) fn get(&self, id: ValueId) -> Option<&TypedInst<ValueId>> {
+        (!id.is_param())
+            .then(|| self.instructions.get(id.index()))
+            .flatten()
+    }
+
+    fn extra_words(&self, range: crate::extra::ExtraRange) -> Result<&[u32], String> {
+        let range = range
+            .try_as_range()
+            .ok_or_else(|| "Flow value payload range overflows".to_string())?;
+        self.extra
+            .get(range)
+            .ok_or_else(|| "Flow value payload range is out of bounds".to_string())
+    }
+
+    fn wire_value(words: &[u32], index: usize) -> Result<ValueId, String> {
+        let raw = *words
+            .get(index)
+            .ok_or_else(|| "Flow value payload is truncated".to_string())?;
+        ValueId::try_from_extra(raw)
+            .ok_or_else(|| "Flow value payload contains a zero handle".into())
+    }
+
+    pub(super) fn extra_value_at(
+        &self,
+        range: crate::extra::ExtraRange,
+        index: usize,
+    ) -> Option<ValueId> {
+        let words = self.extra_words(range).ok()?;
+        Self::wire_value(words, index).ok()
+    }
+
+    pub(super) fn extra_binding_at(
+        &self,
+        range: crate::extra::ExtraRange,
+        index: usize,
+    ) -> Option<crate::tir::BindingId> {
+        let words = self.extra_words(range).ok()?;
+        let raw = *words.get(index)?;
+        Some(crate::tir::BindingId::from_index(raw as usize))
+    }
+
+    pub(super) fn walk_operands(
+        &self,
+        id: ValueId,
+        f: &mut impl FnMut(ValueId) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inst = self
+            .get(id)
+            .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
+        if matches!(
+            inst.tag,
+            crate::tir::TirTag::BoolAnd | crate::tir::TirTag::BoolOr
+        ) {
+            return Ok(());
+        }
+        match inst.data {
+            TirData::UnOp(value) => f(value)?,
+            TirData::BinOp { lhs, rhs } => {
+                f(lhs)?;
+                f(rhs)?;
+            }
+            TirData::Slice { base, start, end } => {
+                f(base)?;
+                if let Some(start) = start {
+                    f(start)?;
+                }
+                if let Some(end) = end {
+                    f(end)?;
+                }
+            }
+            TirData::FieldAccess { object, .. } => f(object)?,
+            TirData::Extra(range) => {
+                let words = self.extra_words(range)?;
+                match inst.tag {
+                    crate::tir::TirTag::Call => {
+                        let view = crate::tir::call_extra::try_decode_value::<ValueId>(words)
+                            .ok_or_else(|| format!("Flow call {id:?} has a malformed payload"))?;
+                        for arg in view.args {
+                            f(arg)?;
+                        }
+                    }
+                    crate::tir::TirTag::StructLit => {
+                        let count = *words
+                            .get(1)
+                            .ok_or_else(|| "Flow struct payload is truncated".to_string())?
+                            as usize;
+                        let end = 2usize
+                            .checked_add(count.checked_mul(2).ok_or_else(|| {
+                                "Flow struct payload length overflows".to_string()
+                            })?)
+                            .ok_or_else(|| "Flow struct payload length overflows".to_string())?;
+                        if words.len() != end {
+                            return Err("Flow struct payload has an invalid length".into());
+                        }
+                        for pair in words[2..].as_chunks::<2>().0 {
+                            f(Self::wire_value(pair, 1)?)?;
+                        }
+                    }
+                    crate::tir::TirTag::EnumLit => {
+                        let view = crate::tir::enum_lit_extra::try_decode::<ValueId>(words)
+                            .ok_or_else(|| format!("Flow enum {id:?} has a malformed payload"))?;
+                        for (_, value) in view.fields() {
+                            f(value)?;
+                        }
+                    }
+                    crate::tir::TirTag::VarDecl => f(Self::wire_value(words, 2)?)?,
+                    crate::tir::TirTag::Assign => f(Self::wire_value(words, 1)?)?,
+                    crate::tir::TirTag::CompoundAssign => f(Self::wire_value(words, 2)?)?,
+                    crate::tir::TirTag::FieldAssign => {
+                        f(Self::wire_value(words, 0)?)?;
+                        f(Self::wire_value(words, 1)?)?;
+                    }
+                    crate::tir::TirTag::CompoundFieldAssign => {
+                        f(Self::wire_value(words, 0)?)?;
+                        f(Self::wire_value(words, 2)?)?;
+                    }
+                    crate::tir::TirTag::Destructure => f(Self::wire_value(words, 0)?)?,
+                    _ => {}
+                }
+            }
+            TirData::None
+            | TirData::Int(_)
+            | TirData::Float(_)
+            | TirData::Str(_)
+            | TirData::Bool(_)
+            | TirData::Var(_) => {}
+        }
+        Ok(())
     }
 }

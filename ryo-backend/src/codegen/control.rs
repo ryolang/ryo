@@ -163,7 +163,7 @@ impl<M: Module> Codegen<M> {
             if let Some(first) = flow.block_steps(b).first()
                 && !flow.blocks[i].unreachable
                 && matches!(
-                    ctx.tir.inst(first.inst).tag,
+                    ctx.tir.inst(first.inst.source()).tag,
                     TirTag::BoolAnd | TirTag::BoolOr
                 )
             {
@@ -267,7 +267,7 @@ impl<M: Module> Codegen<M> {
                         arms.as_range().map(|j| BlockId(flow.extra[j])).collect();
                     for (k, &ab) in arm_blocks.iter().enumerate() {
                         prologue[ab.0 as usize] = BlockPrologue::MatchArm {
-                            match_inst: *match_inst,
+                            match_inst: match_inst.source(),
                             arm: k,
                         };
                     }
@@ -277,9 +277,9 @@ impl<M: Module> Codegen<M> {
                     // and the join handling must run before that
                     // prologue.
                     if let Some(j) = join {
-                        match_join[j.0 as usize] = Some(*match_inst);
+                        match_join[j.0 as usize] = Some(match_inst.source());
                     }
-                    switches.push((*match_inst, arm_blocks, *join));
+                    switches.push((match_inst.source(), arm_blocks, *join));
                 }
                 FlowTerm::WhileTest {
                     loop_inst,
@@ -288,10 +288,10 @@ impl<M: Module> Codegen<M> {
                     ..
                 } => {
                     prologue[body.0 as usize] = BlockPrologue::WhileBody {
-                        loop_inst: *loop_inst,
+                        loop_inst: loop_inst.source(),
                     };
                     prologue[exit.0 as usize] = BlockPrologue::WhileExit {
-                        loop_inst: *loop_inst,
+                        loop_inst: loop_inst.source(),
                     };
                 }
                 FlowTerm::ForTest {
@@ -301,10 +301,10 @@ impl<M: Module> Codegen<M> {
                     ..
                 } => {
                     prologue[body.0 as usize] = BlockPrologue::ForBody {
-                        loop_inst: *loop_inst,
+                        loop_inst: loop_inst.source(),
                     };
                     prologue[exit.0 as usize] = BlockPrologue::ForExit {
-                        loop_inst: *loop_inst,
+                        loop_inst: loop_inst.source(),
                     };
                 }
                 _ => {}
@@ -376,7 +376,7 @@ impl<M: Module> Codegen<M> {
             let Some(&last) = steps.last() else {
                 continue;
             };
-            let last_inst = ctx.tir.inst(last.inst);
+            let last_inst = ctx.tir.inst(last.inst.source());
             if last_inst.tag != TirTag::ExprStmt {
                 continue;
             }
@@ -416,7 +416,7 @@ impl<M: Module> Codegen<M> {
             .flow
             .block_steps(join)
             .iter()
-            .any(|s| is_statement_step(ctx.tir.inst(s.inst).tag))
+            .any(|s| is_statement_step(ctx.tir.inst(s.inst.source()).tag))
         {
             return false;
         }
@@ -636,8 +636,8 @@ impl<M: Module> Codegen<M> {
         let steps = flow.block_steps(b);
         let (emit_until, deferred_exprstmt) = Self::step_defer_plan(ctx, b, steps, &term);
         for step in &steps[..emit_until] {
-            Self::fire_before_step(builder, ctx, step.inst)?;
-            Self::emit_step(builder, ctx, step.inst)?;
+            Self::fire_before_step(builder, ctx, step.inst.source())?;
+            Self::emit_step(builder, ctx, step.inst.source())?;
         }
         let mut tail_terminated = false;
         if let Some(es) = deferred_exprstmt {
@@ -683,7 +683,7 @@ impl<M: Module> Codegen<M> {
     ) -> (usize, Option<TirRef>) {
         let last_stmt = steps
             .iter()
-            .rposition(|s| is_statement_step(ctx.tir.inst(s.inst).tag));
+            .rposition(|s| is_statement_step(ctx.tir.inst(s.inst.source()).tag));
         match term {
             FlowTerm::Return { .. } => (last_stmt.map_or(0, |i| i + 1), None),
             // A tail-candidate block (trailing self-call ExprStmt at
@@ -694,14 +694,14 @@ impl<M: Module> Codegen<M> {
             _ if ctx.tail_candidate[b.0 as usize] => {
                 let es_idx = steps.len() - 1;
                 debug_assert_eq!(
-                    ctx.tir.inst(steps[es_idx].inst).tag,
+                    ctx.tir.inst(steps[es_idx].inst.source()).tag,
                     TirTag::ExprStmt,
                     "tail-candidate block ends in an ExprStmt step"
                 );
                 let prev = steps[..es_idx]
                     .iter()
-                    .rposition(|s| is_statement_step(ctx.tir.inst(s.inst).tag));
-                (prev.map_or(0, |i| i + 1), Some(steps[es_idx].inst))
+                    .rposition(|s| is_statement_step(ctx.tir.inst(s.inst.source()).tag));
+                (prev.map_or(0, |i| i + 1), Some(steps[es_idx].inst.source()))
             }
             _ => (steps.len(), None),
         }
@@ -724,7 +724,7 @@ impl<M: Module> Codegen<M> {
             // consults must hold on every one. The undo-log mark is
             // taken after this kill (at the body prologue), so the
             // post-loop restore keeps these names dead.
-            Self::kill_loop_writes(ctx, Some(cond), view.body);
+            Self::kill_loop_writes(ctx, Some(cond.source()), view.body);
             // Back-edge rule for home provenance: a flag set
             // pre-loop says nothing about a value the body stored
             // on a later iteration.
@@ -1116,12 +1116,12 @@ impl<M: Module> Codegen<M> {
                         Ok(())
                     }
                     FlowTerm::For { loop_inst, header } => {
-                        Self::term_for(builder, ctx, loop_inst, header)
+                        Self::term_for(builder, ctx, loop_inst.source(), header)
                     }
                     FlowTerm::WhileTest {
                         cond, body, exit, ..
                     } => {
-                        let cond_val = Self::eval_inst(builder, ctx, cond)?;
+                        let cond_val = Self::eval_inst(builder, ctx, cond.source())?;
                         let bb = ctx.flow_blocks[body.0 as usize];
                         let eb = ctx.flow_blocks[exit.0 as usize];
                         builder.ins().brif(cond_val, bb, &[], eb, &[]);
@@ -1133,7 +1133,14 @@ impl<M: Module> Codegen<M> {
                         body,
                         exit,
                         ..
-                    } => Self::term_for_test(builder, ctx, loop_inst, end, body, exit),
+                    } => Self::term_for_test(
+                        builder,
+                        ctx,
+                        loop_inst.source(),
+                        end.source(),
+                        body,
+                        exit,
+                    ),
                     FlowTerm::Backedge { to, inc } => Self::term_backedge(builder, ctx, to, inc),
                     FlowTerm::Unreachable => {
                         // Dead continuation (after a return / diverging
@@ -1151,14 +1158,16 @@ impl<M: Module> Codegen<M> {
                 }
             }
             FlowTerm::Branch { cond, then_, else_ } => {
-                Self::term_branch(builder, ctx, b, cond, then_, else_)
+                Self::term_branch(builder, ctx, b, cond.source(), then_, else_)
             }
             FlowTerm::Goto { target } => Self::term_goto(builder, ctx, b, target),
-            FlowTerm::Switch { match_inst, .. } => Self::emit_switch(builder, ctx, match_inst),
-            FlowTerm::Call { call, .. } => Self::term_call(builder, ctx, b, call),
+            FlowTerm::Switch { match_inst, .. } => {
+                Self::emit_switch(builder, ctx, match_inst.source())
+            }
+            FlowTerm::Call { call, .. } => Self::term_call(builder, ctx, b, call.source()),
             FlowTerm::Break { target } => Self::term_break(builder, ctx, b, target),
             FlowTerm::Continue { target } => Self::term_continue(builder, ctx, b, target),
-            FlowTerm::Return { value } => Self::term_return(builder, ctx, b, value),
+            FlowTerm::Return { value } => Self::term_return(builder, ctx, b, value.source()),
             FlowTerm::ReturnVoid => Self::term_return_void(builder, ctx, b),
         }
     }
@@ -1200,7 +1209,7 @@ impl<M: Module> Codegen<M> {
         }
         if ctx.bool_join[target.0 as usize] {
             let join_inst = ctx.flow.block_steps(target)[0].inst;
-            let rhs = match ctx.tir.inst(join_inst).data {
+            let rhs = match ctx.tir.inst(join_inst.source()).data {
                 TirData::BinOp { rhs, .. } => rhs,
                 _ => unreachable!("BoolAnd/BoolOr must carry TirData::BinOp"),
             };
@@ -1270,7 +1279,7 @@ impl<M: Module> Codegen<M> {
         for (target, args) in [(then_, &mut then_args), (else_, &mut else_args)] {
             if ctx.bool_join[target.0 as usize] {
                 let join_inst = ctx.flow.block_steps(target)[0].inst;
-                let constant = match ctx.tir.inst(join_inst).tag {
+                let constant = match ctx.tir.inst(join_inst.source()).tag {
                     // `or`: the lhs-true edge merges constant 1.
                     TirTag::BoolOr => 1,
                     // `and`: the lhs-false edge merges constant 0.
@@ -1369,7 +1378,7 @@ impl<M: Module> Codegen<M> {
             };
             let counter = match ctx
                 .loop_records
-                .get(&loop_inst)
+                .get(&loop_inst.source())
                 .expect("for record created at the pre-header")
             {
                 LoopRecord::For(rec) => rec.counter,
@@ -1426,7 +1435,7 @@ impl<M: Module> Codegen<M> {
         if let FlowTerm::ForTest { loop_inst, .. } = ctx.flow.term(target) {
             let counter = match ctx
                 .loop_records
-                .get(loop_inst)
+                .get(&loop_inst.source())
                 .expect("for record created at the pre-header")
             {
                 LoopRecord::For(rec) => rec.counter,

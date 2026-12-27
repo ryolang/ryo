@@ -381,7 +381,7 @@ fn multiple_uses_verify_when_value_dominates_use() {
             lhs: sum_id,
             rhs: sum_id,
         })
-        .finish()
+        .finish(&pool)
         .expect("multiple uses are available");
     updated.require_available(&pool).unwrap();
 }
@@ -392,7 +392,7 @@ fn failed_join_keeps_previous_verified_body() {
     let error = flow
         .transform()
         .remove_join_argument(0)
-        .finish()
+        .finish(&pool)
         .expect_err("missing join argument");
     assert!(error.contains("join argument"));
     flow.require_available(&pool).unwrap();
@@ -408,7 +408,7 @@ fn renumbered_blocks_preserve_availability() {
     let renumbered = flow
         .transform()
         .renumber_blocks(&[2, 0, 1, 3])
-        .finish()
+        .finish(&pool)
         .expect("block renumbering preserves executable identity");
     renumbered.require_available(&pool).unwrap();
     flow.require_available(&pool).unwrap();
@@ -429,7 +429,7 @@ Expected: executable references still use `TirRef`, joins lack explicit argument
 
 - [ ] **Step 3: Convert executable handles and implement availability**
 
-Convert `Step.inst`, value-carrying terminators, place producers, drop targets, and mutation operands to `ValueId`. Retain `TirRef` only in provenance maps and source-validation APIs. Generalize required views over the handle rather than decoding through TIR.
+Convert `Step.inst`, value-carrying terminators, place producers, and mutation operands to `ValueId`. Retain `TirRef` only in provenance maps and source-validation APIs. Generalize required views over the handle rather than decoding through TIR. Convert `DropOp` targets with the ownership migration so cleanup construction and validation change at one boundary.
 
 Compute availability from block order and explicit join arguments. A value is available after production in its block and at dominated blocks. A join argument records `{ value: ValueId, source: BlockId }`; verification checks availability on that source edge and compatibility with the joined type. Do not use numeric block IDs as execution order.
 
@@ -437,7 +437,7 @@ Implement `Flow::require_available(&self, pool)` to validate every inline and wi
 
 - [ ] **Step 4: Implement verified transformations**
 
-`Flow::transform()` creates a new unverified builder from the current verified body. `finish()` runs `require_available` and returns a new immutable Flow only on success. A failed transformation returns the error and leaves `self` unchanged. `replace_value`, `remove_join_argument`, and `renumber_blocks` must also verify resulting facts rather than copying stale metadata.
+`Flow::transform()` creates a new unverified builder from the current verified body. `finish(&pool)` runs `require_available` and returns a new immutable Flow only on success. The pool is required because compatible join arguments can have distinct `TypeId`s. A failed transformation returns the error and leaves `self` unchanged. `replace_value`, `remove_join_argument`, and `renumber_blocks` must also verify resulting facts rather than copying stale metadata.
 
 - [ ] **Step 5: Run availability, transformation, and execution tests**
 

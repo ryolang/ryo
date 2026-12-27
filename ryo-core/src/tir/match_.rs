@@ -645,7 +645,8 @@ impl Tir {
     /// Decode a [`TirTag::Match`] payload (M12). Borrows `extra`;
     /// allocates nothing — arms decode on demand by index (see
     /// [`MatchView`]).
-    pub fn match_view(&self, r: TirRef) -> MatchView<'_> {
+    pub fn match_view(&self, r: impl Into<TirRef>) -> MatchView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Match));
         let range = match inst.data {

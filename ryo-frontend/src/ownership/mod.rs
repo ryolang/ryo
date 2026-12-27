@@ -141,7 +141,7 @@ impl Owner {
             | ryo_core::flow::Place::LoopVar {
                 loop_inst: decl, ..
             }
-            | ryo_core::flow::Place::View { producer: decl, .. } => *decl,
+            | ryo_core::flow::Place::View { producer: decl, .. } => decl.source(),
         }
     }
 
@@ -423,7 +423,8 @@ pub(crate) const UNTRACKED_PLACE: PlaceId = PlaceId(u32::MAX);
 /// place for `Var`/`FieldAccess` reads (the chain's root — Flow
 /// resolves it at build), the view place for slices/conversions, the
 /// temp place for producers. `None` for untracked instructions.
-pub(crate) fn flow_owner_place(flow: &Flow, r: TirRef) -> Option<PlaceId> {
+pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<TirRef>) -> Option<PlaceId> {
+    let r = r.into();
     if let Some(p) = flow.temp_of(r) {
         return Some(p);
     }

@@ -221,7 +221,7 @@ impl<'a> Walk<'a> {
         }) || flow
             .steps
             .iter()
-            .any(|step| pool.is_view(tir.inst(step.inst).ty));
+            .any(|step| pool.is_view(tir.inst(step.inst.source()).ty));
         let (is_root, stmt_of) = if has_views {
             // Statement roots: stepped insts that no stepped inst or
             // terminator payload consumes as an operand. Operand
@@ -231,7 +231,7 @@ impl<'a> Walk<'a> {
             let mut is_operand = vec![false; len];
             for b in flow.forward_order() {
                 for step in flow.block_steps(b) {
-                    tir.walk_operands(step.inst, &mut |_p, child, kind| {
+                    tir.walk_operands(step.inst.source(), &mut |_p, child, kind| {
                         if kind == ChildKind::Operand {
                             is_operand[child.index()] = true;
                         }
@@ -248,7 +248,7 @@ impl<'a> Walk<'a> {
             let mut is_root = vec![false; len];
             for b in flow.forward_order() {
                 for step in flow.block_steps(b) {
-                    is_root[step.inst.index()] = !is_operand[step.inst.index()];
+                    is_root[step.inst.source().index()] = !is_operand[step.inst.source().index()];
                 }
             }
             let mut stmt_of = vec![None; len];
@@ -292,13 +292,13 @@ fn compute_stmt_of(flow: &Flow, is_root: &[bool], stmt_of: &mut [Option<TirRef>]
         let mut resolved: Vec<Option<TirRef>> = vec![None; steps.len()];
         for i in (0..steps.len()).rev() {
             resolved[i] = next_root;
-            if is_root[steps[i].inst.index()] {
-                next_root = Some(steps[i].inst);
+            if is_root[steps[i].inst.source().index()] {
+                next_root = Some(steps[i].inst.source());
             }
         }
         let tail = trailing_stmt(flow, is_root, b);
         for (i, step) in steps.iter().enumerate() {
-            stmt_of[step.inst.index()] = resolved[i].or(tail);
+            stmt_of[step.inst.source().index()] = resolved[i].or(tail);
         }
     }
 }
@@ -312,11 +312,11 @@ fn compute_stmt_of(flow: &Flow, is_root: &[bool], stmt_of: &mut [Option<TirRef>]
 fn trailing_stmt(flow: &Flow, is_root: &[bool], b: BlockId) -> Option<TirRef> {
     match *flow.term(b) {
         Terminator::WhileTest { loop_inst, .. } | Terminator::ForTest { loop_inst, .. } => {
-            Some(loop_inst)
+            Some(loop_inst.source())
         }
         Terminator::Backedge { to, .. } => match *flow.term(to) {
             Terminator::WhileTest { loop_inst, .. } | Terminator::ForTest { loop_inst, .. } => {
-                Some(loop_inst)
+                Some(loop_inst.source())
             }
             _ => None,
         },
@@ -337,8 +337,8 @@ fn trailing_stmt(flow: &Flow, is_root: &[bool], b: BlockId) -> Option<TirRef> {
                     return Some(p);
                 }
                 for step in flow.block_steps(c) {
-                    if is_root[step.inst.index()] {
-                        return Some(step.inst);
+                    if is_root[step.inst.source().index()] {
+                        return Some(step.inst.source());
                     }
                 }
                 stack.extend(region_successors(flow, c));
@@ -505,7 +505,7 @@ impl<'a> Walk<'a> {
                 None => [Some(then_), Some(else_)],
             },
             Terminator::Switch { match_inst, .. } => [
-                analyze_match_switch(self, own, sink, sidecar, b, match_inst, epoch)?,
+                analyze_match_switch(self, own, sink, sidecar, b, match_inst.source(), epoch)?,
                 None,
             ],
             Terminator::While { .. } | Terminator::For { .. } => {
@@ -570,7 +570,7 @@ impl<'a> Walk<'a> {
         step: Step,
         dead: bool,
     ) {
-        let r = step.inst;
+        let r = step.inst.source();
         let inst = *self.tir.inst(r);
         match inst.tag {
             TirTag::VarDecl => self.analyze_var_decl(own, sink, sidecar, r, dead),
@@ -790,7 +790,7 @@ impl<'a> Walk<'a> {
         // declaring inst (a `Local`'s VarDecl, a param's virtual ref).
         let home = self.step_facts(r).write.expect("Assign writes").place;
         sidecar.assign_binding[r.index()] = match self.flow.place(home) {
-            ryo_core::flow::Place::Local { decl, .. } => Some(*decl),
+            ryo_core::flow::Place::Local { decl, .. } => Some(decl.source()),
             ryo_core::flow::Place::Param { index, .. } => Some(TirRef::param(*index as usize)),
             _ => None,
         };

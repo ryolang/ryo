@@ -176,12 +176,12 @@ impl<M: Module> Codegen<M> {
             return Vec::new();
         };
         let steps = ctx.flow.block_steps(block);
-        let Some(call_pos) = steps.iter().position(|s| s.inst == call_ref) else {
+        let Some(call_pos) = steps.iter().position(|s| s.inst.source() == call_ref) else {
             return Vec::new();
         };
         if let Some(stmt) = steps[call_pos..]
             .iter()
-            .find(|s| super::is_statement_step(ctx.tir.inst(s.inst).tag))
+            .find(|s| super::is_statement_step(ctx.tir.inst(s.inst.source()).tag))
         {
             scope.extend(ctx.fire_after_stmt[stmt.inst.index()].iter().copied());
         }
@@ -212,7 +212,7 @@ impl<M: Module> Codegen<M> {
                         None => true,
                         Some(_) => steps
                             .iter()
-                            .position(|s| s.inst == anchor)
+                            .position(|s| s.inst.source() == anchor)
                             .is_none_or(|ap| ap >= call_pos),
                     },
                 }
@@ -286,11 +286,11 @@ impl<M: Module> Codegen<M> {
         let steps = ctx.flow.block_steps(block);
         let call_pos = steps
             .iter()
-            .position(|s| s.inst == call_ref)
+            .position(|s| s.inst.source() == call_ref)
             .expect("call step is in its block");
         if let Some(stmt) = steps[call_pos..]
             .iter()
-            .find(|s| super::is_statement_step(ctx.tir.inst(s.inst).tag))
+            .find(|s| super::is_statement_step(ctx.tir.inst(s.inst.source()).tag))
         {
             let indices = ctx.fire_after_stmt[stmt.inst.index()].clone();
             Self::fire_bucket(builder, ctx, &indices)?;

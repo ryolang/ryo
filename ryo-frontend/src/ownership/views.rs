@@ -519,7 +519,14 @@ impl LivenessWalk {
         reads: &mut HashMap<TirRef, TirRef>,
     ) -> [Option<BlockId>; 2] {
         for step in flow.block_steps(b) {
-            liveness_step(tir, flow, pool, step.inst, &mut self.bindings, reads);
+            liveness_step(
+                tir,
+                flow,
+                pool,
+                step.inst.source(),
+                &mut self.bindings,
+                reads,
+            );
         }
         match *flow.term(b) {
             Terminator::Goto { target } => [Some(target), None],
@@ -531,7 +538,7 @@ impl LivenessWalk {
                 None => [Some(then_), Some(else_)],
             },
             Terminator::Switch { match_inst, .. } => [
-                liveness_match(self, tir, flow, pool, b, match_inst, epoch, reads),
+                liveness_match(self, tir, flow, pool, b, match_inst.source(), epoch, reads),
                 None,
             ],
             Terminator::While { .. } | Terminator::For { .. } => {

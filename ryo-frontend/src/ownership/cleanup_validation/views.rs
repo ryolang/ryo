@@ -88,7 +88,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
                 block: b,
                 ordinal: ord,
             },
-            *producer,
+            producer.source(),
         ));
     }
     for (root, evs) in &by_group {

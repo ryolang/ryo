@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
-    BlockId, Flow, FlowBlock, InstMeta, Place, PlaceId, PlaceWrite, Step, StepFacts, Terminator,
-    WriteKind,
+    BlockId, Flow, FlowBlock, InstMeta, Join, JoinArg, Place, PlaceId, PlaceWrite, Step, StepFacts,
+    Terminator, ValueId, WriteKind,
 };
 use crate::extra::ExtraRange;
 use crate::spine::ChainSpine;
@@ -24,13 +24,15 @@ pub(super) struct FlowBuilder<'a> {
     pool: &'a InternPool,
     blocks: Vec<FlowBlock>,
     /// Under construction; `None` until the block is terminated.
-    terms: Vec<Option<Terminator>>,
+    terms: Vec<Option<Terminator<TirRef>>>,
+    joins: Vec<Join>,
+    join_args: Vec<JoinArg>,
     /// Whether a block has a predecessor edge (set when terminators
     /// are wired). Dead continuations created after a terminator have
     /// none — `close_region` gives them `Unreachable`, not a join edge.
     has_pred: Vec<bool>,
     steps: Vec<Step>,
-    places: Vec<Place>,
+    places: Vec<Place<TirRef>>,
     binding_places: Vec<Option<PlaceId>>,
     /// Dense declaration and structural-activity state for each binding.
     binding_scopes: Vec<BindingScopeState>,
@@ -84,6 +86,8 @@ pub(super) fn build_flow(tir: &Tir, pool: &InternPool) -> Result<Flow, String> {
         pool,
         blocks: Vec::new(),
         terms: Vec::new(),
+        joins: Vec::new(),
+        join_args: Vec::new(),
         has_pred: Vec::new(),
         // Steps and places never exceed the instruction count (each
         // instruction is stepped or registered at most once) — reserve
@@ -177,7 +181,7 @@ impl FlowBuilder<'_> {
     /// Terminate `b`. `payload` is the structural TIR instruction the
     /// terminator implements (IfStmt/WhileLoop/Return/…), when one
     /// exists — it is stamped with the block for coverage queries.
-    fn set_term(&mut self, b: BlockId, t: Terminator, payload: Option<TirRef>) {
+    fn set_term(&mut self, b: BlockId, t: Terminator<TirRef>, payload: Option<TirRef>) {
         if self.terminated(b) {
             // Error-shaped bodies can place a second terminator where
             // one already stands (e.g. an unreachable sentinel plus a
@@ -215,13 +219,16 @@ impl FlowBuilder<'_> {
     /// to `target`; a dead continuation (no predecessors — e.g. the
     /// unreachable block created after a diverging call) gets
     /// `Unreachable` so no spurious edge reaches the join.
-    fn close_region(&mut self, b: BlockId, target: BlockId) {
-        if !self.terminated(b) {
-            if self.has_pred[b.0 as usize] {
-                self.set_term(b, Terminator::Goto { target }, None);
-            } else {
-                self.set_term(b, Terminator::Unreachable, None);
-            }
+    fn close_region(&mut self, b: BlockId, target: BlockId) -> bool {
+        if self.terminated(b) {
+            return false;
+        }
+        if self.has_pred[b.0 as usize] {
+            self.set_term(b, Terminator::Goto { target }, None);
+            true
+        } else {
+            self.set_term(b, Terminator::Unreachable, None);
+            false
         }
     }
 
@@ -250,7 +257,10 @@ impl FlowBuilder<'_> {
         self.inst_meta[inst.index()].step = Some(self.steps.len() as u32);
         self.inst_meta[inst.index()].block = Some(b.0);
         self.stamp_order(inst);
-        self.steps.push(Step { inst, facts });
+        self.steps.push(Step {
+            inst: ValueId::from_tir(inst),
+            facts,
+        });
         let blk = &mut self.blocks[b.0 as usize];
         if blk.steps_len == 0 {
             blk.steps_start = self.steps.len() as u32 - 1;
@@ -258,13 +268,13 @@ impl FlowBuilder<'_> {
         blk.steps_len += 1;
     }
 
-    fn push_place(&mut self, p: Place) -> PlaceId {
+    fn push_place(&mut self, p: Place<TirRef>) -> PlaceId {
         let id = PlaceId(self.places.len() as u32);
         self.places.push(p);
         id
     }
 
-    fn push_binding_place(&mut self, binding: BindingId, place: Place) -> PlaceId {
+    fn push_binding_place(&mut self, binding: BindingId, place: Place<TirRef>) -> PlaceId {
         let id = self.push_place(place);
         match self.binding_places.get_mut(binding.index()) {
             Some(slot @ None) => *slot = Some(id),
@@ -638,6 +648,7 @@ impl FlowBuilder<'_> {
                     _ => unreachable!("BoolAnd/BoolOr must carry TirData::BinOp"),
                 };
                 self.emit_expr_d(lhs, depth + 1);
+                let source = self.cur;
                 let rhs_block = self.new_block(false);
                 let join = self.new_block(false);
                 let (then_, else_) = if is_and {
@@ -646,7 +657,7 @@ impl FlowBuilder<'_> {
                     (join, rhs_block)
                 };
                 self.set_term(
-                    self.cur,
+                    source,
                     Terminator::Branch {
                         cond: lhs,
                         then_,
@@ -656,7 +667,23 @@ impl FlowBuilder<'_> {
                 );
                 self.cur = rhs_block;
                 self.emit_expr_d(rhs, depth + 1);
-                self.close_region(self.cur, join);
+                let rhs_source = self.cur;
+                let args_start = self.join_args.len() as u32;
+                self.join_args.push(JoinArg {
+                    value: ValueId::from_tir(lhs),
+                    source,
+                });
+                if self.close_region(rhs_source, join) {
+                    self.join_args.push(JoinArg {
+                        value: ValueId::from_tir(rhs),
+                        source: rhs_source,
+                    });
+                }
+                self.joins.push(Join {
+                    result: ValueId::from_tir(r),
+                    target: join,
+                    args: args_start..self.join_args.len() as u32,
+                });
                 self.cur = join;
                 self.push_step(r, StepFacts::default());
             }
@@ -708,6 +735,9 @@ impl FlowBuilder<'_> {
             },
             AfterBoolRhs {
                 expr: TirRef,
+                lhs: TirRef,
+                rhs: TirRef,
+                source: BlockId,
                 join: BlockId,
             },
             AfterNeverArgs(TirRef),
@@ -810,6 +840,7 @@ impl FlowBuilder<'_> {
                     rhs,
                     is_and,
                 } => {
+                    let source = self.cur;
                     let rhs_block = self.new_block(false);
                     let join = self.new_block(false);
                     let (then_, else_) = if is_and {
@@ -818,7 +849,7 @@ impl FlowBuilder<'_> {
                         (join, rhs_block)
                     };
                     self.set_term(
-                        self.cur,
+                        source,
                         Terminator::Branch {
                             cond: lhs,
                             then_,
@@ -827,11 +858,39 @@ impl FlowBuilder<'_> {
                         None,
                     );
                     self.cur = rhs_block;
-                    tasks.push(Task::AfterBoolRhs { expr, join });
+                    tasks.push(Task::AfterBoolRhs {
+                        expr,
+                        lhs,
+                        rhs,
+                        source,
+                        join,
+                    });
                     tasks.push(Task::Enter(rhs));
                 }
-                Task::AfterBoolRhs { expr, join } => {
-                    self.close_region(self.cur, join);
+                Task::AfterBoolRhs {
+                    expr,
+                    lhs,
+                    rhs,
+                    source,
+                    join,
+                } => {
+                    let rhs_source = self.cur;
+                    let args_start = self.join_args.len() as u32;
+                    self.join_args.push(JoinArg {
+                        value: ValueId::from_tir(lhs),
+                        source,
+                    });
+                    if self.close_region(rhs_source, join) {
+                        self.join_args.push(JoinArg {
+                            value: ValueId::from_tir(rhs),
+                            source: rhs_source,
+                        });
+                    }
+                    self.joins.push(Join {
+                        result: ValueId::from_tir(expr),
+                        target: join,
+                        args: args_start..self.join_args.len() as u32,
+                    });
                     self.cur = join;
                     self.push_step(expr, StepFacts::default());
                 }
@@ -1257,7 +1316,8 @@ impl FlowBuilder<'_> {
             Some(stmt),
         );
 
-        if !self.pool.is_never(match_ty) && match_ty != self.pool.void() {
+        let produces_value = !self.pool.is_never(match_ty) && match_ty != self.pool.void();
+        if produces_value {
             let place = self.push_place(Place::MatchResult {
                 match_inst: stmt,
                 ty: match_ty,
@@ -1267,6 +1327,7 @@ impl FlowBuilder<'_> {
 
         let token_places = self.token_places_of(stmt).to_vec();
         let mut token_iter = token_places.iter().copied();
+        let mut value_args = Vec::new();
         for (i, arm) in view.arms().enumerate() {
             self.cur = arm_blocks[i];
             self.push_scope();
@@ -1290,7 +1351,18 @@ impl FlowBuilder<'_> {
                 }
             }
             match join {
-                Some(join) => self.close_region(self.cur, join),
+                Some(join) => {
+                    let source = self.cur;
+                    if self.close_region(source, join)
+                        && produces_value
+                        && let MatchBodyView::Expr(value) = arm.body
+                    {
+                        value_args.push(JoinArg {
+                            value: ValueId::from_tir(value),
+                            source,
+                        });
+                    }
+                }
                 None => {
                     // The arm itself must have terminated; close any
                     // dead continuation its divergence created.
@@ -1311,6 +1383,15 @@ impl FlowBuilder<'_> {
         }
         debug_assert!(token_iter.next().is_none(), "unused by-move tokens");
 
+        if produces_value && let Some(target) = join {
+            let args_start = self.join_args.len() as u32;
+            self.join_args.extend(value_args);
+            self.joins.push(Join {
+                result: ValueId::from_tir(stmt),
+                target,
+                args: args_start..self.join_args.len() as u32,
+            });
+        }
         match join {
             Some(join) => self.cur = join,
             None => {
@@ -1417,18 +1498,26 @@ impl FlowBuilder<'_> {
                 source_body: self.tir.identity(),
                 source_stamp: self.tir.representation_stamp(),
                 content_stamp: 0,
+                source_execution_stamp: 0,
                 layout_context: self.pool.identity(),
                 entry,
                 implicit_fallthrough,
+                forward_order: (0..self.blocks.len() as u32).map(BlockId).collect(),
                 blocks: self.blocks,
                 steps: self.steps,
                 terms: self
                     .terms
                     .into_iter()
-                    .map(|t| t.expect("validated above"))
+                    .map(|t| t.expect("validated above").map_refs(ValueId::from_tir))
                     .collect(),
+                joins: self.joins,
+                join_args: self.join_args,
                 values: super::ValueTable::from_tir(self.tir),
-                places: self.places,
+                places: self
+                    .places
+                    .into_iter()
+                    .map(|place| place.map_refs(ValueId::from_tir))
+                    .collect(),
                 binding_places: self.binding_places,
                 extra: self.extra,
                 succs: one_empty_range(),
@@ -1444,6 +1533,7 @@ impl FlowBuilder<'_> {
                 place_write_list,
             };
             flow.content_stamp = flow.representation_stamp();
+            flow.source_execution_stamp = flow.content_stamp;
             flow.validate(self.tir, self.pool);
             return flow;
         }
@@ -1557,18 +1647,26 @@ impl FlowBuilder<'_> {
             source_body: self.tir.identity(),
             source_stamp: self.tir.representation_stamp(),
             content_stamp: 0,
+            source_execution_stamp: 0,
             layout_context: self.pool.identity(),
             entry,
             implicit_fallthrough,
+            forward_order: (0..self.blocks.len() as u32).map(BlockId).collect(),
             blocks: self.blocks,
             steps: self.steps,
             terms: self
                 .terms
                 .into_iter()
-                .map(|t| t.expect("validated above"))
+                .map(|t| t.expect("validated above").map_refs(ValueId::from_tir))
                 .collect(),
+            joins: self.joins,
+            join_args: self.join_args,
             values: super::ValueTable::from_tir(self.tir),
-            places: self.places,
+            places: self
+                .places
+                .into_iter()
+                .map(|place| place.map_refs(ValueId::from_tir))
+                .collect(),
             binding_places: self.binding_places,
             extra: self.extra,
             succs,
@@ -1587,6 +1685,7 @@ impl FlowBuilder<'_> {
             refine_implicit_fallthrough(&mut flow, self.tir);
         }
         flow.content_stamp = flow.representation_stamp();
+        flow.source_execution_stamp = flow.content_stamp;
         flow.validate(self.tir, self.pool);
         flow
     }
@@ -1613,7 +1712,7 @@ fn refine_implicit_fallthrough(flow: &mut Flow, tir: &Tir) {
                 flow.term(block),
                 Terminator::WhileTest { cond, exit, .. }
                     if *exit == successor && matches!(
-                        tir.inst(*cond),
+                        tir.inst(cond.source()),
                         crate::tir::TypedInst {
                             tag: TirTag::BoolConst,
                             data: crate::tir::TirData::Bool(true),
@@ -1633,7 +1732,7 @@ fn refine_implicit_fallthrough(flow: &mut Flow, tir: &Tir) {
 
 /// The successor-edge targets of a terminator (a diverging call's
 /// continuation is deliberately excluded — control never reaches it).
-fn term_targets(t: &Terminator) -> Vec<BlockId> {
+fn term_targets<R>(t: &Terminator<R>) -> Vec<BlockId> {
     match *t {
         Terminator::Goto { target } => vec![target],
         Terminator::Branch { then_, else_, .. } => vec![then_, else_],

@@ -271,18 +271,18 @@ fn collect_stores(
                         (
                             tir.binding_name(binding.id),
                             tir.span(match_inst),
-                            match_inst,
+                            match_inst.source(),
                             home,
                         ),
                         Some(arm_block),
-                        Some((match_inst, arm_index)),
+                        Some((match_inst.source(), arm_index)),
                     );
                 }
             }
         }
 
         for step in flow.block_steps(block) {
-            let r = step.inst;
+            let r = step.inst.source();
             if tir.inst(r).tag == TirTag::Destructure {
                 let view = tir.destructure_view(r);
                 let token_places = flow.token_places(r);
@@ -395,7 +395,7 @@ fn build_transfers(
     for block in flow.forward_order() {
         let transfer = &mut transfers[block.0 as usize];
         for step in flow.block_steps(block) {
-            let r = step.inst;
+            let r = step.inst.source();
             if let Some(home) = step.facts.read {
                 kill_home(home, by_home, transfer);
                 if let Some(loop_inst) = condition_loops[block.0 as usize] {
@@ -465,7 +465,12 @@ fn index_generations(tir: &Tir, stores: &[StoreGeneration]) -> Vec<Vec<(PlaceId,
     table
 }
 
-fn generation_at(generations: &[Vec<(PlaceId, u32)>], inst: TirRef, home: PlaceId) -> Option<u32> {
+fn generation_at(
+    generations: &[Vec<(PlaceId, u32)>],
+    inst: impl Into<TirRef>,
+    home: PlaceId,
+) -> Option<u32> {
+    let inst = inst.into();
     generations[inst.index()]
         .iter()
         .find_map(|(candidate, id)| (*candidate == home).then_some(*id))
@@ -635,7 +640,7 @@ fn stores_with_later_reads(
         READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
             if let Some(home) = step.facts.read {
-                let order = flow.order_of(step.inst).unwrap_or(0);
+                let order = flow.order_of(step.inst.source()).unwrap_or(0);
                 let last = &mut last_read_orders[home.0 as usize];
                 *last = (*last).max(order);
                 if let Some(replacement) = replacements.get_mut(&home) {

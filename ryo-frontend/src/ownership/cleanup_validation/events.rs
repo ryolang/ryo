@@ -94,7 +94,7 @@ fn scrutinee_owner_ref(flow: &Flow, place: PlaceId) -> TirRef {
         | Place::LoopVar {
             loop_inst: decl, ..
         }
-        | Place::View { producer: decl, .. } => *decl,
+        | Place::View { producer: decl, .. } => decl.source(),
     }
 }
 

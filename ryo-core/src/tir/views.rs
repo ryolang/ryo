@@ -21,7 +21,8 @@ use super::{
 pub type EnumLitView<'a> = crate::extra::enum_lit_extra::EnumLitView<'a, TirRef>;
 
 impl Tir {
-    pub fn try_call_view(&self, r: TirRef) -> Option<CallView<'_>> {
+    pub fn try_call_view(&self, r: impl Into<TirRef>) -> Option<CallView<'_>> {
+        let r = r.into();
         let inst = self.instructions.get(r.index())?;
         if inst.tag != TirTag::Call {
             return None;
@@ -33,7 +34,8 @@ impl Tir {
         call_extra::try_decode(self.extra.get(range.try_as_range()?)?)
     }
 
-    pub fn call_view(&self, r: TirRef) -> CallView<'_> {
+    pub fn call_view(&self, r: impl Into<TirRef>) -> CallView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Call));
         let range = match inst.data {
@@ -43,7 +45,8 @@ impl Tir {
         call_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn var_decl_view(&self, r: TirRef) -> VarDeclView {
+    pub fn var_decl_view(&self, r: impl Into<TirRef>) -> VarDeclView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::VarDecl));
         let range = match inst.data {
@@ -53,7 +56,8 @@ impl Tir {
         var_decl_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn assign_view(&self, r: TirRef) -> AssignView {
+    pub fn assign_view(&self, r: impl Into<TirRef>) -> AssignView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Assign));
         let range = match inst.data {
@@ -63,7 +67,8 @@ impl Tir {
         assign_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn compound_assign_view(&self, r: TirRef) -> CompoundAssignView {
+    pub fn compound_assign_view(&self, r: impl Into<TirRef>) -> CompoundAssignView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::CompoundAssign));
         let range = match inst.data {
@@ -73,7 +78,8 @@ impl Tir {
         compound_assign_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn field_assign_view(&self, r: TirRef) -> FieldAssignView {
+    pub fn field_assign_view(&self, r: impl Into<TirRef>) -> FieldAssignView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::FieldAssign));
         let range = match inst.data {
@@ -83,7 +89,8 @@ impl Tir {
         field_assign_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn compound_field_assign_view(&self, r: TirRef) -> CompoundFieldAssignView {
+    pub fn compound_field_assign_view(&self, r: impl Into<TirRef>) -> CompoundFieldAssignView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::CompoundFieldAssign));
         let range = match inst.data {
@@ -94,7 +101,8 @@ impl Tir {
     }
 
     /// Borrow the branch statement lists in an `IfStmt` without collecting them.
-    pub fn if_stmt_view(&self, r: TirRef) -> TirIfStmtView<'_> {
+    pub fn if_stmt_view(&self, r: impl Into<TirRef>) -> TirIfStmtView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::IfStmt));
         let range = match inst.data {
@@ -104,7 +112,8 @@ impl Tir {
         if_stmt_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn while_loop_view(&self, r: TirRef) -> WhileLoopView<'_> {
+    pub fn while_loop_view(&self, r: impl Into<TirRef>) -> WhileLoopView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::WhileLoop));
         let range = match inst.data {
@@ -115,7 +124,8 @@ impl Tir {
     }
 
     /// Borrow the statement refs in a `WhileLoop` body from the extra arena.
-    pub fn while_loop_body_view(&self, r: TirRef) -> ExtraList<'_, TirRef> {
+    pub fn while_loop_body_view(&self, r: impl Into<TirRef>) -> ExtraList<'_, TirRef> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::WhileLoop));
         let range = match inst.data {
@@ -125,7 +135,8 @@ impl Tir {
         while_loop_extra::decode(&self.extra[range.as_range()]).body
     }
 
-    pub fn for_range_view(&self, r: TirRef) -> ForRangeView<'_> {
+    pub fn for_range_view(&self, r: impl Into<TirRef>) -> ForRangeView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::ForRange));
         let range = match inst.data {
@@ -136,7 +147,8 @@ impl Tir {
     }
 
     /// Borrow the statement refs in a `ForRange` body from the extra arena.
-    pub fn for_range_body_view(&self, r: TirRef) -> ExtraList<'_, TirRef> {
+    pub fn for_range_body_view(&self, r: impl Into<TirRef>) -> ExtraList<'_, TirRef> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::ForRange));
         let range = match inst.data {
@@ -146,7 +158,8 @@ impl Tir {
         for_range_extra::decode(&self.extra[range.as_range()]).body
     }
 
-    pub fn try_struct_lit_view(&self, r: TirRef) -> Option<StructLitView<'_>> {
+    pub fn try_struct_lit_view(&self, r: impl Into<TirRef>) -> Option<StructLitView<'_>> {
+        let r = r.into();
         let inst = self.instructions.get(r.index())?;
         if inst.tag != TirTag::StructLit {
             return None;
@@ -158,7 +171,8 @@ impl Tir {
         struct_lit_extra::try_decode(self.extra.get(range.try_as_range()?)?)
     }
 
-    pub fn struct_lit_view(&self, r: TirRef) -> StructLitView<'_> {
+    pub fn struct_lit_view(&self, r: impl Into<TirRef>) -> StructLitView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::StructLit));
         let range = match inst.data {
@@ -168,7 +182,8 @@ impl Tir {
         struct_lit_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub fn try_enum_lit_view(&self, r: TirRef) -> Option<EnumLitView<'_>> {
+    pub fn try_enum_lit_view(&self, r: impl Into<TirRef>) -> Option<EnumLitView<'_>> {
+        let r = r.into();
         let inst = self.instructions.get(r.index())?;
         if inst.tag != TirTag::EnumLit {
             return None;
@@ -190,7 +205,8 @@ impl Tir {
         enum_lit_extra::try_decode(words)
     }
 
-    pub fn enum_lit_view(&self, r: TirRef) -> EnumLitView<'_> {
+    pub fn enum_lit_view(&self, r: impl Into<TirRef>) -> EnumLitView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::EnumLit));
         let range = match inst.data {

@@ -85,7 +85,7 @@ fn check_instruction_coverage(flow: &Flow, tir: &Tir) {
     let mut covered: HashSet<TirRef> = HashSet::new();
     for (inst, meta) in flow.inst_meta.iter().enumerate() {
         if let Some(i) = meta.step {
-            covered.insert(flow.steps[i as usize].inst);
+            covered.insert(flow.steps[i as usize].inst.source());
         }
         if meta.term_block.is_some() {
             covered.insert(TirRef::from_raw(inst as u32));
@@ -175,7 +175,7 @@ fn check_place_lineage(flow: &Flow) {
         }
         if let Place::Local { decl, .. } = place {
             debug_assert!(
-                decls.insert(*decl),
+                decls.insert(decl.source()),
                 "two Local places share decl {:?} (shadowing must mint a new place)",
                 decl
             );
@@ -291,7 +291,10 @@ fn check_bool_split_shapes(flow: &Flow, tir: &Tir) {
         let Some(first) = flow.block_steps(join).first() else {
             continue;
         };
-        if !matches!(tir.inst(first.inst).tag, TirTag::BoolAnd | TirTag::BoolOr) {
+        if !matches!(
+            tir.inst(first.inst.source()).tag,
+            TirTag::BoolAnd | TirTag::BoolOr
+        ) {
             continue;
         }
         let preds = flow.predecessors(join);
@@ -366,9 +369,12 @@ fn check_bool_split_shapes(flow: &Flow, tir: &Tir) {
         let Terminator::Branch { cond, .. } = *term else {
             continue;
         };
-        if matches!(tir.inst(cond).tag, TirTag::BoolAnd | TirTag::BoolOr) {
+        if matches!(
+            tir.inst(cond.source()).tag,
+            TirTag::BoolAnd | TirTag::BoolOr
+        ) {
             debug_assert_eq!(
-                flow.step_block_of(cond),
+                flow.step_block_of(cond.source()),
                 Some(b),
                 "a branch on a BoolAnd/BoolOr merge value must live in the join stepping it"
             );
@@ -392,7 +398,7 @@ fn check_for_preheader_shapes(flow: &Flow, tir: &Tir) {
         let Terminator::For { loop_inst, header } = *term else {
             continue;
         };
-        let view = tir.for_range_view(loop_inst);
+        let view = tir.for_range_view(loop_inst.source());
         debug_assert_eq!(
             flow.step_block_of(view.start),
             Some(p),
@@ -477,10 +483,10 @@ fn check_match_result_places(flow: &Flow, tir: &Tir, pool: &InternPool) {
         else {
             continue;
         };
-        let match_ty = tir.inst(match_inst).ty;
+        let match_ty = tir.inst(match_inst.source()).ty;
         let value_match = join.is_some() && match_ty != pool.void() && !pool.is_never(match_ty);
         debug_assert_eq!(
-            flow.match_result(match_inst).is_some(),
+            flow.match_result(match_inst.source()).is_some(),
             value_match,
             "match {:?} (ty {:?}, join {:?}) result-place existence mismatch",
             match_inst,

@@ -2,11 +2,12 @@
 //!
 //! Flow IR is the single authoritative execution structure and
 //! storage-identity model shared by the ownership pass and the backend.
-//! It is built once from a finished [`Tir`] (post-sema) and is never
-//! mutated. TIR remains the typed instruction/value stream: Flow IR blocks
-//! list the *same* instruction refs in the *same* evaluation order the
-//! backend already uses (post-order operand evaluation, statements in
-//! source order), so lowering order is preserved by construction.
+//! It is built once from a finished [`Tir`] (post-sema). Flow owns typed
+//! operations, `ValueId` operands, explicit joins, and source provenance.
+//! Blocks preserve the backend's evaluation order (post-order operands,
+//! statements in source order), while availability permits multiple uses of a
+//! value instead of TIR's single-parent forest. Published bodies are immutable;
+//! transformations build and verify a new version before publishing it.
 //!
 //! Design rules (see `docs/dev/guide_llm_instructions.md`):
 //! flat `Vec` arenas + `Copy` `u32` newtype indices (R1), no pointer
@@ -63,8 +64,8 @@ impl BlockId {
 /// One evaluated instruction inside a block.
 #[derive(Clone, Copy, Debug, Hash)]
 pub struct Step {
-    /// The TIR instruction this step evaluates.
-    pub inst: TirRef,
+    /// The Flow value this step evaluates.
+    pub inst: ValueId,
     /// Explicit storage facts for this step.
     pub facts: StepFacts,
 }
@@ -114,7 +115,7 @@ pub enum WriteKind {
 /// A lexical/projected storage identity. Never keyed by name alone:
 /// same-named bindings in different scopes are distinct places.
 #[derive(Clone, Copy, Debug, Hash)]
-pub enum Place {
+pub enum Place<R = ValueId> {
     /// Function parameter, identified by position (never by name —
     /// params shadow and are shadowed like locals).
     Param {
@@ -127,7 +128,7 @@ pub enum Place {
     /// stable identity across reassignment; shadowing declares a new
     /// `Local`.
     Local {
-        decl: TirRef,
+        decl: R,
         binding: BindingId,
         name: StringId,
         ty: TypeId,
@@ -135,20 +136,20 @@ pub enum Place {
     },
     /// A `for` loop induction variable, owned by the loop instruction.
     LoopVar {
-        loop_inst: TirRef,
+        loop_inst: R,
         binding: BindingId,
         name: StringId,
         ty: TypeId,
     },
     /// An anonymous owned value (concat result, call result, literal
     /// aggregate, …), identified by its producing instruction.
-    Temp { producer: TirRef, ty: TypeId },
+    Temp { producer: R, ty: TypeId },
     /// A match/destructure by-move payload owner token (the
     /// `FieldAccess` instruction sema emits immediately before the
     /// match/destructure). Codegen never evaluates token instructions;
     /// the place table is their identity.
     Token {
-        inst: TirRef,
+        inst: R,
         binding: BindingId,
         name: StringId,
         ty: TypeId,
@@ -156,15 +157,79 @@ pub enum Place {
     /// A `strview`/`bytesview` created by a `Slice`/`ToView` step.
     /// `base` is the protected owner place.
     View {
-        producer: TirRef,
+        producer: R,
         base: PlaceId,
         ty: TypeId,
     },
     /// The joined result storage of a value-position `match`.
-    MatchResult { match_inst: TirRef, ty: TypeId },
+    MatchResult { match_inst: R, ty: TypeId },
 }
 
-impl Place {
+impl<R> Place<R> {
+    pub fn map_refs<S>(self, mut map: impl FnMut(R) -> S) -> Place<S> {
+        match self {
+            Place::Param {
+                index,
+                binding,
+                name,
+                ty,
+            } => Place::Param {
+                index,
+                binding,
+                name,
+                ty,
+            },
+            Place::Local {
+                decl,
+                binding,
+                name,
+                ty,
+                mutable,
+            } => Place::Local {
+                decl: map(decl),
+                binding,
+                name,
+                ty,
+                mutable,
+            },
+            Place::LoopVar {
+                loop_inst,
+                binding,
+                name,
+                ty,
+            } => Place::LoopVar {
+                loop_inst: map(loop_inst),
+                binding,
+                name,
+                ty,
+            },
+            Place::Temp { producer, ty } => Place::Temp {
+                producer: map(producer),
+                ty,
+            },
+            Place::Token {
+                inst,
+                binding,
+                name,
+                ty,
+            } => Place::Token {
+                inst: map(inst),
+                binding,
+                name,
+                ty,
+            },
+            Place::View { producer, base, ty } => Place::View {
+                producer: map(producer),
+                base,
+                ty,
+            },
+            Place::MatchResult { match_inst, ty } => Place::MatchResult {
+                match_inst: map(match_inst),
+                ty,
+            },
+        }
+    }
+
     /// The declared type carried by the place.
     pub fn ty(&self) -> TypeId {
         match *self {
@@ -211,16 +276,31 @@ impl Place {
     }
 }
 
+/// A value produced by joining explicit arguments on incoming control-flow edges.
+#[derive(Clone, Debug, Hash)]
+pub struct Join {
+    pub result: ValueId,
+    pub target: BlockId,
+    pub args: Range<u32>,
+}
+
+/// One value argument supplied by `source` to a join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JoinArg {
+    pub value: ValueId,
+    pub source: BlockId,
+}
+
 /// Explicit block terminator — the exhaustive control-flow enum.
 /// Adding a control form is a compile error at every consumer.
 #[derive(Clone, Copy, Debug, Hash)]
-pub enum Terminator {
+pub enum Terminator<R = ValueId> {
     /// Unconditional jump.
     Goto { target: BlockId },
     /// Conditional branch (if/elif cascades: `else_` is the next elif's
     /// condition block, the else arm, or a synthetic fallthrough block).
     Branch {
-        cond: TirRef,
+        cond: R,
         then_: BlockId,
         else_: BlockId,
     },
@@ -231,20 +311,20 @@ pub enum Terminator {
     /// `None` iff every arm diverges (a `never` match) — the
     /// continuation block is then unreachable.
     Switch {
-        match_inst: TirRef,
-        scrutinee: TirRef,
+        match_inst: R,
+        scrutinee: R,
         arms: ExtraRange,
         join: Option<BlockId>,
     },
     /// `while` loop at the pre-header block; jumps to `header`.
-    While { loop_inst: TirRef, header: BlockId },
+    While { loop_inst: R, header: BlockId },
     /// `for` loop at the pre-header block; jumps to `header`.
-    For { loop_inst: TirRef, header: BlockId },
+    For { loop_inst: R, header: BlockId },
     /// Loop-header condition test for a `while` (cond is a real TIR
     /// instruction evaluated in this block).
     WhileTest {
-        loop_inst: TirRef,
-        cond: TirRef,
+        loop_inst: R,
+        cond: R,
         body: BlockId,
         exit: BlockId,
     },
@@ -252,9 +332,9 @@ pub enum Terminator {
     /// induction place against `end`; no TIR condition instruction
     /// exists, which is why this is its own variant).
     ForTest {
-        loop_inst: TirRef,
+        loop_inst: R,
         var: PlaceId,
-        end: TirRef,
+        end: R,
         body: BlockId,
         exit: BlockId,
     },
@@ -269,14 +349,80 @@ pub enum Terminator {
     /// A call that never returns (`never`-typed — `panic`, …). The
     /// call instruction is the terminator payload; `next` receives the
     /// (unreachable) continuation.
-    Call { call: TirRef, next: BlockId },
+    Call { call: R, next: BlockId },
     /// `return expr`.
-    Return { value: TirRef },
+    Return { value: R },
     /// `return` in a void function.
     ReturnVoid,
     /// Unreachable code (explicit `Unreachable`, or reached only via
     /// violated exhaustiveness).
     Unreachable,
+}
+
+impl<R> Terminator<R> {
+    pub fn map_refs<S>(self, mut map: impl FnMut(R) -> S) -> Terminator<S> {
+        match self {
+            Terminator::Goto { target } => Terminator::Goto { target },
+            Terminator::Branch { cond, then_, else_ } => Terminator::Branch {
+                cond: map(cond),
+                then_,
+                else_,
+            },
+            Terminator::Switch {
+                match_inst,
+                scrutinee,
+                arms,
+                join,
+            } => Terminator::Switch {
+                match_inst: map(match_inst),
+                scrutinee: map(scrutinee),
+                arms,
+                join,
+            },
+            Terminator::While { loop_inst, header } => Terminator::While {
+                loop_inst: map(loop_inst),
+                header,
+            },
+            Terminator::For { loop_inst, header } => Terminator::For {
+                loop_inst: map(loop_inst),
+                header,
+            },
+            Terminator::WhileTest {
+                loop_inst,
+                cond,
+                body,
+                exit,
+            } => Terminator::WhileTest {
+                loop_inst: map(loop_inst),
+                cond: map(cond),
+                body,
+                exit,
+            },
+            Terminator::ForTest {
+                loop_inst,
+                var,
+                end,
+                body,
+                exit,
+            } => Terminator::ForTest {
+                loop_inst: map(loop_inst),
+                var,
+                end: map(end),
+                body,
+                exit,
+            },
+            Terminator::Backedge { to, inc } => Terminator::Backedge { to, inc },
+            Terminator::Break { target } => Terminator::Break { target },
+            Terminator::Continue { target } => Terminator::Continue { target },
+            Terminator::Call { call, next } => Terminator::Call {
+                call: map(call),
+                next,
+            },
+            Terminator::Return { value } => Terminator::Return { value: map(value) },
+            Terminator::ReturnVoid => Terminator::ReturnVoid,
+            Terminator::Unreachable => Terminator::Unreachable,
+        }
+    }
 }
 
 /// Tri-state analysis fact: unavailable information is never conflated
@@ -377,6 +523,7 @@ pub struct Flow {
     source_body: crate::artifact::ArtifactId,
     source_stamp: u64,
     content_stamp: u64,
+    source_execution_stamp: u64,
     layout_context: crate::artifact::ArtifactId,
     pub entry: BlockId,
     implicit_fallthrough: Option<BlockId>,
@@ -387,6 +534,10 @@ pub struct Flow {
     pub steps: Vec<Step>,
     /// One terminator per block.
     pub terms: Vec<Terminator>,
+    /// Value joins and their flat incoming-edge arguments.
+    pub joins: Vec<Join>,
+    pub join_args: Vec<JoinArg>,
+    forward_order: Vec<BlockId>,
     /// The storage-identity table.
     pub places: Vec<Place>,
     /// Body-local binding identity to storage index; distinct from `places`.
@@ -440,8 +591,10 @@ struct InstMeta {
     loop_var: Option<PlaceId>,
 }
 
+mod availability;
 pub mod cleanup;
 mod inspect;
+mod transform;
 mod values;
 pub use values::{ValueId, ValueTable};
 #[cfg(test)]
@@ -471,6 +624,9 @@ impl Flow {
         if self.source_body != tir.identity() || self.source_stamp != tir.representation_stamp() {
             return Err("Flow belongs to a different typed body version".into());
         }
+        if self.source_execution_stamp != self.representation_stamp() {
+            return Err("Flow execution changed after publication; rebuild its source body".into());
+        }
         self.require_current_values()
     }
 
@@ -483,8 +639,14 @@ impl Flow {
     }
 
     fn view_base_place(&self, values: &ValueTable, mut value: ValueId) -> Option<PlaceId> {
-        loop {
-            let inst = *values.inst(value);
+        for _ in 0..=values.instructions.len() {
+            if let Some(index) = value.as_param_index() {
+                return self.places.iter().enumerate().find_map(|(place, candidate)| {
+                    matches!(candidate, Place::Param { index: candidate_index, .. } if *candidate_index == index)
+                        .then_some(PlaceId(place as u32))
+                });
+            }
+            let inst = *values.get(value)?;
             match inst.data {
                 crate::tir::TirData::Var(binding) => return self.resolve(binding),
                 crate::tir::TirData::FieldAccess { object, .. } => value = object,
@@ -500,6 +662,43 @@ impl Flow {
                 _ => return self.temp_of(value.source()),
             }
         }
+        None
+    }
+
+    pub(super) fn operation_read_place(&self, value: ValueId) -> Option<PlaceId> {
+        let inst = *self.values.inst(value);
+        if matches!(inst.tag, crate::tir::TirTag::CompoundAssign) {
+            let crate::tir::TirData::Extra(range) = inst.data else {
+                return None;
+            };
+            return self
+                .values
+                .extra_binding_at(range, 0)
+                .and_then(|binding| self.resolve(binding));
+        }
+        if matches!(inst.tag, crate::tir::TirTag::CompoundFieldAssign) {
+            let crate::tir::TirData::Extra(range) = inst.data else {
+                return None;
+            };
+            return self
+                .values
+                .extra_value_at(range, 0)
+                .and_then(|target| self.view_base_place(&self.values, target));
+        }
+        match inst.data {
+            crate::tir::TirData::Var(_) | crate::tir::TirData::FieldAccess { .. } => {
+                self.view_base_place(&self.values, value)
+            }
+            crate::tir::TirData::UnOp(_)
+                if matches!(
+                    inst.tag,
+                    crate::tir::TirTag::ViewAsOwner | crate::tir::TirTag::ToView
+                ) =>
+            {
+                self.view_base_place(&self.values, value)
+            }
+            _ => None,
+        }
     }
 
     pub fn require_call_mutations(&self, pool: &InternPool) -> Result<(), String> {
@@ -511,7 +710,7 @@ impl Flow {
     fn validate_call_mutations(&self, pool: &InternPool) -> Result<(), String> {
         let values = &self.values;
         for step in &self.steps {
-            let inst = ValueId::from_tir(step.inst);
+            let inst = step.inst;
             if values.inst(inst).tag != crate::tir::TirTag::Call {
                 continue;
             }
@@ -548,7 +747,7 @@ impl Flow {
             let Terminator::Call { call: inst, .. } = term else {
                 continue;
             };
-            let call = values.call_view(ValueId::from_tir(*inst));
+            let call = values.call_view(*inst);
             let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
             for (index, arg) in call.args.iter().enumerate() {
                 if call.modes.get(index) != Some(crate::tir::ParamMode::Inout)
@@ -661,10 +860,12 @@ impl Flow {
                     .get(*index as usize)
                     .is_some_and(|param| param.id == binding),
                 Place::Local { decl, mutable, .. } => {
-                    let view = tir.var_decl_view(*decl);
+                    let view = tir.var_decl_view(decl.source());
                     view.id == binding && view.mutable == *mutable
                 }
-                Place::LoopVar { loop_inst, .. } => tir.for_range_view(*loop_inst).id == binding,
+                Place::LoopVar { loop_inst, .. } => {
+                    tir.for_range_view(loop_inst.source()).id == binding
+                }
                 Place::Token { inst, .. } => {
                     let Some((owner, expected_field)) = token_owners
                         .as_ref()
@@ -675,11 +876,11 @@ impl Flow {
                             binding.raw()
                         ));
                     };
-                    let actual_field = match tir.inst(*inst).data {
+                    let actual_field = match tir.inst(inst.source()).data {
                         crate::tir::TirData::FieldAccess { field_index, .. } => field_index,
                         _ => return Err("TIR owner token is not a field access".into()),
                     };
-                    (owner, expected_field) == (*inst, actual_field)
+                    (owner, expected_field) == (inst.source(), actual_field)
                 }
                 Place::Temp { .. } | Place::View { .. } | Place::MatchResult { .. } => {
                     unreachable!("non-binding place filtered above")
@@ -705,7 +906,9 @@ impl Flow {
     pub fn try_build(tir: &Tir, pool: &InternPool) -> Result<Flow, String> {
         tir.require_layout(pool)?;
         tir.require_bindings()?;
-        build::build_flow(tir, pool)
+        let flow = build::build_flow(tir, pool)?;
+        flow.require_available(pool)?;
+        Ok(flow)
     }
 
     /// Build canonical Flow for trusted, well-formed post-sema TIR and its originating pool.
@@ -753,17 +956,17 @@ impl Flow {
     }
 
     /// The step evaluating `inst`, if it is an evaluated instruction.
-    pub fn step_of(&self, inst: TirRef) -> Option<Step> {
+    pub fn step_of(&self, inst: impl Into<TirRef>) -> Option<Step> {
         self.inst_meta
-            .get(inst.index())
+            .get(inst.into().index())
             .and_then(|m| m.step)
             .map(|i| self.steps[i as usize])
     }
 
     /// Facts for `inst`'s step.
-    pub fn facts_of(&self, inst: TirRef) -> Option<&StepFacts> {
+    pub fn facts_of(&self, inst: impl Into<TirRef>) -> Option<&StepFacts> {
         self.inst_meta
-            .get(inst.index())
+            .get(inst.into().index())
             .and_then(|m| m.step)
             .map(|i| &self.steps[i as usize].facts)
     }
@@ -771,14 +974,14 @@ impl Flow {
     /// The global step index evaluating `inst`, if it is a stepped
     /// instruction. The position within the step's block is
     /// `step_index_of(inst) - blocks[block].steps_start`.
-    pub fn step_index_of(&self, inst: TirRef) -> Option<u32> {
-        self.inst_meta.get(inst.index()).and_then(|m| m.step)
+    pub fn step_index_of(&self, inst: impl Into<TirRef>) -> Option<u32> {
+        self.inst_meta.get(inst.into().index()).and_then(|m| m.step)
     }
 
     /// The block containing this instruction's step, if it is a step.
-    pub fn step_block_of(&self, inst: TirRef) -> Option<BlockId> {
+    pub fn step_block_of(&self, inst: impl Into<TirRef>) -> Option<BlockId> {
         self.inst_meta
-            .get(inst.index())
+            .get(inst.into().index())
             .and_then(|m| m.block)
             .map(BlockId)
     }
@@ -792,9 +995,9 @@ impl Flow {
     /// successor. The final block covers BOTH the else body and the
     /// else-less fallthrough — the two are indistinguishable downstream
     /// (dead drops fire at its start in both cases).
-    pub fn branch_arm_blocks(&self, if_inst: TirRef) -> BranchArms {
+    pub fn branch_arm_blocks(&self, if_inst: impl Into<TirRef>) -> BranchArms {
         self.branch_arms
-            .get(&if_inst)
+            .get(&if_inst.into())
             .expect("IfStmt arm blocks recorded at build")
             .clone()
     }
@@ -817,39 +1020,45 @@ impl Flow {
 
     /// The block whose terminator carries this structural instruction
     /// (match/if/loop/return/…), if any.
-    pub fn term_block_of(&self, inst: TirRef) -> Option<BlockId> {
+    pub fn term_block_of(&self, inst: impl Into<TirRef>) -> Option<BlockId> {
         self.inst_meta
-            .get(inst.index())
+            .get(inst.into().index())
             .and_then(|m| m.term_block)
             .map(BlockId)
     }
 
     /// Global emission order stamp for an instruction (lower = earlier).
-    pub fn order_of(&self, inst: TirRef) -> Option<u32> {
-        self.inst_meta.get(inst.index()).and_then(|m| m.order)
+    pub fn order_of(&self, inst: impl Into<TirRef>) -> Option<u32> {
+        self.inst_meta
+            .get(inst.into().index())
+            .and_then(|m| m.order)
     }
 
     /// The place a `VarDecl` declares.
-    pub fn local_of_decl(&self, decl: TirRef) -> Option<PlaceId> {
-        self.inst_meta.get(decl.index()).and_then(|m| m.local)
+    pub fn local_of_decl(&self, decl: impl Into<TirRef>) -> Option<PlaceId> {
+        self.inst_meta
+            .get(decl.into().index())
+            .and_then(|m| m.local)
     }
 
     /// The anonymous temp place for a producing instruction.
-    pub fn temp_of(&self, producer: TirRef) -> Option<PlaceId> {
-        self.inst_meta.get(producer.index()).and_then(|m| m.temp)
+    pub fn temp_of(&self, producer: impl Into<TirRef>) -> Option<PlaceId> {
+        self.inst_meta
+            .get(producer.into().index())
+            .and_then(|m| m.temp)
     }
 
     /// The joined result place of a value `match`.
-    pub fn match_result(&self, match_inst: TirRef) -> Option<PlaceId> {
+    pub fn match_result(&self, match_inst: impl Into<TirRef>) -> Option<PlaceId> {
         self.inst_meta
-            .get(match_inst.index())
+            .get(match_inst.into().index())
             .and_then(|m| m.match_result)
     }
 
     /// The induction-variable place of a `for` loop.
-    pub fn loop_var(&self, loop_inst: TirRef) -> Option<PlaceId> {
+    pub fn loop_var(&self, loop_inst: impl Into<TirRef>) -> Option<PlaceId> {
         self.inst_meta
-            .get(loop_inst.index())
+            .get(loop_inst.into().index())
             .and_then(|m| m.loop_var)
     }
 
@@ -857,9 +1066,9 @@ impl Flow {
     /// step in the TIR's single-parent tree. `None` for statement
     /// roots and non-stepped instructions. Consumers of Flow facts
     /// use this instead of re-walking TIR operand trees.
-    pub fn parent_of(&self, inst: TirRef) -> Option<TirRef> {
+    pub fn parent_of(&self, inst: impl Into<TirRef>) -> Option<TirRef> {
         self.inst_meta
-            .get(inst.index())
+            .get(inst.into().index())
             .and_then(|m| m.parent)
             .map(TirRef::from_raw)
     }
@@ -875,9 +1084,9 @@ impl Flow {
 
     /// The by-move owner-token places adopted at a match/destructure
     /// instruction (arm order, binding order, non-`Copy` only).
-    pub fn token_places(&self, inst: TirRef) -> &[PlaceId] {
+    pub fn token_places(&self, inst: impl Into<TirRef>) -> &[PlaceId] {
         static EMPTY: [PlaceId; 0] = [];
-        match self.token_places.get(&inst) {
+        match self.token_places.get(&inst.into()) {
             Some(p) => &p[..],
             None => &EMPTY,
         }
@@ -894,10 +1103,10 @@ impl Flow {
         &self.places[id.0 as usize]
     }
 
-    /// Blocks in a valid forward propagation order (construction order
-    /// is one: operands dominate their uses within and across blocks).
+    /// Blocks in the original forward propagation order, remapped explicitly
+    /// when block IDs change.
     pub fn forward_order(&self) -> impl Iterator<Item = BlockId> + '_ {
-        (0..self.blocks.len() as u32).map(BlockId)
+        self.forward_order.iter().copied()
     }
 
     /// Debug-only structural validation of every Flow IR invariant; called
@@ -911,6 +1120,8 @@ impl Flow {
     fn validate(&self, _tir: &Tir, _pool: &InternPool) {}
 }
 
+#[cfg(test)]
+mod availability_tests;
 pub mod build;
 pub mod fire_points;
 #[cfg(debug_assertions)]
