@@ -26,7 +26,7 @@ fn call_signature_changed(flow: &Flow, value: ValueId, data: TirData<ValueId>) -
     let (TirData::Extra(previous_range), TirData::Extra(next_range)) =
         (flow.values.inst(value).data, data)
     else {
-        return false;
+        return true;
     };
     let (Ok(previous_words), Ok(next_words)) = (
         flow.values.extra_words(previous_range),
@@ -90,7 +90,7 @@ impl FlowTransform {
         }
         if tag == crate::tir::TirTag::Call && call_signature_changed(&self.flow, value, data) {
             self.fail(format!(
-                "Flow call {value:?} signature changes require declaration-aware validation"
+                "Flow call {value:?} payload signature changes require declaration-aware validation"
             ));
             return self;
         }
@@ -113,14 +113,18 @@ impl FlowTransform {
                     self.flow.values.instructions.len(),
                 ),
             )
-            && previous
-                .arms()
-                .flat_map(|arm| arm.bindings())
-                .map(|binding| binding.id)
-                .ne(next
+            && (previous.len() != next.len()
+                || previous
                     .arms()
-                    .flat_map(|arm| arm.bindings())
-                    .map(|binding| binding.id))
+                    .zip(next.arms())
+                    .any(|(previous_arm, next_arm)| {
+                        previous_arm
+                            .bindings()
+                            .map(|binding| (binding.id, binding.field_index, binding.ty))
+                            .ne(next_arm
+                                .bindings()
+                                .map(|binding| (binding.id, binding.field_index, binding.ty)))
+                    }))
         {
             self.fail("Flow match binding availability changes require rebuilt arm steps".into());
             return self;

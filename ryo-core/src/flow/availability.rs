@@ -876,6 +876,70 @@ fn token_inst(
     Ok((*inst, operation))
 }
 
+fn require_match_binding_layouts(
+    flow: &Flow,
+    pool: &InternPool,
+    view: &crate::tir::MatchView<'_, ValueId>,
+    scrutinee_ty: TypeId,
+) -> Result<(), String> {
+    for arm in view.arms() {
+        if matches!(arm.discriminant, crate::tir::Discriminant::Variant(_))
+            && !pool.is_error(scrutinee_ty)
+            && !matches!(
+                pool.kind(scrutinee_ty),
+                TypeKind::Enum
+                    | TypeKind::DeclaredError
+                    | TypeKind::ErrorSet
+                    | TypeKind::ErrorUnion
+            )
+        {
+            return Err("Flow match variant has a non-enum scrutinee".into());
+        }
+        for binding in arm.bindings() {
+            let Some(registered_ty) = flow.binding_types.get(binding.id.index()) else {
+                return Err("Flow match binding has no registration".into());
+            };
+            if !pool.compatible(*registered_ty, binding.ty) {
+                return Err("Flow match binding type does not match its registration".into());
+            }
+            if pool.is_error(binding.ty) || pool.is_error(scrutinee_ty) {
+                continue;
+            }
+            match arm.discriminant {
+                crate::tir::Discriminant::Variant(index) => {
+                    let variant = pool
+                        .enum_view(scrutinee_ty)
+                        .variants()
+                        .nth(index as usize)
+                        .ok_or_else(|| "Flow match binding has an invalid variant".to_string())?;
+                    let field = variant
+                        .fields
+                        .get(binding.field_index as usize)
+                        .ok_or_else(|| "Flow match binding has an invalid field".to_string())?;
+                    if !pool.compatible(binding.ty, field.ty) {
+                        return Err("Flow match binding has an incompatible type".into());
+                    }
+                }
+                crate::tir::Discriminant::Wildcard => {
+                    let valid = match pool.kind(scrutinee_ty) {
+                        TypeKind::Struct | TypeKind::AnonStruct => pool
+                            .struct_view(scrutinee_ty)
+                            .fields
+                            .get(binding.field_index as usize)
+                            .is_some_and(|field| pool.compatible(binding.ty, field.ty)),
+                        _ => return Err("Flow match binding has no payload fields".into()),
+                    };
+                    if !valid {
+                        return Err("Flow match binding has an incompatible type".into());
+                    }
+                }
+                _ => return Err("Flow match binding has no payload fields".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn require_match_tokens(
     flow: &Flow,
     pool: &InternPool,
@@ -884,6 +948,7 @@ fn require_match_tokens(
 ) -> Result<(), String> {
     let view = flow.values.match_view(match_inst)?;
     let scrutinee_ty = value_type(flow, view.scrutinee)?;
+    require_match_binding_layouts(flow, pool, &view, scrutinee_ty)?;
     let mut tokens = places.iter();
     for arm in view.arms() {
         for binding in arm.bindings().filter(|binding| !pool.is_copy(binding.ty)) {
@@ -1104,12 +1169,25 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
         Terminator::Switch {
             match_inst,
             scrutinee,
+            arms,
             ..
         } => {
+            let view = flow.values.match_view(match_inst)?;
+            let arm_range = arms
+                .try_as_range()
+                .ok_or_else(|| "Flow switch arm range overflows".to_string())?;
+            let arm_count = flow
+                .extra
+                .get(arm_range)
+                .ok_or_else(|| "Flow switch arm range is out of bounds".to_string())?
+                .len();
             if flow.term_payload(block) != Some(match_inst.source())
-                || flow.values.match_view(match_inst)?.scrutinee != scrutinee
+                || view.scrutinee != scrutinee
+                || view.len() != arm_count
             {
-                return Err("Flow terminator scrutinee does not match its Match".into());
+                return Err(
+                    "Flow terminator scrutinee or arm count does not match its Match".into(),
+                );
             }
         }
         Terminator::WhileTest {
@@ -1290,6 +1368,10 @@ impl Flow {
                 }
                 Terminator::ForTest { end, .. } => {
                     require_use(self, *end, block, position, &productions, &dominators)?;
+                    let end_ty = value_type(self, *end)?;
+                    if end_ty != pool.int() && !pool.is_error(end_ty) {
+                        return Err(format!("Flow range end has type {end_ty:?}, expected int"));
+                    }
                 }
                 Terminator::For { loop_inst, .. } => {
                     let range = operation_extra(self, *loop_inst, crate::tir::TirTag::ForRange)?;

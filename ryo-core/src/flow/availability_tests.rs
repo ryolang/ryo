@@ -1417,6 +1417,41 @@ fn for_range_start_must_be_available_in_the_preheader() {
 }
 
 #[test]
+fn for_range_end_must_be_int() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let void = pool.void();
+    let mut b = TirBuilder::new(main, vec![], void, Span::EMPTY);
+    let id = crate::tir::test_bindings::declare(&mut b, pool.intern_str("i"), int, false);
+    let start = b.int_const(0, int, Span::EMPTY);
+    let end = b.int_const(2, int, Span::EMPTY);
+    let first =
+        crate::tir::test_bindings::for_range(&mut b, id, start, end, &[], void, Span::EMPTY);
+    let boolean = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let boolean_stmt = b.unary(TirTag::ExprStmt, void, boolean, Span::EMPTY);
+    let second =
+        crate::tir::test_bindings::for_range(&mut b, id, start, boolean, &[], void, Span::EMPTY);
+    let tir = b.finish(&[boolean_stmt, first]);
+    let flow = Flow::build(&tir, &pool);
+    let boolean_id = ValueId::from_tir(boolean);
+    let mut edited = flow;
+    for term in &mut edited.terms {
+        if let Terminator::ForTest { end, .. } = term {
+            *end = boolean_id;
+        }
+    }
+    let replacement = edited.values.inst(ValueId::from_tir(second)).data;
+
+    let error = edited
+        .transform()
+        .replace_value(ValueId::from_tir(first), replacement)
+        .finish(&pool)
+        .expect_err("a Boolean range end is invalid even when operands agree");
+    assert!(error.contains("type"), "{error}");
+}
+
+#[test]
 fn struct_equality_requires_eq_capability() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
@@ -1808,14 +1843,17 @@ fn struct_payload_types_are_checked() {
     let (flow, target, invalid) = {
         let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
         let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
-        let invalid = b.struct_lit(int_shape, &[(0, invalid_value)], Span::EMPTY);
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid_value, Span::EMPTY);
         let target_value = b.int_const(1, pool.int(), Span::EMPTY);
         let target = b.struct_lit(int_shape, &[(0, target_value)], Span::EMPTY);
         let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let tir = b.finish(&[invalid_stmt, target_stmt]);
+        let invalid = b.struct_lit(int_shape, &[(0, invalid_value)], Span::EMPTY);
+        let mut tir = b.finish(&[invalid_stmt, target_stmt]);
+        tir.instructions[invalid.index()].ty = pool.error_type();
         (Flow::build(&tir, &pool), target, invalid)
     };
+    flow.require_available(&pool)
+        .expect("the baseline must be valid before the replacement");
     let error = flow
         .transform()
         .replace_value(
@@ -1826,7 +1864,7 @@ fn struct_payload_types_are_checked() {
         .expect_err("struct field values must match their declared types");
     assert!(error.contains("field 0"), "{error}");
     assert!(
-        error.contains(&format!("{:?}", ValueId::from_tir(invalid))),
+        error.contains(&format!("{:?}", ValueId::from_tir(target))),
         "{error}"
     );
 }
@@ -1894,14 +1932,17 @@ fn enum_payload_types_are_checked() {
         let mut b =
             TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
         let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
-        let invalid = b.enum_lit(int_type, 0, true, &[(0, invalid_value)], Span::EMPTY);
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid_value, Span::EMPTY);
         let target_value = b.int_const(1, pool.int(), Span::EMPTY);
         let target = b.enum_lit(int_type, 0, true, &[(0, target_value)], Span::EMPTY);
         let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let tir = b.finish(&[invalid_stmt, target_stmt]);
+        let invalid = b.enum_lit(int_type, 0, true, &[(0, invalid_value)], Span::EMPTY);
+        let mut tir = b.finish(&[invalid_stmt, target_stmt]);
+        tir.instructions[invalid.index()].ty = pool.error_type();
         (Flow::build(&tir, &pool), target, invalid)
     };
+    flow.require_available(&pool)
+        .expect("the baseline must be valid before the replacement");
     let error = flow
         .transform()
         .replace_value(
@@ -1912,7 +1953,7 @@ fn enum_payload_types_are_checked() {
         .expect_err("enum payload values must match their declared types");
     assert!(error.contains("field 0"), "{error}");
     assert!(
-        error.contains(&format!("{:?}", ValueId::from_tir(invalid))),
+        error.contains(&format!("{:?}", ValueId::from_tir(target))),
         "{error}"
     );
 }

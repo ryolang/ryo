@@ -1169,6 +1169,8 @@ pub mod fire_points;
 #[cfg(debug_assertions)]
 mod invariants;
 #[cfg(test)]
+mod match_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod version_tests;

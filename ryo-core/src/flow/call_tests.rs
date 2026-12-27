@@ -1,6 +1,6 @@
 use super::*;
 use crate::declaration::DeclId;
-use crate::tir::{ParamMode, TirBuilder, TirTag};
+use crate::tir::{ParamMode, TirBuilder, TirData, TirTag};
 use crate::types::InternPool;
 
 fn call_statement(
@@ -53,6 +53,17 @@ fn call_signatures_reject_callee_changes() {
         .finish(&pool)
         .expect_err("callee changes require declaration-aware signature validation");
     assert!(error.contains("signature"), "{error}");
+
+    let error = flow
+        .transform()
+        .replace_value(ValueId::from_tir(target), TirData::Int(0))
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values.inst(ValueId::from_tir(other)).data,
+        )
+        .finish(&pool)
+        .expect_err("an intermediate payload cannot bypass signature preservation");
+    assert!(error.contains("signature"), "{error}");
 }
 
 #[test]
@@ -100,4 +111,63 @@ fn call_signatures_allow_same_typed_replacements() {
         )
         .finish(&pool)
         .expect("same-callee, same-argument-type replacements preserve the signature");
+}
+
+#[test]
+fn inout_call_replacement_rejects_stale_mutation_storage() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let callee = pool.intern_str("callee");
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let first_value = b.int_const(1, int, Span::EMPTY);
+    let first_decl = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("first"),
+        true,
+        int,
+        first_value,
+        Span::EMPTY,
+    );
+    let second_value = b.int_const(2, int, Span::EMPTY);
+    let second_decl = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("second"),
+        true,
+        int,
+        second_value,
+        Span::EMPTY,
+    );
+    let second_arg = b.var(crate::tir::BindingId::from_index(1), int, Span::EMPTY);
+    let other = b.call(
+        DeclId::NONE,
+        callee,
+        &[second_arg],
+        &[ParamMode::Inout],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let other_stmt = b.unary(TirTag::ExprStmt, pool.void(), other, Span::EMPTY);
+    let first_arg = b.var(crate::tir::BindingId::from_index(0), int, Span::EMPTY);
+    let target = b.call(
+        DeclId::NONE,
+        callee,
+        &[first_arg],
+        &[ParamMode::Inout],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = b.finish(&[first_decl, second_decl, other_stmt, target_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values.inst(ValueId::from_tir(other)).data,
+        )
+        .finish(&pool)
+        .expect_err("mutation facts must match the replacement argument's storage");
+    assert!(error.contains("mutation"), "{error}");
 }
