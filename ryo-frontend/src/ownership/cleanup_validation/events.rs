@@ -6,7 +6,7 @@
 //! transfers into per-place event lists at resolved firing points.
 
 use super::super::FlowRegions;
-use super::super::{Ownership, flow_owner_place};
+use super::super::{Ownership, flow_owner_place, parameter_owner_place};
 use super::{TargetPlaces, position_points};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint as Point, FirePoints};
@@ -50,8 +50,8 @@ pub(crate) enum EventKind {
     TransferReturn,
     /// Ownership moved out through a move argument or a match consume.
     TransferCall,
-    /// An in-place consuming concat: the old buffer's ownership moves
-    /// into the concat result (codegen skips the displacement free).
+    /// Ownership moves into different in-function storage, including an
+    /// in-place consuming concat or a parameter-backed binding move.
     Consume,
     /// An inout param's seated value leaves through the write-back
     /// pointer at a function exit.
@@ -323,12 +323,12 @@ impl EventCollector<'_> {
                 continue;
             }
             // Only consumes that move ownership OUT of this function (or
-            // into a DIFFERENT un-unioned aggregate) are transfers. Binding
-            // seating (VarDecl/Assign/destructure) and match adoptions
-            // continue the identity inside ONE union — no event. Return
-            // sites transfer at the return block's terminator point (after
-            // the operand evaluation, before the exit). Call sites (move
-            // args) transfer at the consuming statement's boundary.
+            // into DIFFERENT un-unioned storage) are transfers. Ordinary
+            // binding seating and match adoptions continue the identity
+            // inside ONE union; parameter-backed binding moves consume
+            // into a distinct destination owner. Return sites transfer at
+            // the return block's terminator point (after operand evaluation,
+            // before the exit). Call sites transfer at the statement boundary.
             let (kind, resolved): (EventKind, Vec<(Point, bool)>) = match regions.inst(site).tag {
                 TirTag::Return | TirTag::ReturnVoid => (
                     EventKind::TransferReturn,
@@ -364,13 +364,20 @@ impl EventCollector<'_> {
                     EventKind::TransferCall,
                     position_points(fire_points, DropPosition::AfterStep { inst: site }),
                 ),
+                TirTag::VarDecl | TirTag::Assign
+                    if parameter_owner_place(flow, transfer.target).is_some() =>
+                {
+                    (
+                        EventKind::Consume,
+                        position_points(fire_points, DropPosition::AfterStep { inst: site }),
+                    )
+                }
                 // Aggregate seating and union coercion move a field or
                 // operand buffer into a different place, not a unioned home,
                 // so the source generation is discharged by the move itself
-                // (the destination's release frees it recursively). Binding
-                // seating (VarDecl/Assign/
-                // destructure) continues the identity in the SAME union and
-                // needs no event.
+                // (the destination's release frees it recursively). Ordinary
+                // binding seating continues the identity in the SAME union
+                // and needs no event.
                 TirTag::FieldAssign
                 | TirTag::StructLit
                 | TirTag::EnumLit

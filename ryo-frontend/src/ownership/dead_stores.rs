@@ -5,7 +5,7 @@ use super::FlowRegions;
 use super::collect_loop_nesting;
 use super::{
     DeadStoreEntry, Dominators, LoopNesting, Owner, RegionStop, UNTRACKED_PLACE, collect_region,
-    flow_owner_place, loop_test_block, needs_tracking,
+    flow_owner_place, loop_test_block, needs_tracking, parameter_owner_place,
 };
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Flow, Place, PlaceId, Terminator};
@@ -348,7 +348,7 @@ fn collect_stores(
                             .any(|loop_inst| flow.order_of(*decl) < flow.order_of(loop_inst)),
                         _ => false,
                     };
-                if loop_carried {
+                if loop_carried || parameter_owner_place(flow, value).is_some() {
                     Owner(home)
                 } else {
                     Owner(

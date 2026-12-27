@@ -365,11 +365,13 @@ fn diagnostics_match_without_tir() {
 
 fn move_str_home_fixture(
     assignment: bool,
+    later_parameter_read: bool,
 ) -> (
     Flow,
     ryo_core::types::InternPool,
     Tir,
     ryo_core::flow::PlaceId,
+    TirRef,
 ) {
     use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
     let mut pool = ryo_core::types::InternPool::new();
@@ -386,52 +388,99 @@ fn move_str_home_fixture(
     let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, assignment);
     let first = builder.str_const(pool.intern_str("first heap value"), str_ty, Span::EMPTY);
     let second = builder.str_const(pool.intern_str("second heap value"), str_ty, Span::EMPTY);
-    let (target, replacement, roots) = if assignment {
+    let (target, replacement, destination, mut roots) = if assignment {
         let decl = builder.var_decl(local, true, str_ty, first, Span::EMPTY);
         let assign = builder.assign(local, str_ty, second, Span::EMPTY);
         let replacement = builder.assign(local, str_ty, TirRef::param(0), Span::EMPTY);
-        (assign, replacement, vec![decl, assign])
+        (assign, replacement, decl, vec![decl, assign])
     } else {
         let decl = builder.var_decl(local, false, str_ty, first, Span::EMPTY);
         let replacement = builder.var_decl(local, false, str_ty, TirRef::param(0), Span::EMPTY);
-        (decl, replacement, vec![decl])
+        (decl, replacement, decl, vec![decl])
     };
+    let later_read = later_parameter_read.then(|| {
+        let local_read = builder.var(local, str_ty, Span::EMPTY);
+        let print = pool.intern_str("print");
+        let call = builder.call(
+            ryo_core::declaration::DeclId::NONE,
+            print,
+            &[local_read],
+            &[ParamMode::Borrow],
+            pool.void(),
+            Span::EMPTY,
+        );
+        let replacement = builder.call(
+            ryo_core::declaration::DeclId::NONE,
+            print,
+            &[TirRef::param(0)],
+            &[ParamMode::Borrow],
+            pool.void(),
+            Span::EMPTY,
+        );
+        roots.push(call);
+        (call, replacement)
+    });
     let tir = builder.finish(&roots);
     let flow = Flow::build(&tir, &pool);
     let home = flow.resolve(local).expect("local home");
-    let transformed = flow
-        .transform()
-        .replace_value(
-            ValueId::from_tir(target),
+    let mut transform = flow.transform().replace_value(
+        ValueId::from_tir(target),
+        flow.values().inst(ValueId::from_tir(replacement)).data,
+    );
+    if let Some((call, replacement)) = later_read {
+        transform = transform.replace_value(
+            ValueId::from_tir(call),
             flow.values().inst(ValueId::from_tir(replacement)).data,
-        )
+        );
+    }
+    let transformed = transform
         .finish(&pool)
         .expect("move-str parameter replacement must be availability-valid");
-    (transformed, pool, tir, home)
+    (transformed, pool, tir, home, destination)
 }
 
 fn assert_move_str_home_storage(assignment: bool) {
     use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
-    let (flow, pool, tir, home) = move_str_home_fixture(assignment);
+    let (flow, pool, tir, home, target) = move_str_home_fixture(assignment, false);
     let mut sink = DiagSink::new();
     let mut sidecar = check_flow(&flow, &pool, &mut sink);
     assert!(!sink.has_errors(), "{:?}", sink.into_diags());
     let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     let plan = CleanupPlan::resolve(&flow, &sidecar, &pool)
-        .expect("parameter-targeted local cleanup must resolve");
+        .expect("destination-local cleanup must resolve");
+    let target = ValueId::from_tir(target);
     let releases: Vec<_> = sidecar
         .drops
         .iter()
         .zip(&plan.releases)
-        .filter(|(drop, _)| drop.target == ValueId::param(0))
+        .filter(|(drop, _)| drop.target == target)
         .map(|(_, storage)| *storage)
         .collect();
-    assert!(!releases.is_empty(), "expected parameter-targeted cleanup");
+    assert!(
+        !releases.is_empty(),
+        "expected destination-local cleanup for {target:?}: {:?}",
+        sidecar.drops
+    );
     assert!(
         releases
             .iter()
             .all(|storage| *storage == ReleaseStorage::Binding(home)),
-        "parameter cleanup must use the new local home: {releases:?}"
+        "destination cleanup must use its local home: {releases:?}"
+    );
+}
+
+fn assert_move_str_parameter_use_after_move(assignment: bool) {
+    let (flow, pool, _tir, _home, _target) = move_str_home_fixture(assignment, true);
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.code == DiagCode::UseAfterMove)
+            .count(),
+        1,
+        "the later parameter read must report the established diagnostic: {diags:?}"
     );
 }
 
@@ -443,4 +492,208 @@ fn move_str_parameter_declaration_resolves_to_local_home() {
 #[test]
 fn move_str_parameter_assignment_resolves_to_local_home() {
     assert_move_str_home_storage(true);
+}
+
+#[test]
+fn move_str_parameter_declaration_later_read_reports_use_after_move() {
+    assert_move_str_parameter_use_after_move(false);
+}
+
+#[test]
+fn move_str_parameter_assignment_later_read_reports_use_after_move() {
+    assert_move_str_parameter_use_after_move(true);
+}
+
+fn conditional_parameter_move_fixture(
+    two_destinations: bool,
+) -> (
+    Flow,
+    ryo_core::types::InternPool,
+    Tir,
+    ryo_core::flow::PlaceId,
+    Vec<(TirRef, ryo_core::flow::PlaceId)>,
+) {
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+    let mut pool = ryo_core::types::InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let params = vec![
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        ),
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(1),
+            pool.intern_str("take"),
+            bool_ty,
+            ParamMode::Borrow,
+            Span::EMPTY,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, pool.void(), Span::EMPTY);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let x_first = builder.str_const(pool.intern_str("x first"), str_ty, Span::EMPTY);
+    let x_decl = builder.var_decl(x, true, str_ty, x_first, Span::EMPTY);
+    let x_old = builder.str_const(pool.intern_str("x old"), str_ty, Span::EMPTY);
+    let x_assign = builder.assign(x, str_ty, x_old, Span::EMPTY);
+    let x_replacement = builder.assign(x, str_ty, TirRef::param(0), Span::EMPTY);
+    let (y_decl, y_assign, y_replacement, mut roots) = if two_destinations {
+        let y = test_declare(&mut builder, pool.intern_str("y"), str_ty, true);
+        let y_first = builder.str_const(pool.intern_str("y first"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(y, true, str_ty, y_first, Span::EMPTY);
+        let y_old = builder.str_const(pool.intern_str("y old"), str_ty, Span::EMPTY);
+        let assign = builder.assign(y, str_ty, y_old, Span::EMPTY);
+        let replacement = builder.assign(y, str_ty, TirRef::param(0), Span::EMPTY);
+        (
+            Some((y, decl)),
+            Some(assign),
+            Some(replacement),
+            vec![x_decl, decl],
+        )
+    } else {
+        (None, None, None, vec![x_decl])
+    };
+    let condition = builder.var(
+        ryo_core::tir::BindingId::from_index(1),
+        bool_ty,
+        Span::EMPTY,
+    );
+    let if_inst = builder.if_stmt(
+        condition,
+        &[x_assign],
+        &[],
+        y_assign.as_ref().map(std::slice::from_ref),
+        pool.void(),
+        Span::EMPTY,
+    );
+    roots.push(if_inst);
+    let tir = builder.finish(&roots);
+    let flow = Flow::build(&tir, &pool);
+    let mut destinations = vec![(x_decl, flow.resolve(x).expect("x home"))];
+    if let Some((y, decl)) = y_decl {
+        destinations.push((decl, flow.resolve(y).expect("y home")));
+    }
+    let param_home = flow
+        .places
+        .iter()
+        .position(|place| matches!(place, ryo_core::flow::Place::Param { index: 0, .. }))
+        .map(|index| ryo_core::flow::PlaceId(index as u32))
+        .expect("parameter home");
+    let mut transform = flow.transform().replace_value(
+        ValueId::from_tir(x_assign),
+        flow.values().inst(ValueId::from_tir(x_replacement)).data,
+    );
+    if let Some((assign, replacement)) = y_assign.zip(y_replacement) {
+        transform = transform.replace_value(
+            ValueId::from_tir(assign),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        );
+    }
+    let transformed = transform
+        .finish(&pool)
+        .expect("conditional direct parameter moves must publish");
+    (transformed, pool, tir, param_home, destinations)
+}
+
+#[test]
+fn conditional_direct_parameter_move_preserves_not_taken_parameter_storage() {
+    let (flow, pool, tir, param_home, destinations) = conditional_parameter_move_fixture(false);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
+        .expect("conditional parameter cleanup must resolve");
+    let releases: Vec<_> = sidecar
+        .drops
+        .iter()
+        .zip(&plan.releases)
+        .filter(|(drop, _)| drop.target == ValueId::param(0))
+        .map(|(_, storage)| *storage)
+        .collect();
+    assert!(
+        !releases.is_empty(),
+        "expected a not-taken parameter release"
+    );
+    assert!(
+        releases
+            .iter()
+            .all(|storage| *storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(param_home)),
+        "not-taken releases must use the original parameter home: {releases:?}"
+    );
+    let (decl, home) = destinations[0];
+    let initial = tir.var_decl_view(decl).initializer;
+    let if_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| tir.inst(value).tag == TirTag::IfStmt)
+        .expect("conditional if");
+    let else_block = flow
+        .branch_arm_blocks(ValueId::from_tir(if_inst))
+        .else_block;
+    assert!(
+        sidecar.drops.iter().any(|drop| {
+            drop.target == initial
+                && drop.binding == Some(home)
+                && matches!(
+                    drop.position,
+                    ryo_core::flow::DropPosition::PreTerminator { block } if block == else_block
+                )
+        }),
+        "the skipped arm must release the destination's initial value from its own home: {:?}",
+        sidecar.drops
+    );
+}
+
+#[test]
+fn conditional_direct_parameter_move_uses_path_destination_storage() {
+    for two_destinations in [false, true] {
+        let (flow, pool, tir, _param_home, destinations) =
+            conditional_parameter_move_fixture(two_destinations);
+        let mut sink = DiagSink::new();
+        let mut sidecar = check_flow(&flow, &pool, &mut sink);
+        assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+        let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+        let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
+            .expect("conditional destination cleanup must resolve");
+        for (decl, home) in destinations {
+            let target = ValueId::from_tir(decl);
+            let releases: Vec<_> = sidecar
+                .drops
+                .iter()
+                .zip(&plan.releases)
+                .filter(|(drop, _)| drop.target == target)
+                .map(|(_, storage)| *storage)
+                .collect();
+            assert!(
+                !releases.is_empty(),
+                "expected destination cleanup for {target:?}: {:?}",
+                sidecar.drops
+            );
+            assert!(
+                releases.iter().all(|storage| {
+                    *storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+                }),
+                "destination {target:?} must use its own home: {releases:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_var_move_into_local_invalidates_later_parameter_read() {
+    let diags = check_src(
+        "fn consume(move p: str):\n\tx = p\n\tprint(p)\n\nfn main():\n\tconsume(\"heap payload that needs cleanup\")\n",
+    );
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.code == DiagCode::UseAfterMove)
+            .count(),
+        1,
+        "moving a parameter through its Var read must invalidate the source: {diags:?}"
+    );
 }

@@ -53,6 +53,7 @@ impl CleanupPlan {
         // Callers enforce artifact association at their phase boundary. This
         // resolver also serves validators that deliberately corrupt raw schedules.
         let mut homes = HashMap::new();
+        let mut parameter_destinations = HashSet::new();
         let mut last = vec![None; flow.places.len()];
         for step in &flow.steps {
             let Some(write) = step.facts.write else {
@@ -66,6 +67,15 @@ impl CleanupPlan {
                 (TirTag::Assign, WriteKind::Replace) => flow.values().assign_view(step.inst).value,
                 _ => continue,
             };
+            let parameter_sourced = value.is_param()
+                || flow.step_of(value).is_some_and(|step| {
+                    step.facts.read.is_some_and(|place| {
+                        matches!(flow.place(place), super::Place::Param { .. })
+                    })
+                });
+            if parameter_sourced {
+                parameter_destinations.insert(write.place);
+            }
             homes.insert(value, write.place);
             last[write.place.0 as usize] = Some(value);
         }
@@ -141,16 +151,16 @@ impl CleanupPlan {
             if matches!(points.resolve(drop.position), FireVerdict::Unresolved) {
                 return Err(format!("unresolved cleanup position {:?}", drop.position));
             }
-            let home = homes.get(&drop.target).copied().or_else(|| {
-                drop.target.as_param_index().and_then(|index| {
-                    flow.places
-                        .iter()
-                        .position(
-                            |p| matches!(p, super::Place::Param { index: n, .. } if *n == index),
-                        )
-                        .map(|index| PlaceId(index as u32))
-                })
-            });
+            let home = if let Some(index) = drop.target.as_param_index() {
+                flow.places
+                    .iter()
+                    .position(|p| matches!(p, super::Place::Param { index: n, .. } if *n == index))
+                    .map(|index| PlaceId(index as u32))
+            } else {
+                flow.local_of_decl(drop.target)
+                    .filter(|home| parameter_destinations.contains(home))
+                    .or_else(|| homes.get(&drop.target).copied())
+            };
             if let Some(binding) = drop.binding {
                 if home != Some(binding) {
                     return Err(format!(
@@ -164,6 +174,9 @@ impl CleanupPlan {
             let binding = home.filter(|place| {
                 matches!(drop.position, DropPosition::BlockStart { .. })
                     || drop.target.is_param()
+                    || flow.local_of_decl(drop.target).is_some_and(|home| {
+                        home == *place && parameter_destinations.contains(&home)
+                    })
                     || last[place.0 as usize]
                         .is_some_and(|value| value == drop.target || !targets.contains(&value))
             });
@@ -270,6 +283,124 @@ mod tests {
         let plan = CleanupPlan::resolve(&transformed, &cleanup, &pool)
             .expect("parameter operands must not index the instruction arena");
         assert_eq!(plan.releases, [ReleaseStorage::Binding(home)]);
+    }
+
+    fn direct_parameter_move_fixture()
+    -> (Flow, InternPool, FunctionSidecar, PlaceId, PlaceId, ValueId) {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let param = TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        );
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, false);
+        let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(local, false, str_ty, first, Span::EMPTY);
+        let replacement = builder.var_decl(local, false, str_ty, TirRef::param(0), Span::EMPTY);
+        let tir = builder.finish(&[decl]);
+        let flow = Flow::build(&tir, &pool);
+        let local_home = flow.resolve(local).expect("local place");
+        let transformed = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(decl),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect("direct parameter move must publish");
+        let param_home = transformed
+            .places
+            .iter()
+            .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
+            .map(|index| PlaceId(index as u32))
+            .expect("parameter place");
+        let cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        (
+            transformed,
+            pool,
+            cleanup,
+            param_home,
+            local_home,
+            ValueId::from_tir(decl),
+        )
+    }
+
+    #[test]
+    fn original_parameter_release_before_direct_move_uses_parameter_home() {
+        let (flow, pool, mut cleanup, param_home, _local_home, decl) =
+            direct_parameter_move_fixture();
+        cleanup.drops.push(DropOp {
+            position: DropPosition::BeforeStep { inst: decl },
+            target: ValueId::param(0),
+            binding: None,
+            span: Span::EMPTY,
+        });
+
+        let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("original release resolves");
+        assert_eq!(plan.releases, [ReleaseStorage::Binding(param_home)]);
+    }
+
+    #[test]
+    fn original_parameter_release_rejects_unrelated_local_binding() {
+        let (flow, pool, mut cleanup, _param_home, local_home, decl) =
+            direct_parameter_move_fixture();
+        cleanup.drops.push(DropOp {
+            position: DropPosition::BeforeStep { inst: decl },
+            target: ValueId::param(0),
+            binding: Some(local_home),
+            span: Span::EMPTY,
+        });
+
+        let error = match CleanupPlan::resolve(&flow, &cleanup, &pool) {
+            Ok(_) => panic!("a parameter release must not alias an unrelated local"),
+            Err(error) => error,
+        };
+        assert!(error.contains("does not belong"), "{error}");
+    }
+
+    #[test]
+    fn original_parameter_release_without_direct_move_uses_parameter_home() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let param = TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        );
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, false);
+        let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(local, false, str_ty, first, Span::EMPTY);
+        let tir = builder.finish(&[decl]);
+        let flow = Flow::build(&tir, &pool);
+        let param_home = flow
+            .places
+            .iter()
+            .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
+            .map(|index| PlaceId(index as u32))
+            .expect("parameter place");
+        let mut cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterStep {
+                inst: ValueId::from_tir(decl),
+            },
+            target: ValueId::param(0),
+            binding: None,
+            span: Span::EMPTY,
+        });
+
+        let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("original release resolves");
+        assert_eq!(plan.releases, [ReleaseStorage::Binding(param_home)]);
     }
 
     #[test]

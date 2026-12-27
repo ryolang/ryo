@@ -11,7 +11,7 @@ use super::super::FlowRegions;
 use super::super::{
     BranchState, Owner, OwnerState, Ownership, RegionStop, ReseatDrop, UNTRACKED_PLACE,
     check_use_moved, collect_region, drain_dying_views, flow_owner_place, needs_tracking,
-    owner_sort_key, prune_branch_dead_projections, walk_if_arm,
+    owner_sort_key, parameter_owner_place, prune_branch_dead_projections, walk_if_arm,
 };
 use super::Walk;
 use ryo_core::diag::DiagSink;
@@ -376,16 +376,21 @@ fn collect_arm_reseats(
                 continue;
             }
             let value = regions.assign_view(step.inst).value;
-            let inst = regions.inst(value);
-            if !needs_tracking(inst.ty, pool)
-                || (inst.tag == TirTag::Var
+            if !needs_tracking(regions.ty(value), pool)
+                || (!value.is_param()
+                    && regions.inst(value).tag == TirTag::Var
                     && flow
                         .step_of(value)
                         .is_some_and(|rhs| rhs.facts.read == Some(write.place)))
             {
                 continue;
             }
-            if let Some(place) = flow_owner_place(flow, value) {
+            let place = if parameter_owner_place(flow, value).is_some() {
+                Some(write.place)
+            } else {
+                flow_owner_place(flow, value)
+            };
+            if let Some(place) = place {
                 reseats.entry(write.place).or_default().push(Owner(place));
             }
         }
@@ -394,22 +399,23 @@ fn collect_arm_reseats(
 }
 
 /// Seat the value `init` resolves to as the current owner of the
-/// binding home place (the `VarDecl`/`Assign` step's write fact). The
-/// seat is the RESOLVED owner (a fresh temp for producers, the source
-/// binding's seated owner for `x = y`), never the home itself — free
-/// targets derived from it must map through the binding tables to the
-/// right home slot. After a consume, the source owner is `Moved`; the
-/// re-validated seat gives subsequent reads a `Valid` owner instead of
-/// tripping over the just-moved value.
-pub(crate) fn rebind_to_init(own: &mut Ownership, home: PlaceId, init: ValueId) -> Owner {
-    // The seat is the initializer EXPRESSION's own place: fresh for
-    // every rebind (a `Var` init seats the read's place — a slot
-    // distinct from the source binding's seated owner, so the source's
-    // `Moved` state is never resurrected), and value-identity for the
-    // free targets derived from it. A place-less initializer
+/// binding home place (the `VarDecl`/`Assign` step's write fact).
+/// Ordinary initializers retain their expression-place identity.
+/// Parameter-backed initializers instead seat the destination home,
+/// keeping the destination `Valid` without resurrecting the consumed
+/// parameter. Free targets derived from either seat map through the
+/// binding tables to the right home slot.
+pub(crate) fn rebind_to_init(
+    own: &mut Ownership,
+    home: PlaceId,
+    init: ValueId,
+    flow: &Flow,
+) -> Owner {
+    // Ordinary `Var` initializers seat the read's place, distinct from
+    // the source binding's seated owner. A place-less initializer
     // (error-shaped TIR) seats the shared untracked owner.
-    let owner = if init.is_param() {
-        own.underlying_owner(init)
+    let owner = if parameter_owner_place(flow, init).is_some() {
+        Owner(home)
     } else {
         match own.inst_place[init.index()] {
             Some(p) => Owner(p),

@@ -1322,3 +1322,23 @@ fn nested_match_sibling_last_use_preserves_return_cleanup_aot() {
         "after\n1 heap payload that needs cleanup\nafter\n",
     );
 }
+
+const PARAMETER_MOVE_CLEANUP_PATHS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn original(move p: str):\n\tprint(p + \"\\n\")\n\nfn conditional(move p: str, take: bool):\n\tmut destination = make(10)\n\tif take:\n\t\tdestination = p\n\tprint(destination + \"\\n\")\n\nfn choose(move p: str, first: bool):\n\tmut a = make(10)\n\tmut b = make(20)\n\tif first:\n\t\ta = p\n\telse:\n\t\tb = p\n\tprint(a + \"\\n\")\n\tprint(b + \"\\n\")\n\nfn main():\n\toriginal(make(0))\n\tconditional(make(1), false)\n\tconditional(make(2), true)\n\tchoose(make(3), true)\n\tchoose(make(4), false)\n";
+
+#[test]
+fn parameter_move_cleanup_paths_jit() {
+    assert_ryo_output(
+        "parameter_move_cleanup_paths.ryo",
+        PARAMETER_MOVE_CLEANUP_PATHS,
+        "0 heap payload that needs cleanup\n10 heap payload that needs cleanup\n2 heap payload that needs cleanup\n3 heap payload that needs cleanup\n20 heap payload that needs cleanup\n10 heap payload that needs cleanup\n4 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn parameter_move_cleanup_paths_aot() {
+    assert_match_aot_output(
+        "parameter_move_cleanup_paths_aot.ryo",
+        PARAMETER_MOVE_CLEANUP_PATHS,
+        "0 heap payload that needs cleanup\n10 heap payload that needs cleanup\n2 heap payload that needs cleanup\n3 heap payload that needs cleanup\n20 heap payload that needs cleanup\n10 heap payload that needs cleanup\n4 heap payload that needs cleanup\n",
+    );
+}

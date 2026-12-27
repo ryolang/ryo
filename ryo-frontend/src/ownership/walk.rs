@@ -761,7 +761,7 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            rebind_to_init(own, home, init);
+            rebind_to_init(own, home, init, self.flow);
         } else if self.pool.is_view(init_ty) {
             // P3 (final spec §3.2): binding a slice registers a
             // projection against the root owner (re-slices resolve
@@ -907,7 +907,7 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            rebind_to_init(own, home, view.value);
+            rebind_to_init(own, home, view.value, self.flow);
             let loop_carried = self
                 .active_loop_carried_homes
                 .iter()
@@ -1091,6 +1091,7 @@ impl<'a> Walk<'a> {
         let mut inout_uses: Vec<(Owner, Span)> = Vec::new();
         for (i, arg) in view.args.iter().enumerate() {
             if is_borrowed_scalar_param(view.name, self.pool, i)
+                && !arg.is_param()
                 && matches!(self.regions.inst(arg).tag, TirTag::StrConst)
             {
                 // Undo the lattice seeding from the StrConst step: the
@@ -1100,7 +1101,7 @@ impl<'a> Walk<'a> {
                 own.states.remove(&arg_owner);
             }
             let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
-            let arg_ty = self.regions.inst(arg).ty;
+            let arg_ty = self.regions.ty(arg);
             if mode == ParamMode::Inout {
                 // Rule 7 (M8.3): resolve an aliasing identity even for
                 // Copy scalars, which never enter the lattice — the
@@ -1180,6 +1181,7 @@ impl<'a> Walk<'a> {
             // M9: a needs-drop field read in a borrow-mode argument
             // borrows the ROOT struct owner for the call's duration.
             if mode == ParamMode::Borrow
+                && !arg.is_param()
                 && matches!(self.regions.inst(arg).tag, TirTag::FieldAccess)
             {
                 push_unique(&mut borrowed, own.underlying_owner(arg));
@@ -1189,7 +1191,10 @@ impl<'a> Walk<'a> {
             // borrow-mode arg READS the view's buffer at call time —
             // the view's ROOT owner is immutably borrowed for the outer
             // call's duration (E4).
-            if mode == ParamMode::Borrow && self.regions.inst(arg).tag == TirTag::Call {
+            if mode == ParamMode::Borrow
+                && !arg.is_param()
+                && self.regions.inst(arg).tag == TirTag::Call
+            {
                 let inner = self.regions.call_view(arg);
                 let vb_params = view_borrow_params(inner.name, self.pool);
                 if !vb_params.is_empty() {
@@ -1263,10 +1268,14 @@ impl<'a> Walk<'a> {
     /// projection's root owner when one exists. A borrow-mode union coercion
     /// uses its source operand's owner. Other arguments use their underlying owner.
     fn call_arg_owner(&self, own: &Ownership, mode: ParamMode, arg: ValueId) -> Owner {
-        if mode == ParamMode::Borrow && self.regions.inst(arg).tag == TirTag::ViewAsOwner {
+        if mode == ParamMode::Borrow
+            && !arg.is_param()
+            && self.regions.inst(arg).tag == TirTag::ViewAsOwner
+        {
             projection_root(own, self.regions, self.flow, self.pool, arg)
                 .unwrap_or_else(|| own.underlying_owner(arg))
         } else if mode == ParamMode::Borrow
+            && !arg.is_param()
             && self.regions.inst(arg).tag == TirTag::ErrorUnionCoerce
         {
             let TirData::UnOp(operand) = self.regions.inst(arg).data else {
@@ -1360,7 +1369,7 @@ impl<'a> Walk<'a> {
             let mut borrow_span = None;
             let mut move_span = None;
             for (i, arg) in view.args.iter().enumerate() {
-                if !needs_tracking(self.regions.inst(arg).ty, self.pool) {
+                if !needs_tracking(self.regions.ty(arg), self.pool) {
                     continue;
                 }
                 let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
@@ -1420,7 +1429,7 @@ impl<'a> Walk<'a> {
                 format!("cannot move {name} while a slice of it is live"),
             );
             for arg in &view.args {
-                if self.pool.is_view(self.regions.inst(arg).ty)
+                if self.pool.is_view(self.regions.ty(arg))
                     && projection_root(own, self.regions, self.flow, self.pool, arg) == Some(owner)
                 {
                     diag = diag.with_note(Some(self.regions.span(arg)), "slice passed here");
@@ -1442,7 +1451,7 @@ impl<'a> Walk<'a> {
         // Phase 3 — commit the moves.
         for (i, arg) in view.args.iter().enumerate() {
             let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
-            let arg_ty = self.regions.inst(arg).ty;
+            let arg_ty = self.regions.ty(arg);
             // E2 (final spec §3.3): slices cannot be passed to `move`
             // parameters. Backstop — sema rejects `move` on view-typed
             // parameters already.

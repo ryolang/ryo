@@ -443,6 +443,22 @@ pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<ValueId>) -> Option<Pla
     f.write.map(|w| w.place).or(f.view).or(f.read)
 }
 
+/// The original parameter place read by a direct operand or parameter-backed expression.
+pub(crate) fn parameter_owner_place(flow: &Flow, r: impl Into<ValueId>) -> Option<PlaceId> {
+    let r = r.into();
+    if let Some(index) = r.as_param_index() {
+        return flow
+            .places
+            .iter()
+            .position(|place| {
+                matches!(place, ryo_core::flow::Place::Param { index: param, .. } if *param == index)
+            })
+            .map(|place| PlaceId(place as u32));
+    }
+    let place = flow_owner_place(flow, r)?;
+    matches!(flow.place(place), ryo_core::flow::Place::Param { .. }).then_some(place)
+}
+
 /// One conditional-reseat observation, recorded by
 /// `analyze_if_cascade` after walking an if's arms. `reseat_owners` is the
 /// set of owners the binding was reseated TO across the arms;

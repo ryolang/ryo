@@ -25,8 +25,8 @@
 //! - TRANSFERS: `TransferReturn` (a `Move` hazard at a Return — ownership
 //!   moves to the caller; the callee must never release the transferred
 //!   buffer), `TransferCall` (a move argument / match consume), `Consume`
-//!   (an in-place consuming concat — the old buffer's ownership moves into
-//!   the result), and `TransferInoutWriteback` (an inout param's seated
+//!   (an in-place consuming concat or parameter-backed binding move), and
+//!   `TransferInoutWriteback` (an inout param's seated
 //!   value leaves through the write-back pointer at EVERY exit).
 //!
 //! **Checks** (each verdict is PROVEN VALID / PROVEN INVALID / NOT

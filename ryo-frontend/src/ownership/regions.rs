@@ -5,7 +5,7 @@
 //! and jump predecessors, keeping cleanup evidence on the same execution path.
 
 use ryo_core::flow::{BlockId, Flow, Place, Terminator, ValueId, ValueTable};
-use ryo_core::tir::{BindingId, TirTag};
+use ryo_core::tir::{BindingId, Span, TirTag};
 use ryo_core::types::TypeId;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -99,6 +99,13 @@ impl<'a> FlowRegions<'a> {
             return self.params()[index as usize].ty;
         }
         self.inst(value).ty
+    }
+
+    pub(crate) fn span(&self, value: ValueId) -> Span {
+        if let Some(index) = value.as_param_index() {
+            return self.params()[index as usize].span;
+        }
+        self.flow.values().span(value)
     }
 
     fn is_construct(&self, value: ValueId) -> bool {

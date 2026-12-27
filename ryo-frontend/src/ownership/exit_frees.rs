@@ -456,6 +456,9 @@ pub(crate) fn convert_honored_reseat_drops(
     assign_value_of: &HashMap<ValueId, ValueId>,
 ) {
     let binding_of_owner = |o: &Owner| -> Option<ValueId> {
+        if let ryo_core::flow::Place::Local { decl, .. } = flow.place(o.0) {
+            return Some(*decl);
+        }
         match o.inst_value(flow) {
             Some(r) => decl_of_init.get(&r).or(assign_value_of.get(&r)).copied(),
             None => None,
