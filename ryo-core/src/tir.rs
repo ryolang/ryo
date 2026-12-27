@@ -476,7 +476,10 @@ impl<R> TirData<R> {
                 start: start.map(&mut map),
                 end: end.map(&mut map),
             },
-            Self::FieldAccess { object, field_index } => TirData::FieldAccess {
+            Self::FieldAccess {
+                object,
+                field_index,
+            } => TirData::FieldAccess {
                 object: map(object),
                 field_index,
             },

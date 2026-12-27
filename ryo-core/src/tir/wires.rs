@@ -125,7 +125,11 @@ pub mod call_extra {
     }
 
     /// Decode a `Call` payload from its words.
-    pub fn decode<'a, R: ExtraValue>(words: &'a [u32]) -> CallView<'a, R> {
+    pub fn decode(words: &[u32]) -> CallView<'_, TirRef> {
+        decode_value(words)
+    }
+
+    pub fn decode_value<'a, R: ExtraValue>(words: &'a [u32]) -> CallView<'a, R> {
         if let Some(&argc) = words.get(3) {
             let argc = argc as usize;
             if let Some(args_end) = 4usize.checked_add(argc)

@@ -569,7 +569,7 @@ fn missing_copy_mutation_artifact(
 ) -> (Tir, InternPool, Flow, crate::tir::TirRef) {
     let fixture = required_mutation_fixture(call_kind, RequiredMutationReceiver::FirstLocal);
     let RequiredMutationFixture {
-        mut tir,
+        tir,
         pool,
         call,
         argument,
@@ -577,10 +577,9 @@ fn missing_copy_mutation_artifact(
         ..
     } = fixture;
     let mut flow = Flow::build(&tir, &pool);
-    tir.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
+    flow.values.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
     let step = flow.step_index_of(call).expect("call step") as usize;
     flow.steps[step].facts.mutations = None;
-    flow.source_stamp = tir.representation_stamp();
     flow.content_stamp = flow.representation_stamp();
     assert_eq!(flow.mutations(&flow.steps[step].facts).count(), 0);
     (tir, pool, flow, call)
@@ -629,15 +628,14 @@ fn flow_require_bindings_rejects_wrong_inout_mutation_storage() {
         RequiredMutationReceiver::FirstLocal,
     );
     let RequiredMutationFixture {
-        mut tir,
+        tir,
         pool,
         argument,
         second_local,
         ..
     } = fixture;
     let mut flow = Flow::build(&tir, &pool);
-    tir.instructions[argument.index()].data = crate::tir::TirData::Var(second_local);
-    flow.source_stamp = tir.representation_stamp();
+    flow.values.instructions[argument.index()].data = crate::tir::TirData::Var(second_local);
     flow.content_stamp = flow.representation_stamp();
     let error = flow
         .require_bindings(&tir, &pool)
@@ -677,7 +675,7 @@ fn flow_require_bindings_rejects_never_inout_to_placeless_copy() {
         RequiredMutationReceiver::FirstLocal,
     );
     let RequiredMutationFixture {
-        mut tir,
+        tir,
         pool,
         call,
         argument,
@@ -685,8 +683,7 @@ fn flow_require_bindings_rejects_never_inout_to_placeless_copy() {
         ..
     } = fixture;
     let mut flow = Flow::build(&tir, &pool);
-    tir.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
-    flow.source_stamp = tir.representation_stamp();
+    flow.values.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
     flow.content_stamp = flow.representation_stamp();
     assert!(flow.terms.iter().any(|term| matches!(
         term,

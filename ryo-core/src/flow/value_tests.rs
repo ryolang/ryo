@@ -28,10 +28,85 @@ fn values_decode_inline_and_wire_operands_without_tir() {
     let sum_id = ValueId::from_tir(sum);
     assert!(matches!(
         values.inst(sum_id).data,
-        TirData::BinOp { lhs, rhs } if lhs == ValueId::from_tir(one) && rhs == ValueId::from_tir(two)
+        TirData::<ValueId>::BinOp { lhs, rhs } if lhs == ValueId::from_tir(one) && rhs == ValueId::from_tir(two)
     ));
     let call = values.call_view(ValueId::from_tir(call));
     assert_eq!(call.args.at(0), sum_id);
     assert_eq!(call.modes.at(0), ParamMode::Borrow);
     assert_eq!(values.source(sum_id), sum);
+}
+
+#[test]
+fn enum_payload_operands_decode_as_flow_values() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let payload = b.int_const(7, int, Span::EMPTY);
+    let literal = b.enum_lit(int, 3, true, &[(0, payload)], Span::EMPTY);
+    let tir = b.finish(&[literal]);
+
+    let values = ValueTable::from_tir(&tir);
+    let view = values.enum_lit_view(ValueId::from_tir(literal));
+    assert_eq!(view.variant_index, 3);
+    assert_eq!(
+        view.fields().collect::<Vec<_>>(),
+        vec![(0, ValueId::from_tir(payload))]
+    );
+}
+
+fn inout_call_fixture() -> (Tir, InternPool, TirRef) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let x = pool.intern_str("x");
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let one = b.int_const(1, int, Span::EMPTY);
+    let decl = crate::tir::test_bindings::var_decl(&mut b, x, true, int, one, Span::EMPTY);
+    let binding = crate::tir::BindingId::from_index(0);
+    let arg = b.var(binding, int, Span::EMPTY);
+    let callee = pool.intern_str("callee");
+    let call = b.call(
+        DeclId::NONE,
+        callee,
+        &[arg],
+        &[ParamMode::Inout],
+        int,
+        Span::EMPTY,
+    );
+    (b.finish(&[decl, call]), pool, arg)
+}
+
+#[test]
+fn call_mutations_validate_after_tir_is_dropped() {
+    let (tir, pool, _) = inout_call_fixture();
+    let flow = Flow::build(&tir, &pool);
+    drop(tir);
+    flow.require_call_mutations(&pool).unwrap();
+}
+
+#[test]
+fn require_bindings_rejects_values_from_an_older_typed_body() {
+    let (mut tir, pool, arg) = inout_call_fixture();
+    let mut flow = Flow::build(&tir, &pool);
+    tir.instructions[arg.index()].data = TirData::Int(9);
+    flow.source_stamp = tir.representation_stamp();
+    flow.content_stamp = flow.representation_stamp();
+
+    let error = flow
+        .require_bindings(&tir, &pool)
+        .expect_err("stale Flow values must not be refreshed from edited TIR");
+    assert!(error.contains("value arena"), "{error}");
+}
+
+#[test]
+fn call_mutations_reject_values_changed_after_publication() {
+    let (tir, pool, arg) = inout_call_fixture();
+    let mut flow = Flow::build(&tir, &pool);
+    flow.values.instructions[arg.index()].data = TirData::Int(9);
+
+    let error = flow
+        .require_call_mutations(&pool)
+        .expect_err("edited Flow values must fail the publication stamp");
+    assert!(error.contains("changed after publication"), "{error}");
 }

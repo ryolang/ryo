@@ -50,7 +50,7 @@
 
 - [ ] **Step 1: Write failing conversion tests**
 
-Create `flow/value_tests.rs` and register `mod value_tests;` in `flow.rs`. Build one body with `1 + 2` and an `inout` call. Assert that `ValueId` is a different Rust type from `TirRef`, inline operands decode correctly, and call arguments decode without calling `Tir::inst` or `Tir::call_view`.
+Create `flow/value_tests.rs` and register `mod value_tests;` in `flow.rs`. Build one body with `1 + 2` and a borrowed call. Assert that `ValueId` is a different Rust type from `TirRef`, inline operands decode correctly, and call arguments decode without calling `Tir::inst` or `Tir::call_view`.
 
 ```rust
 #[test]
@@ -67,7 +67,7 @@ fn values_decode_inline_and_wire_operands_without_tir() {
         DeclId::NONE,
         callee,
         &[sum],
-        &[ParamMode::Inout],
+        &[ParamMode::Borrow],
         int,
         Span::EMPTY,
     );
@@ -78,11 +78,11 @@ fn values_decode_inline_and_wire_operands_without_tir() {
     let sum_id = ValueId::from_tir(sum);
     assert!(matches!(
         values.inst(sum_id).data,
-        TirData::BinOp { lhs, rhs } if lhs == ValueId::from_tir(one) && rhs == ValueId::from_tir(two)
+        TirData::<ValueId>::BinOp { lhs, rhs } if lhs == ValueId::from_tir(one) && rhs == ValueId::from_tir(two)
     ));
     let call = values.call_view(ValueId::from_tir(call));
     assert_eq!(call.args.at(0), sum_id);
-    assert_eq!(call.modes.at(0), ParamMode::Inout);
+    assert_eq!(call.modes.at(0), ParamMode::Borrow);
     assert_eq!(values.source(sum_id), sum);
 }
 ```
@@ -107,7 +107,7 @@ pub struct ValueId(NonZeroU32);
 
 impl ValueId {
     pub fn from_tir(value: TirRef) -> Self {
-        Self(NonZeroU32::new(value.raw()).expect("ValueId must be non-zero")
+        Self(NonZeroU32::new(value.raw()).expect("ValueId must be non-zero"))
     }
 
     pub fn raw(self) -> u32 {
@@ -152,10 +152,11 @@ impl ExtraValue for ValueId {
 
 Generalize `TirData` and `TypedInst` as `TirData<R = TirRef>` and `TypedInst<R = TirRef>`, replacing inline `TirRef` operands with `R`. Add `TirData::map_refs` to map every inline operand. Generalize `CallView<'a, R = TirRef>` so `args` is `ExtraList<'a, R>`, with `R: ExtraValue` on decoding methods. Apply the same default-generic rule to other TIR views as they are needed by later tasks; existing TIR callers keep their current types through the defaults.
 
-Implement `ValueTable` with `instructions`, `extra`, `spans`, and direct views:
+Implement `ValueTable` with `source_stamp`, `instructions`, `extra`, `spans`, and direct views:
 
 ```rust
 pub struct ValueTable {
+    source_stamp: u64,
     instructions: Vec<TypedInst<ValueId>>,
     extra: Vec<u32>,
     spans: Vec<Span>,
@@ -173,6 +174,7 @@ impl ValueTable {
             })
             .collect();
         Self {
+            source_stamp: tir.representation_stamp(),
             instructions,
             extra: tir.extra.clone(),
             spans: tir.spans.clone(),
@@ -192,12 +194,12 @@ impl ValueTable {
             TirData::Extra(range) => range,
             _ => unreachable!("Call must carry InstData::Extra"),
         };
-        crate::tir::call_extra::decode(&self.extra[range.as_range()])
+        crate::tir::call_extra::decode_value(&self.extra[range.as_range()])
     }
 }
 ```
 
-Store `values: ValueTable` in `Flow` and expose `Flow::values(&self) -> &ValueTable`. Build it once during `Flow::build`/`try_build` from the finished TIR. Preserve existing `Flow::extra` for switch block lists; value payloads use `ValueTable::extra` instead.
+Store `values: ValueTable` in `Flow` and expose `Flow::values(&self) -> &ValueTable`. Build it once during `Flow::build`/`try_build` from the finished TIR. Preserve existing `Flow::extra` for switch block lists; value payloads use `ValueTable::extra` instead. The value table retains its source stamp, and Flow's content stamp covers the value instructions, payloads, and spans. Validation rejects stale or edited value tables instead of refreshing them from TIR.
 
 - [ ] **Step 4: Run conversion and existing core tests**
 
@@ -254,7 +256,7 @@ fn inout_call_fixture() -> (Tir, InternPool) {
         int,
         Span::EMPTY,
     );
-    (b.finish(&[call]), pool)
+    (b.finish(&[decl, call]), pool)
 }
 
 #[test]
@@ -337,7 +339,7 @@ git worktree add /Users/pepe/Developer/ryo/.worktrees/feat-i-286-availability -b
 Cover one value used twice on different blocks, a use before production, an unavailable branch operand, a join with a missing argument, and a join with an incompatible type. Use a transformation to replace a value with `BinOp { lhs: sum, rhs: sum }` and prove multiple use succeeds. Assert the previous verified body remains usable after a failed replacement.
 
 ```rust
-fn sum_fixture() -> (Flow, InternPool, TirRef) {
+fn sum_fixture() -> (Flow, InternPool, TirRef, TirRef) {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let int = pool.int();
@@ -345,10 +347,11 @@ fn sum_fixture() -> (Flow, InternPool, TirRef) {
     let one = b.int_const(1, int, Span::EMPTY);
     let two = b.int_const(2, int, Span::EMPTY);
     let sum = b.binary(TirTag::IAdd, int, one, two, Span::EMPTY);
-    let ret = b.unary(TirTag::Return, int, sum, Span::EMPTY);
+    let other = b.int_const(4, int, Span::EMPTY);
+    let ret = b.unary(TirTag::Return, int, other, Span::EMPTY);
     let tir = b.finish(&[ret]);
     let flow = Flow::build(&tir, &pool);
-    (flow, pool, sum)
+    (flow, pool, sum, other)
 }
 
 fn branch_fixture() -> (Flow, InternPool) {
@@ -367,11 +370,12 @@ fn branch_fixture() -> (Flow, InternPool) {
 
 #[test]
 fn multiple_uses_verify_when_value_dominates_use() {
-    let (flow, pool, sum) = sum_fixture();
+    let (flow, pool, sum, other) = sum_fixture();
     let sum_id = ValueId::from_tir(sum);
+    let other_id = ValueId::from_tir(other);
     let updated = flow
         .transform()
-        .replace_value(sum_id, TirData::BinOp {
+        .replace_value(other_id, TirData::BinOp {
             lhs: sum_id,
             rhs: sum_id,
         })
@@ -576,7 +580,7 @@ git worktree add /Users/pepe/Developer/ryo/.worktrees/feat-i-286-codegen -b feat
 - Modify: `docs/dev/guide_compiler.md`
 - Modify: `docs/dev/architectural_fixes/pipeline_migration.md`
 - Modify: `ISSUES.md` through `scripts/issue.py`
-- Delete: `docs/superpowers/specs/2026-12-27-self-contained-flow-design.md` and this plan
+- Delete: `docs/superpowers/specs/2026-12-27-self_contained_flow_design.md` and this plan
 
 **Interfaces:**
 - Consumes: verified Flow bodies, places, joins, and cleanup sidecars.
@@ -627,6 +631,7 @@ Update the compiler guide and migration document with the value arena, availabil
 - [ ] **Step 6: Commit and open the closure PR**
 
 ```bash
+git rm docs/superpowers/specs/2026-12-27-self_contained_flow_design.md docs/superpowers/plans/2026-12-27-self_contained_flow.md
 git add ryo-backend/src/codegen docs/dev/guide_compiler.md docs/dev/architectural_fixes/pipeline_migration.md ISSUES.md
 git commit -m "refactor: emit code from self-contained Flow"
 git push -u origin feat/i-286-codegen

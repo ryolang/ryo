@@ -471,15 +471,20 @@ impl Flow {
         if self.source_body != tir.identity() || self.source_stamp != tir.representation_stamp() {
             return Err("Flow belongs to a different typed body version".into());
         }
+        self.require_current_values()
+    }
+
+    fn require_current_values(&self) -> Result<(), String> {
+        self.values.require_source(self.source_stamp)?;
         if self.content_stamp != self.representation_stamp() {
             return Err("Flow changed after publication; rebuild its analysis and cleanup".into());
         }
         Ok(())
     }
 
-    fn view_base_place(&self, tir: &Tir, mut value: TirRef) -> Option<PlaceId> {
+    fn view_base_place(&self, values: &ValueTable, mut value: ValueId) -> Option<PlaceId> {
         loop {
-            let inst = *tir.inst(value);
+            let inst = *values.inst(value);
             match inst.data {
                 crate::tir::TirData::Var(binding) => return self.resolve(binding),
                 crate::tir::TirData::FieldAccess { object, .. } => value = object,
@@ -492,17 +497,25 @@ impl Flow {
                     value = operand;
                 }
                 crate::tir::TirData::Slice { base, .. } => value = base,
-                _ => return self.temp_of(value),
+                _ => return self.temp_of(value.source()),
             }
         }
     }
 
-    fn validate_call_mutations(&self, tir: &Tir, pool: &InternPool) -> Result<(), String> {
+    pub fn require_call_mutations(&self, pool: &InternPool) -> Result<(), String> {
+        self.require_layout(pool)?;
+        self.require_current_values()?;
+        self.validate_call_mutations(pool)
+    }
+
+    fn validate_call_mutations(&self, pool: &InternPool) -> Result<(), String> {
+        let values = &self.values;
         for step in &self.steps {
-            if tir.inst(step.inst).tag != crate::tir::TirTag::Call {
+            let inst = ValueId::from_tir(step.inst);
+            if values.inst(inst).tag != crate::tir::TirTag::Call {
                 continue;
             }
-            let call = tir.call_view(step.inst);
+            let call = values.call_view(inst);
             let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
             let mut recorded = self.mutations(&step.facts);
             for (index, arg) in call.args.iter().enumerate() {
@@ -511,8 +524,11 @@ impl Flow {
                 {
                     continue;
                 }
-                let expected = self.view_base_place(tir, arg).ok_or_else(|| {
-                    format!("Flow call argument {arg:?} has no Flow place for required mutation")
+                let expected = self.view_base_place(values, arg).ok_or_else(|| {
+                    format!(
+                        "Flow call argument {:?} has no Flow place for required mutation",
+                        arg.source()
+                    )
                 })?;
                 if recorded.next() != Some(expected) {
                     return Err(format!(
@@ -532,7 +548,7 @@ impl Flow {
             let Terminator::Call { call: inst, .. } = term else {
                 continue;
             };
-            let call = tir.call_view(*inst);
+            let call = values.call_view(ValueId::from_tir(*inst));
             let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
             for (index, arg) in call.args.iter().enumerate() {
                 if call.modes.get(index) != Some(crate::tir::ParamMode::Inout)
@@ -540,8 +556,11 @@ impl Flow {
                 {
                     continue;
                 }
-                self.view_base_place(tir, arg).ok_or_else(|| {
-                    format!("Flow call argument {arg:?} has no Flow place for required mutation")
+                self.view_base_place(values, arg).ok_or_else(|| {
+                    format!(
+                        "Flow call argument {:?} has no Flow place for required mutation",
+                        arg.source()
+                    )
                 })?;
             }
         }
@@ -673,7 +692,7 @@ impl Flow {
                 ));
             }
         }
-        self.validate_call_mutations(tir, pool)?;
+        self.validate_call_mutations(pool)?;
         Ok(())
     }
 
