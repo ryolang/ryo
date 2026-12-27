@@ -121,7 +121,7 @@ pub(crate) fn analyze_loop(
                 continue;
             }
             let view = w.regions.assign_view(step.inst);
-            if w.regions.inst(view.value).tag != TirTag::Match {
+            if !view.value.is_param() && w.regions.inst(view.value).tag != TirTag::Match {
                 continue;
             }
             let Some(write) = step.facts.write else {
@@ -502,7 +502,8 @@ pub(crate) fn collect_loop_carried_owners(
                 let view = regions.assign_view(step.inst);
                 if w.decl_rank.get(&view.id).is_some_and(|r| *r < loop_rank) {
                     out.insert(view.value);
-                    if regions.inst(view.value).tag == TirTag::Match
+                    if !view.value.is_param()
+                        && regions.inst(view.value).tag == TirTag::Match
                         && let Some(write) = step.facts.write
                         && let Place::Local { decl, .. } = flow.place(write.place)
                     {

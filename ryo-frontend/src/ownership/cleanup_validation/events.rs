@@ -428,7 +428,8 @@ impl EventCollector<'_> {
                         continue;
                     };
                     let Some(sp) = (match flow.term(sw_block) {
-                        Terminator::Switch { scrutinee, .. } => flow_owner_place(flow, *scrutinee),
+                        Terminator::Switch { scrutinee, .. } => flow_owner_place(flow, *scrutinee)
+                            .or_else(|| parameter_owner_place(flow, *scrutinee)),
                         _ => None,
                     }) else {
                         continue;
@@ -446,6 +447,9 @@ impl EventCollector<'_> {
                 }
                 TirTag::Destructure => {
                     let Some(sp) = flow_owner_place(flow, regions.destructure_view(match_inst).rhs)
+                        .or_else(|| {
+                            parameter_owner_place(flow, regions.destructure_view(match_inst).rhs)
+                        })
                     else {
                         continue;
                     };

@@ -34,31 +34,31 @@ pub(super) fn check_operands_moved(
     let inst = *regions.inst(r);
     match inst.data {
         TirData::UnOp(o) => {
-            if needs_tracking(regions.inst(o).ty, pool) {
+            if needs_tracking(regions.ty(o), pool) {
                 check_use_moved(regions, pool, own, sink, o, regions.span(o));
             }
         }
         TirData::BinOp { lhs, rhs } => {
             for op in [lhs, rhs] {
-                if needs_tracking(regions.inst(op).ty, pool) {
+                if needs_tracking(regions.ty(op), pool) {
                     check_use_moved(regions, pool, own, sink, op, regions.span(op));
                 }
             }
         }
         TirData::Slice { base, start, end } => {
             // M8.4: slicing is a non-consuming read of the base.
-            if needs_tracking(regions.inst(base).ty, pool) {
+            if needs_tracking(regions.ty(base), pool) {
                 check_use_moved(regions, pool, own, sink, base, regions.span(base));
             }
             for bound in [start, end].into_iter().flatten() {
-                if needs_tracking(regions.inst(bound).ty, pool) {
+                if needs_tracking(regions.ty(bound), pool) {
                     check_use_moved(regions, pool, own, sink, bound, regions.span(bound));
                 }
             }
         }
         TirData::FieldAccess { object, .. } => {
             // M9: a field access reads its object (non-consuming).
-            if needs_tracking(regions.inst(object).ty, pool) {
+            if needs_tracking(regions.ty(object), pool) {
                 check_use_moved(regions, pool, own, sink, object, regions.span(object));
             }
         }

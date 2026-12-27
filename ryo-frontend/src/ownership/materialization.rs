@@ -49,7 +49,7 @@ pub(crate) fn is_materialize_call(
     let view = regions.call_view(r);
     (ids.str_from_view == Some(view.name) || ids.bytes_from_view == Some(view.name))
         && view.args.len() == 1
-        && pool.is_view(regions.inst(view.args.at(0)).ty)
+        && pool.is_view(regions.ty(view.args.at(0)))
 }
 
 /// True when `r` is a call to the `__ryo_str_to_bytes` bridge callee

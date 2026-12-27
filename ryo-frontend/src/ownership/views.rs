@@ -893,6 +893,9 @@ pub(crate) fn view_binding_targets(
     bindings: &HashMap<BindingId, HashSet<Option<ValueId>>>,
     init: ValueId,
 ) -> Option<HashSet<Option<ValueId>>> {
+    if init.is_param() {
+        return Some(HashSet::from([None]));
+    }
     match regions.inst(init).data {
         TirData::Var(name) => Some(
             bindings

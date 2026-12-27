@@ -46,6 +46,9 @@ pub(crate) fn struct_root(own: &Ownership, _tir: &FlowRegions, r: ValueId) -> Op
 /// rooted in an anonymous value.
 pub(crate) fn struct_base_name(regions: &FlowRegions, mut r: ValueId) -> Option<StringId> {
     loop {
+        if let Some(index) = r.as_param_index() {
+            return Some(regions.params()[index as usize].name);
+        }
         match regions.inst(r).data {
             TirData::FieldAccess { object, .. } => r = object,
             TirData::Var(id) => return Some(regions.binding_name(id)),
@@ -63,6 +66,10 @@ pub(crate) fn struct_base_name(regions: &FlowRegions, mut r: ValueId) -> Option<
 pub(crate) fn field_path_of(regions: &FlowRegions, mut r: ValueId) -> Option<Vec<u32>> {
     let mut path = Vec::new();
     loop {
+        if r.is_param() {
+            path.reverse();
+            return Some(path);
+        }
         match regions.inst(r).data {
             TirData::FieldAccess {
                 object,
@@ -97,7 +104,7 @@ pub(crate) fn consume_struct_lit_fields(
 ) {
     let view = regions.struct_lit_view(lit);
     for (_, value) in view.fields() {
-        if !needs_tracking(regions.inst(value).ty, pool) {
+        if !needs_tracking(regions.ty(value), pool) {
             continue;
         }
         let span = regions.span(value);
@@ -155,7 +162,7 @@ pub(crate) fn consume_enum_lit_fields(
     lit: ValueId,
 ) {
     for (_, value) in regions.enum_lit_view(lit).fields() {
-        if !needs_tracking(regions.inst(value).ty, pool) {
+        if !needs_tracking(regions.ty(value), pool) {
             continue;
         }
         let span = regions.span(value);
@@ -205,7 +212,7 @@ pub(crate) fn check_field_move_out(
     else {
         unreachable!("FieldAccess must carry TirData::FieldAccess");
     };
-    let obj_ty = regions.inst(object).ty;
+    let obj_ty = regions.ty(object);
     // Sema guarantees the object is a struct or enum-shaped aggregate;
     // match owner tokens use the same field-access convention for enums,
     // declared errors, error sets, and compiler-dispatched error unions.
@@ -280,7 +287,7 @@ pub(crate) fn analyze_destructure(
     let flow = w.flow;
     let view = w.regions.destructure_view(stmt);
     let rhs = view.rhs;
-    let rhs_ty = w.regions.inst(rhs).ty;
+    let rhs_ty = w.regions.ty(rhs);
     if needs_tracking(rhs_ty, w.pool) {
         let span = w.regions.span(stmt);
         let consumed_name = consumed_binding_name(w.regions, rhs);

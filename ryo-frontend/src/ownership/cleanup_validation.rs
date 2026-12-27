@@ -98,7 +98,7 @@
 //! verdict.
 
 use super::FlowRegions;
-use super::{Ownership, flow_owner_place};
+use super::{Ownership, flow_owner_place, parameter_owner_place};
 use ryo_core::flow::ValueId;
 pub(crate) use ryo_core::flow::fire_points::FirePoint as Point;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
@@ -668,7 +668,9 @@ pub(crate) fn place_roots(
         let Terminator::Switch { scrutinee, .. } = flow.term(sw_block) else {
             continue;
         };
-        if let Some(sp) = flow_owner_place(flow, *scrutinee) {
+        if let Some(sp) =
+            flow_owner_place(flow, *scrutinee).or_else(|| parameter_owner_place(flow, *scrutinee))
+        {
             for &tp in token_places {
                 if tp.0 as usize >= n {
                     continue;

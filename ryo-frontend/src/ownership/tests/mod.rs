@@ -5,6 +5,7 @@ mod cleanup_validation;
 pub(in crate::ownership) mod common;
 mod concat;
 mod dead_stores;
+mod direct_parameters;
 mod enums;
 mod error_path;
 mod flow_independence;

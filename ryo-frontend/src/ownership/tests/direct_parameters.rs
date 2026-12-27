@@ -1,0 +1,782 @@
+use super::super::*;
+use super::common::*;
+use ryo_core::extra::ExtraRange;
+use ryo_core::flow::Flow;
+use ryo_core::tir::{BindingId, ParamMode, TirBuilder, TirData, TirParam, TirRef, TirTag};
+use ryo_core::types::{EnumVariantDef, InternPool, StructFlags, TypeId, VariantKind};
+
+fn transformed(flow: &Flow, pool: &InternPool, target: TirRef, replacement: TirRef) -> Flow {
+    flow.transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(pool)
+        .expect("direct parameter operand must publish")
+}
+
+fn assert_clean(flow: &Flow, pool: &InternPool) {
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(flow, pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "direct parameter operand must preserve ownership: {diags:?}"
+    );
+}
+
+fn unary_str_fixture(
+    tag: TirTag,
+    result_ty: TypeId,
+    function_ty: TypeId,
+    mode: ParamMode,
+    parameter_backed: bool,
+) -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        mode,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], function_ty, Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let initial = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, false, str_ty, initial, Span::EMPTY);
+    let read = builder.var(
+        if parameter_backed {
+            BindingId::from_index(0)
+        } else {
+            local
+        },
+        str_ty,
+        Span::EMPTY,
+    );
+    let target = builder.push_typed(tag, TirData::UnOp(read), result_ty, Span::EMPTY);
+    let replacement =
+        builder.push_typed(tag, TirData::UnOp(TirRef::param(0)), result_ty, Span::EMPTY);
+    let root = if tag == TirTag::Return {
+        target
+    } else {
+        builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY)
+    };
+    let tir = builder.finish(&[decl, root]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn binary_fixture(tag: TirTag) -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let ty = if tag == TirTag::StrConcat {
+        pool.str_()
+    } else {
+        pool.bytes()
+    };
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), ty, false);
+    let initial = if tag == TirTag::StrConcat {
+        builder.str_const(pool.intern_str("heap payload"), ty, Span::EMPTY)
+    } else {
+        builder.bytes_const(pool.intern_str("heap payload"), ty, Span::EMPTY)
+    };
+    let suffix = if tag == TirTag::StrConcat {
+        builder.str_const(pool.intern_str(" suffix"), ty, Span::EMPTY)
+    } else {
+        builder.bytes_const(pool.intern_str(" suffix"), ty, Span::EMPTY)
+    };
+    let decl = builder.var_decl(local, false, ty, initial, Span::EMPTY);
+    let read = builder.var(local, ty, Span::EMPTY);
+    let target = builder.binary(tag, ty, read, suffix, Span::EMPTY);
+    let replacement = builder.binary(tag, ty, TirRef::param(0), suffix, Span::EMPTY);
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[decl, stmt]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn aggregate_fixture(enum_literal: bool) -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let int = pool.int();
+    let text_name = pool.intern_str("text");
+    let count_name = pool.intern_str("count");
+    let ty = if enum_literal {
+        let name = pool.intern_str("Pair");
+        let ty = pool.declare_enum(ryo_core::declaration::DeclId::synthetic(0), name);
+        let variant_name = pool.intern_str("Both");
+        pool.define_enum(
+            ty,
+            name,
+            &[EnumVariantDef {
+                name: variant_name,
+                kind: VariantKind::Tuple,
+                fields: vec![(text_name, str_ty), (count_name, int)],
+            }],
+            StructFlags::default(),
+        );
+        ty
+    } else {
+        pool.anon_struct(&[(text_name, str_ty), (count_name, int)])
+    };
+    let main = pool.intern_str("main");
+    let params = vec![
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("text"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        ),
+        TirParam::new(
+            BindingId::from_index(1),
+            pool.intern_str("count"),
+            int,
+            ParamMode::Borrow,
+            Span::EMPTY,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, pool.void(), Span::EMPTY);
+    let text = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let text_init = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let text_decl = builder.var_decl(text, false, str_ty, text_init, Span::EMPTY);
+    let count = test_declare(&mut builder, pool.intern_str("y"), int, false);
+    let count_init = builder.int_const(1, int, Span::EMPTY);
+    let count_decl = builder.var_decl(count, false, int, count_init, Span::EMPTY);
+    let text_read = builder.var(text, str_ty, Span::EMPTY);
+    let count_read = builder.var(count, int, Span::EMPTY);
+    let target = if enum_literal {
+        builder.enum_lit(
+            ty,
+            0,
+            false,
+            &[(0, text_read), (1, count_read)],
+            Span::EMPTY,
+        )
+    } else {
+        builder.struct_lit(ty, &[(0, text_read), (1, count_read)], Span::EMPTY)
+    };
+    let replacement = if enum_literal {
+        builder.enum_lit(
+            ty,
+            0,
+            false,
+            &[(0, TirRef::param(0)), (1, TirRef::param(1))],
+            Span::EMPTY,
+        )
+    } else {
+        builder.struct_lit(
+            ty,
+            &[(0, TirRef::param(0)), (1, TirRef::param(1))],
+            Span::EMPTY,
+        )
+    };
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[text_decl, count_decl, stmt]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn debug_repr_fixture() -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let text_name = pool.intern_str("text");
+    let pair = pool.anon_struct(&[(text_name, str_ty)]);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        pair,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), pair, Span::EMPTY);
+    let target = builder.push_typed(TirTag::DebugRepr, TirData::UnOp(read), str_ty, Span::EMPTY);
+    let replacement = builder.push_typed(
+        TirTag::DebugRepr,
+        TirData::UnOp(TirRef::param(0)),
+        str_ty,
+        Span::EMPTY,
+    );
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[stmt]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn error_message_fixture() -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let error_name = pool.intern_str("E");
+    let error = pool.declare_error(ryo_core::declaration::DeclId::synthetic(0), error_name);
+    let text_name = pool.intern_str("text");
+    pool.define_error(
+        error,
+        EnumVariantDef {
+            name: error_name,
+            kind: VariantKind::Tuple,
+            fields: vec![(text_name, str_ty)],
+        },
+    );
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        error,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), error, false);
+    let text = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let initial = builder.enum_lit(error, 0, false, &[(0, text)], Span::EMPTY);
+    let decl = builder.var_decl(local, false, error, initial, Span::EMPTY);
+    let read = builder.var(local, error, Span::EMPTY);
+    let target = builder.push_typed(
+        TirTag::ErrorMessage,
+        TirData::UnOp(read),
+        str_ty,
+        Span::EMPTY,
+    );
+    let replacement = builder.push_typed(
+        TirTag::ErrorMessage,
+        TirData::UnOp(TirRef::param(0)),
+        str_ty,
+        Span::EMPTY,
+    );
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[decl, stmt]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn error_union_fixture() -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let error_name = pool.intern_str("E");
+    let error = pool.declare_error(ryo_core::declaration::DeclId::synthetic(0), error_name);
+    pool.define_error(
+        error,
+        EnumVariantDef {
+            name: error_name,
+            kind: VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let set = pool.error_set(&[error]);
+    let union = pool.error_union(set, str_ty);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let initial = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, false, str_ty, initial, Span::EMPTY);
+    let read = builder.var(local, str_ty, Span::EMPTY);
+    let target = builder.error_union_coerce(read, union, Span::EMPTY);
+    let replacement = builder.error_union_coerce(TirRef::param(0), union, Span::EMPTY);
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[decl, stmt]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+fn slice_fixture() -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let int = pool.int();
+    let view = pool.str_view();
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let start = builder.int_const(0, int, Span::EMPTY);
+    let end = builder.int_const(1, int, Span::EMPTY);
+    let target = builder.slice(read, Some(start), Some(end), view, Span::EMPTY);
+    let replacement = builder.slice(TirRef::param(0), Some(start), Some(end), view, Span::EMPTY);
+    let tir = builder.finish(&[target]);
+    let flow = Flow::build(&tir, &pool);
+    (transformed(&flow, &pool, target, replacement), pool)
+}
+
+#[test]
+fn direct_parameter_str_concat_operand() {
+    let (flow, pool) = binary_fixture(TirTag::StrConcat);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_bytes_concat_operand() {
+    let (flow, pool) = binary_fixture(TirTag::BytesConcat);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_debug_repr_operand() {
+    let (flow, pool) = debug_repr_fixture();
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_error_message_operand() {
+    let (flow, pool) = error_message_fixture();
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_error_union_coerce_operand() {
+    let (flow, pool) = error_union_fixture();
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_struct_lit_payloads() {
+    let (flow, pool) = aggregate_fixture(false);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_enum_lit_payloads() {
+    let (flow, pool) = aggregate_fixture(true);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_return_is_rejected_by_availability() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], str_ty, Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let initial = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, false, str_ty, initial, Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let target = builder.push_typed(TirTag::Return, TirData::UnOp(read), str_ty, Span::EMPTY);
+    let replacement = builder.push_typed(
+        TirTag::Return,
+        TirData::UnOp(TirRef::param(0)),
+        str_ty,
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, target]);
+    let flow = Flow::build(&tir, &pool);
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect_err("direct Return operands are excluded by availability");
+    assert_eq!(error, "Flow terminator value does not match its Return");
+}
+
+#[test]
+fn direct_parameter_to_view_operand() {
+    let pool = InternPool::new();
+    let view = pool.str_view();
+    let void = pool.void();
+    let (flow, pool) = unary_str_fixture(TirTag::ToView, view, void, ParamMode::Borrow, true);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_slice_operand() {
+    let (flow, pool) = slice_fixture();
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_field_access_reports_root_name() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let text_name = pool.intern_str("text");
+    let pair = pool.anon_struct(&[(text_name, str_ty)]);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        pair,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), pair, Span::EMPTY);
+    let target = builder.field_access(read, 0, str_ty, Span::EMPTY);
+    let replacement = builder.field_access(TirRef::param(0), 0, str_ty, Span::EMPTY);
+    let dest = test_declare(&mut builder, pool.intern_str("y"), str_ty, false);
+    let dest_decl = builder.var_decl(dest, false, str_ty, target, Span::EMPTY);
+    let tir = builder.finish(&[dest_decl]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement);
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::MoveOutOfField)
+        .collect();
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected the field-move diagnostic: {diags:?}"
+    );
+    assert!(errors[0].message.contains("cannot move field `text`"));
+    assert!(errors[0].message.contains("f(p.text)"));
+}
+
+#[test]
+fn direct_parameter_view_binding_uses_non_local_storage() {
+    let mut pool = InternPool::new();
+    let view = pool.str_view();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        view,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), view, false);
+    let read = builder.var(BindingId::from_index(0), view, Span::EMPTY);
+    let decl = builder.var_decl(local, false, view, read, Span::EMPTY);
+    let replacement = builder.var_decl(local, false, view, TirRef::param(0), Span::EMPTY);
+    let tir = builder.finish(&[decl]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, decl, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    assert!(
+        sidecar
+            .drops
+            .iter()
+            .all(|drop| drop.target != ValueId::param(0)),
+        "caller-owned view storage must not be released: {:?}",
+        sidecar.drops
+    );
+}
+
+#[test]
+fn direct_parameter_materialize_view_does_not_warn() {
+    let mut pool = InternPool::new();
+    let view = pool.str_view();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        view,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), view, Span::EMPTY);
+    let callee = pool.intern_str("__ryo_str_from_view");
+    let call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &[read],
+        &[ParamMode::Borrow],
+        str_ty,
+        Span::EMPTY,
+    );
+    let replacement = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &[TirRef::param(0)],
+        &[ParamMode::Borrow],
+        str_ty,
+        Span::EMPTY,
+    );
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let decl = builder.var_decl(local, false, str_ty, call, Span::EMPTY);
+    let tir = builder.finish(&[decl]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, call, replacement);
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "direct view materialization must remain valid: {diags:?}"
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|diag| diag.code == DiagCode::RedundantMaterialize),
+        "a caller-owned view must not trigger a redundant-copy warning: {diags:?}"
+    );
+}
+
+#[test]
+fn direct_parameter_compound_assign_operand() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        int,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), int, true);
+    let initial = builder.int_const(1, int, Span::EMPTY);
+    let decl = builder.var_decl(local, true, int, initial, Span::EMPTY);
+    let read = builder.var(local, int, Span::EMPTY);
+    let target = builder.compound_assign(
+        local,
+        ryo_core::ast::CompoundOp::Add,
+        int,
+        read,
+        Span::EMPTY,
+    );
+    let replacement = builder.compound_assign(
+        local,
+        ryo_core::ast::CompoundOp::Add,
+        int,
+        TirRef::param(0),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, target]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_destructure_operand() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let int = pool.int();
+    let text_name = pool.intern_str("text");
+    let count_name = pool.intern_str("count");
+    let pair = pool.anon_struct(&[(text_name, str_ty), (count_name, int)]);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        pair,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), pair, false);
+    let text = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let count = builder.int_const(1, int, Span::EMPTY);
+    let initial = builder.struct_lit(pair, &[(0, text), (1, count)], Span::EMPTY);
+    let decl = builder.var_decl(local, false, pair, initial, Span::EMPTY);
+    let text_binding = test_declare(&mut builder, text_name, str_ty, false);
+    let count_binding = test_declare(&mut builder, count_name, int, false);
+    let read = builder.var(BindingId::from_index(0), pair, Span::EMPTY);
+    let text_token = builder.field_access(read, 0, str_ty, Span::EMPTY);
+    let count_token = builder.field_access(read, 1, int, Span::EMPTY);
+    let target = builder.destructure(
+        read,
+        &[
+            (0, Some(text_binding), str_ty),
+            (1, Some(count_binding), int),
+        ],
+        Span::EMPTY,
+    );
+    let replacement_text = builder.field_access(TirRef::param(0), 0, str_ty, Span::EMPTY);
+    let replacement_count = builder.field_access(TirRef::param(0), 1, int, Span::EMPTY);
+    let mut tir = builder.finish(&[decl, target]);
+    let range = ExtraRange {
+        offset: tir.extra.len() as u32,
+        len: 8,
+    };
+    tir.extra.extend_from_slice(&[
+        TirRef::param(0).raw(),
+        2,
+        0,
+        text_binding.raw() + 1,
+        str_ty.raw(),
+        1,
+        count_binding.raw() + 1,
+        int.raw(),
+    ]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(text_token),
+            flow.values().inst(ValueId::from_tir(replacement_text)).data,
+        )
+        .replace_value(
+            ValueId::from_tir(count_token),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_count))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(target),
+            TirData::Extra(range).map_refs(ValueId::from_tir),
+        )
+        .finish(&pool)
+        .expect("direct destructure operand must publish");
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_match_arm_result_is_rejected() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let condition = builder.bool_const(true, pool.bool_(), Span::EMPTY);
+    let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+    let second = builder.str_const(pool.intern_str("second"), str_ty, Span::EMPTY);
+    let target = builder.match_expr(
+        condition,
+        str_ty,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(first),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(second),
+            },
+        ],
+        Span::EMPTY,
+    );
+    let replacement = builder.match_expr(
+        condition,
+        str_ty,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(TirRef::param(0)),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(second),
+            },
+        ],
+        Span::EMPTY,
+    );
+    let stmt = builder.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+    let tir = builder.finish(&[stmt]);
+    let flow = Flow::build(&tir, &pool);
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect_err("direct Match arm results are excluded by checked publication");
+    assert_eq!(error, "malformed Match arm");
+}
+
+#[test]
+fn direct_parameter_loop_assignment_operand() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        int,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), int, true);
+    let initial = builder.int_const(1, int, Span::EMPTY);
+    let decl = builder.var_decl(local, true, int, initial, Span::EMPTY);
+    let condition = builder.bool_const(true, pool.bool_(), Span::EMPTY);
+    let read = builder.var(local, int, Span::EMPTY);
+    let target = builder.assign(local, int, read, Span::EMPTY);
+    let replacement = builder.assign(local, int, TirRef::param(0), Span::EMPTY);
+    let break_inst = builder.break_stmt(pool.void(), Span::EMPTY);
+    let loop_inst = builder.while_loop(condition, &[target, break_inst], pool.void(), Span::EMPTY);
+    let tir = builder.finish(&[decl, loop_inst]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_field_assignment_target() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let text_name = pool.intern_str("text");
+    let pair = pool.anon_struct(&[(text_name, str_ty)]);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        pair,
+        ParamMode::Inout,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), pair, Span::EMPTY);
+    let target = builder.field_access(read, 0, str_ty, Span::EMPTY);
+    let replacement = builder.field_access(TirRef::param(0), 0, str_ty, Span::EMPTY);
+    let value = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let assignment = builder.field_assign(target, value, str_ty, Span::EMPTY);
+    let tir = builder.finish(&[assignment]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement);
+    assert_clean(&flow, &pool);
+}

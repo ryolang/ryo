@@ -20,8 +20,8 @@ use super::{
     analyze_enum_lit, analyze_loop, analyze_match_switch, check_field_target_projected,
     check_source_projected, check_use_moved, consume_for_assignment, consume_struct_lit_fields,
     consume_underlying, consumed_binding_name, drain_dying_views, field_path_of, needs_tracking,
-    owner_name_for_diag, owner_sort_key, projection_root, push_unique, record_return_epilogue,
-    register_projection, rule7_owner_name, struct_base_name, struct_root,
+    owner_name_for_diag, owner_sort_key, parameter_owner_place, projection_root, push_unique,
+    record_return_epilogue, register_projection, rule7_owner_name, struct_base_name, struct_root,
 };
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
@@ -235,7 +235,9 @@ impl<'a> Walk<'a> {
                 for step in flow.block_steps(b) {
                     regions
                         .walk_child_operands(step.inst, &mut |child| {
-                            is_operand[child.index()] = true;
+                            if !child.is_param() {
+                                is_operand[child.index()] = true;
+                            }
                             Ok(())
                         })
                         .expect("verified Flow operands");
@@ -243,7 +245,9 @@ impl<'a> Walk<'a> {
                 if let Some(p) = flow.term_payload(b) {
                     regions
                         .walk_child_operands(p, &mut |child| {
-                            is_operand[child.index()] = true;
+                            if !child.is_param() {
+                                is_operand[child.index()] = true;
+                            }
                             Ok(())
                         })
                         .expect("verified Flow operands");
@@ -586,7 +590,7 @@ impl<'a> Walk<'a> {
                 // recorded by the RHS operand steps.
                 let view = self.regions.compound_assign_view(r);
                 debug_assert!(
-                    !needs_tracking(self.regions.inst(view.value).ty, self.pool),
+                    !needs_tracking(self.regions.ty(view.value), self.pool),
                     "compound-assign on Move-typed value reached ownership pass; \
                      sema should have rejected",
                 );
@@ -600,7 +604,7 @@ impl<'a> Walk<'a> {
                 self.seed_temp(own, r);
                 if let TirData::BinOp { lhs, rhs } = inst.data {
                     for op in [lhs, rhs] {
-                        if needs_tracking(self.regions.inst(op).ty, self.pool) {
+                        if needs_tracking(self.regions.ty(op), self.pool) {
                             check_use_moved(
                                 self.regions,
                                 self.pool,
@@ -616,7 +620,7 @@ impl<'a> Walk<'a> {
             TirTag::DebugRepr | TirTag::ErrorMessage => {
                 self.seed_temp(own, r);
                 if let TirData::UnOp(operand) = inst.data
-                    && needs_tracking(self.regions.inst(operand).ty, self.pool)
+                    && needs_tracking(self.regions.ty(operand), self.pool)
                 {
                     check_use_moved(
                         self.regions,
@@ -636,7 +640,7 @@ impl<'a> Walk<'a> {
             TirTag::ErrorUnionCoerce => {
                 self.seed_temp(own, r);
                 if let TirData::UnOp(operand) = inst.data
-                    && needs_tracking(self.regions.inst(operand).ty, self.pool)
+                    && needs_tracking(self.regions.ty(operand), self.pool)
                 {
                     let borrow_arg = self.borrow_only_union_coercion(r, operand);
                     let span = self.regions.span(operand);
@@ -1251,7 +1255,7 @@ impl<'a> Walk<'a> {
     fn borrow_only_union_coercion(&self, r: ValueId, operand: ValueId) -> bool {
         if !self
             .pool
-            .compatible(self.regions.inst(r).ty, self.regions.inst(operand).ty)
+            .compatible(self.regions.inst(r).ty, self.regions.ty(operand))
         {
             return false;
         }
@@ -1587,16 +1591,15 @@ impl<'a> Walk<'a> {
     /// leak the promotion buffer. The enclosing statement comes from
     /// the precomputed `stmt_of` table.
     fn record_promo_candidate(&mut self, own: &mut Ownership, view_inst: ValueId, base: ValueId) {
-        let base_inst = self.regions.inst(base);
         if !matches!(
-            self.pool.kind(base_inst.ty),
+            self.pool.kind(self.regions.ty(base)),
             TypeKind::Str | TypeKind::Bytes
         ) {
             return;
         }
         // The base read fact must name a borrowed param's place
         // directly (not a shadowing local seated on it).
-        let Some(base_place) = own.inst_place[base.index()] else {
+        let Some(base_place) = parameter_owner_place(self.flow, base) else {
             return;
         };
         let ryo_core::flow::Place::Param { index, .. } = self.flow.place(base_place) else {
