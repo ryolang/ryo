@@ -65,6 +65,7 @@
 
 use super::{BindingId, ChildKind, ExtraRange, Span, Tir, TirBuilder, TirData, TirRef, TirTag};
 use crate::ast::LitPattern;
+use crate::extra::ExtraValue;
 use crate::types::{InternPool, StringId, TypeId};
 
 /// Layout constants for the [`TirTag::Match`] wire; see the module
@@ -201,8 +202,8 @@ pub struct TypedMatchArm<'a> {
 /// `Vec`). `ty` is the match expression's result type, read from the
 /// `TypedInst.ty` slot.
 #[derive(Debug)]
-pub struct MatchView<'a> {
-    pub scrutinee: TirRef,
+pub struct MatchView<'a, R = TirRef> {
+    pub scrutinee: R,
     pub ty: TypeId,
     /// Arm words: `[arm_len, ...arm payload]` x `arm_count`, back to
     /// back.
@@ -210,7 +211,7 @@ pub struct MatchView<'a> {
     arm_count: usize,
 }
 
-impl<'a> MatchView<'a> {
+impl<'a, R: ExtraValue> MatchView<'a, R> {
     /// Number of arms.
     pub fn len(&self) -> usize {
         self.arm_count
@@ -223,7 +224,7 @@ impl<'a> MatchView<'a> {
     }
 
     /// Decoded arm at `index` (`index < len`), in written order.
-    pub fn arm(&self, index: usize) -> MatchArmView<'a> {
+    pub fn arm(&self, index: usize) -> MatchArmView<'a, R> {
         debug_assert!(index < self.arm_count, "match arm index out of range");
         let mut wire = self.wire;
         for _ in 0..index {
@@ -233,7 +234,7 @@ impl<'a> MatchView<'a> {
     }
 
     /// Arms in written order.
-    pub fn arms(&self) -> impl Iterator<Item = MatchArmView<'a>> + 'a {
+    pub fn arms(&self) -> impl Iterator<Item = MatchArmView<'a, R>> + 'a {
         let mut wire = self.wire;
         std::iter::from_fn(move || {
             if wire.is_empty() {
@@ -253,7 +254,7 @@ impl<'a> MatchView<'a> {
 /// [`bindings`][MatchArmView::bindings] — no per-arm allocation
 /// ([`EnumLitView`][crate::tir::EnumLitView] precedent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MatchArmView<'a> {
+pub struct MatchArmView<'a, R = TirRef> {
     pub span: Span,
     pub discriminant: Discriminant,
     /// `3 * binding_count` binding words (`field_index, id, ty` triples).
@@ -263,10 +264,10 @@ pub struct MatchArmView<'a> {
     /// by [`guards`][MatchArmView::guards].
     guards: &'a [u32],
     guard_count: usize,
-    pub body: MatchBodyView<'a>,
+    pub body: MatchBodyView<'a, R>,
 }
 
-impl<'a> MatchArmView<'a> {
+impl<'a, R> MatchArmView<'a, R> {
     /// Number of payload bindings.
     pub fn binding_count(&self) -> usize {
         self.bindings.len() / match_extra::BINDING_LEN
@@ -374,20 +375,20 @@ impl Iterator for MatchGuardIter<'_> {
 /// word, so the slice length IS the statement count and iterating
 /// allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchBodyView<'a> {
-    Expr(TirRef),
+pub enum MatchBodyView<'a, R = TirRef> {
+    Expr(R),
     Stmts(&'a [u32]),
 }
 
-impl MatchBodyView<'_> {
+impl<R: ExtraValue> MatchBodyView<'_, R> {
     /// The stmt refs of a statement-list body in order (empty for an
     /// expr body).
-    pub fn stmts(&self) -> impl Iterator<Item = TirRef> + '_ {
+    pub fn stmts(&self) -> impl Iterator<Item = R> + '_ {
         let words: &[u32] = match self {
             MatchBodyView::Expr(_) => &[],
             MatchBodyView::Stmts(w) => w,
         };
-        words.iter().copied().map(TirRef::from_raw)
+        words.iter().copied().map(R::from_extra)
     }
 }
 
@@ -645,7 +646,8 @@ impl Tir {
     /// Decode a [`TirTag::Match`] payload (M12). Borrows `extra`;
     /// allocates nothing — arms decode on demand by index (see
     /// [`MatchView`]).
-    pub fn match_view(&self, r: TirRef) -> MatchView<'_> {
+    pub fn match_view(&self, r: impl Into<TirRef>) -> MatchView<'_> {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Match));
         let range = match inst.data {
@@ -653,11 +655,10 @@ impl Tir {
             _ => unreachable!("Match must carry TirData::Extra"),
         };
         let slice = &self.extra[range.as_range()];
-        let scrutinee = TirRef::from_raw(slice[match_extra::SCRUTINEE]);
-        let arm_count = slice[match_extra::ARM_COUNT] as usize;
-        let wire = &slice[match_extra::ARMS_START..];
         #[cfg(debug_assertions)]
         {
+            let arm_count = slice[match_extra::ARM_COUNT] as usize;
+            let wire = &slice[match_extra::ARMS_START..];
             let mut pos = 0;
             for _ in 0..arm_count {
                 debug_assert!(pos < wire.len(), "match arm_count exceeds wire");
@@ -665,12 +666,7 @@ impl Tir {
             }
             debug_assert_eq!(pos, wire.len(), "match payload length mismatch");
         }
-        MatchView {
-            scrutinee,
-            ty: inst.ty,
-            wire,
-            arm_count,
-        }
+        decode_match_view(slice, inst.ty)
     }
 
     /// The owner tokens of a typed `Match` (M12): one [`TirRef`] per
@@ -736,13 +732,48 @@ impl Tir {
     }
 }
 
-/// Decode one length-prefixed arm out of the arm region. `slice` is
-/// the remaining arm words starting at this arm — its first word is
-/// `arm_len`, and exactly `arm_len` payload words follow — so the
-/// decoded arm occupies `slice[..=arm_len]` and the next arm (if any)
-/// begins at `slice[1 + arm_len..]`. A cursor that ends at
-/// `1 + arm_len` is a trusted-producer invariant.
-fn decode_match_arm(slice: &[u32]) -> MatchArmView<'_> {
+/// Decode a Match payload after applying the same arm validation as TIR.
+pub(crate) fn try_decode_match_view<'a, R: ExtraValue>(
+    words: &'a [u32],
+    ty: TypeId,
+    instruction_count: usize,
+) -> Result<MatchView<'a, R>, String> {
+    if words.len() < 2 || !valid_instruction_ref(words[match_extra::SCRUTINEE], instruction_count) {
+        return Err("malformed Match payload".into());
+    }
+    let arm_count = words[match_extra::ARM_COUNT] as usize;
+    if arm_count == 0 {
+        return Err("malformed Match payload: no arms".into());
+    }
+    let mut remaining = &words[match_extra::ARMS_START..];
+    for _ in 0..arm_count {
+        validate_match_arm(remaining, instruction_count)
+            .ok_or_else(|| "malformed Match arm".to_string())?;
+        let len = 1 + remaining[match_extra::ARM_LEN] as usize;
+        remaining = &remaining[len..];
+    }
+    if !remaining.is_empty() {
+        return Err("malformed Match payload length".into());
+    }
+    Ok(decode_match_view(words, ty))
+}
+
+pub(crate) fn decode_match_view<'a, R: ExtraValue>(
+    words: &'a [u32],
+    ty: TypeId,
+) -> MatchView<'a, R> {
+    let scrutinee = R::from_extra(words[match_extra::SCRUTINEE]);
+    let arm_count = words[match_extra::ARM_COUNT] as usize;
+    let wire = &words[match_extra::ARMS_START..];
+    MatchView {
+        scrutinee,
+        ty,
+        wire,
+        arm_count,
+    }
+}
+
+fn decode_match_arm<R: ExtraValue>(slice: &[u32]) -> MatchArmView<'_, R> {
     let arm_words = 1 + slice[match_extra::ARM_LEN] as usize;
     debug_assert!(
         slice.len() >= arm_words,
@@ -804,7 +835,7 @@ fn decode_match_arm(slice: &[u32]) -> MatchArmView<'_> {
     pos = guards_end;
     let body = match slice[pos] {
         match_extra::BODY_EXPR => {
-            let body = MatchBodyView::Expr(TirRef::from_raw(slice[pos + 1]));
+            let body = MatchBodyView::Expr(R::from_extra(slice[pos + 1]));
             pos += 2;
             body
         }

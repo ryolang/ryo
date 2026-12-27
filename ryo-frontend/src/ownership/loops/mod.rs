@@ -70,7 +70,12 @@ impl TirStmtList for ExtraList<'_, TirRef> {
 /// itself; a match/`and`/`or` condition cuts blocks and lands its test
 /// in the condition's join — recorded nowhere, so it is located by a
 /// bounded DFS (the condition region is acyclic and ends at the test).
-pub(crate) fn loop_test_block(flow: &Flow, loop_inst: TirRef, header: BlockId) -> BlockId {
+pub(crate) fn loop_test_block(
+    flow: &Flow,
+    loop_inst: impl Into<TirRef>,
+    header: BlockId,
+) -> BlockId {
+    let loop_inst = loop_inst.into();
     fn is_test(flow: &Flow, loop_inst: TirRef, b: BlockId) -> bool {
         matches!(
             flow.term(b),
@@ -147,10 +152,10 @@ pub(crate) fn analyze_loop(
     let mut loop_carried_homes = HashSet::new();
     for &b in &region {
         for step in w.flow.block_steps(b) {
-            if w.tir.inst(step.inst).tag != TirTag::Assign {
+            if w.tir.inst(step.inst.source()).tag != TirTag::Assign {
                 continue;
             }
-            let view = w.tir.assign_view(step.inst);
+            let view = w.tir.assign_view(step.inst.source());
             if w.tir.inst(view.value).tag != TirTag::Match {
                 continue;
             }
@@ -194,7 +199,7 @@ pub(crate) fn analyze_loop(
     // phase passes must re-walk these blocks, and the `processed` mark
     // gates the once-ever walks (the outer driver and enclosing arm
     // lists skip the region from then on).
-    w.loop_regions.push((loop_inst, region.clone()));
+    w.loop_regions.push((loop_inst.source(), region.clone()));
     w.active_loop_carried_homes.push(loop_carried_homes);
     // Structural whole-region test, never per-owner — the Flow IR
     // replacement for the old `!stmt_must_return(last body stmt)`: the
@@ -228,7 +233,7 @@ pub(crate) fn analyze_loop(
         &region,
         &snap,
         after_flows_off_end,
-        loop_inst,
+        loop_inst.source(),
         height_cap,
     )?;
     check_loop(
@@ -245,7 +250,7 @@ pub(crate) fn analyze_loop(
     w.active_loop_carried_homes.pop();
     // P4 (final spec §3.2): projections whose last read is inside this
     // loop (but whose creation is outside it) die at the loop's exit.
-    remove_loop_deferred_views(own, loop_inst);
+    remove_loop_deferred_views(own, loop_inst.source());
     for &b in region.iter().chain(cond_region.iter()) {
         w.mark_processed(b);
         // Re-stamp the finished region with the enclosing generation's
@@ -254,7 +259,7 @@ pub(crate) fn analyze_loop(
         // per-pass phase epochs above stay distinct.
         w.epoch[b.0 as usize] = epoch;
     }
-    w.last_inst = Some(loop_inst);
+    w.last_inst = Some(loop_inst.source());
     Ok(Some(exit))
 }
 
@@ -467,12 +472,12 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
             }
         });
         let claim = |nesting: &mut LoopNesting, r: TirRef| {
-            nesting.innermost[r.index()] = Some(loop_inst);
+            nesting.innermost[r.index()] = Some(loop_inst.source());
             nesting.depth[r.index()] = context_depth + 1;
         };
         for &rb in &region {
             for step in flow.block_steps(rb) {
-                claim(&mut nesting, step.inst);
+                claim(&mut nesting, step.inst.source());
             }
             // Structural payloads inside the region (a cond match, a
             // nested loop header, returns) nest at the region depth
@@ -482,7 +487,7 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
             if let Some(p) = flow.term_payload(rb) {
                 claim(&mut nesting, p);
             }
-            block_innermost[rb.0 as usize] = Some(loop_inst);
+            block_innermost[rb.0 as usize] = Some(loop_inst.source());
             block_depth[rb.0 as usize] = context_depth + 1;
         }
         // For-range bounds: evaluated once in the pre-header but
@@ -517,17 +522,17 @@ pub(crate) fn collect_loop_carried_owners(tir: &Tir, flow: &Flow, w: &Walk<'_>) 
         };
         for &b in region {
             for step in flow.block_steps(b) {
-                if tir.inst(step.inst).tag != TirTag::Assign {
+                if tir.inst(step.inst.source()).tag != TirTag::Assign {
                     continue;
                 }
-                let view = tir.assign_view(step.inst);
+                let view = tir.assign_view(step.inst.source());
                 if w.decl_rank.get(&view.id).is_some_and(|r| *r < loop_rank) {
                     out.insert(view.value);
                     if tir.inst(view.value).tag == TirTag::Match
                         && let Some(write) = step.facts.write
                         && let Place::Local { decl, .. } = flow.place(write.place)
                     {
-                        out.insert(*decl);
+                        out.insert(decl.source());
                     }
                 }
             }

@@ -50,7 +50,10 @@ impl Ctx {
 }
 
 fn step_insts(flow: &Flow, b: BlockId) -> Vec<crate::tir::TirRef> {
-    flow.block_steps(b).iter().map(|s| s.inst).collect()
+    flow.block_steps(b)
+        .iter()
+        .map(|s| s.inst.source())
+        .collect()
 }
 
 #[test]
@@ -750,7 +753,7 @@ fn bool_and_chain_split_pins_join_pred_shape() {
         assert_ne!(rhs, join);
         assert!(matches!(flow.term(rhs), Terminator::Goto { target } if *target == join));
         assert!(preds.contains(&rhs));
-        assert_eq!(flow.block_steps(join)[0].inst, merge);
+        assert_eq!(flow.block_steps(join)[0].inst.source(), merge);
     }
 }
 
@@ -1016,7 +1019,7 @@ fn bool_or_with_nested_and_rhs_reaches_join_through_nested_blocks() {
     // merged or value as its first step.
     let and_join = flow.step_block_of(and).expect("and merge step");
     let or_join = flow.step_block_of(or).expect("or merge step");
-    assert_eq!(flow.block_steps(or_join)[0].inst, or);
+    assert_eq!(flow.block_steps(or_join)[0].inst.source(), or);
     // The or-join's two predecessors: the or-split block and the
     // fallthrough from the nested and-join (not from the or's rhs
     // block directly).
@@ -1262,6 +1265,7 @@ fn flow_rejects_cross_body_binding_id() {
 
 fn restamp_malformed_artifact(flow: &mut Flow, tir: &crate::tir::Tir) {
     flow.content_stamp = flow.representation_stamp();
+    flow.source_execution_stamp = flow.content_stamp;
     flow.require_body(tir)
         .expect("malformed identity data must reach require_bindings");
 }
@@ -1380,7 +1384,7 @@ fn flow_rejects_token_with_wrong_owner_instruction() {
     let Place::Token { inst, .. } = &mut malformed.places[token_place.0 as usize] else {
         panic!("fixture must contain a token")
     };
-    *inst = second_owner;
+    *inst = ValueId::from_tir(second_owner);
     restamp_malformed_artifact(&mut malformed, &tir);
     malformed
         .require_bindings(&tir, &cx.pool)

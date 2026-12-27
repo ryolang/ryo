@@ -313,7 +313,7 @@ pub(crate) fn analyze_match_switch(
                         .flow
                         .block_steps(block)
                         .iter()
-                        .any(|step| step.inst == *decl)
+                        .any(|step| step.inst.source() == *decl)
                     {
                         return None;
                     }

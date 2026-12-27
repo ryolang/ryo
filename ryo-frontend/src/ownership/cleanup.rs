@@ -766,19 +766,19 @@ pub(crate) fn collect_named_inits(tir: &Tir, flow: &Flow) -> HashSet<TirRef> {
     let mut set = HashSet::new();
     for b in flow.forward_order() {
         for step in flow.block_steps(b) {
-            match tir.inst(step.inst).tag {
+            match tir.inst(step.inst.source()).tag {
                 TirTag::VarDecl => {
-                    set.insert(tir.var_decl_view(step.inst).initializer);
+                    set.insert(tir.var_decl_view(step.inst.source()).initializer);
                 }
                 TirTag::Assign => {
-                    set.insert(tir.assign_view(step.inst).value);
+                    set.insert(tir.assign_view(step.inst.source()).value);
                 }
                 TirTag::Destructure => {
                     // M10: a destructured rhs is "named" by the
                     // destructure — the anon-temp pass must skip it or
                     // it would schedule a whole-struct Free on top of
                     // the field moves (double-free).
-                    set.insert(tir.destructure_view(step.inst).rhs);
+                    set.insert(tir.destructure_view(step.inst.source()).rhs);
                 }
                 _ => {}
             }
@@ -846,9 +846,10 @@ pub(crate) fn record_return_epilogue(
     // it — so the subtree's max rank is the value step's stamp. No
     // TIR operand recursion.
     let ret_rank = match tir.inst(return_stmt).data {
-        ryo_core::tir::TirData::UnOp(value) => {
-            flow.step_of(value).map(|s| rank(s.inst)).unwrap_or(0)
-        }
+        ryo_core::tir::TirData::UnOp(value) => flow
+            .step_of(value)
+            .map(|s| rank(s.inst.source()))
+            .unwrap_or(0),
         _ => rank(return_stmt),
     };
 

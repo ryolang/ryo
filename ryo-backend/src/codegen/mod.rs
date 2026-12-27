@@ -699,9 +699,11 @@ impl<M: Module> Codegen<M> {
             let calls = flow
                 .steps
                 .iter()
-                .filter_map(|step| (tir.inst(step.inst).tag == TirTag::Call).then_some(step.inst))
+                .filter_map(|step| {
+                    (tir.inst(step.inst.source()).tag == TirTag::Call).then_some(step.inst.source())
+                })
                 .chain(flow.terms.iter().filter_map(|term| match term {
-                    ryo_core::flow::Terminator::Call { call, .. } => Some(*call),
+                    ryo_core::flow::Terminator::Call { call, .. } => Some(call.source()),
                     _ => None,
                 }));
             for inst in calls {

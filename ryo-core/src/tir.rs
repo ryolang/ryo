@@ -91,6 +91,12 @@ impl ExtraValue for TirRef {
     }
 }
 
+impl From<&TirRef> for TirRef {
+    fn from(value: &TirRef) -> Self {
+        *value
+    }
+}
+
 impl TirRef {
     fn from_index(idx: usize) -> Self {
         let raw = u32::try_from(idx).expect("TirRef index out of range (>= 2^32)");
@@ -659,7 +665,8 @@ impl Tir {
     /// guard here: `TirRef` is a `NonZeroU32` newtype, so slot 0 (the
     /// reserved arena sentinel) is unconstructible — `from_raw(0)`
     /// and `from_index(0)` already panic at construction.
-    pub fn inst(&self, r: TirRef) -> &TypedInst {
+    pub fn inst(&self, r: impl Into<TirRef>) -> &TypedInst {
+        let r = r.into();
         assert!(
             !r.is_param(),
             "Tir::inst called with a param sentinel ref (raw={}); \
@@ -671,7 +678,8 @@ impl Tir {
 
     /// Look up the source span for `r`. Same param-sentinel contract
     /// as [`Tir::inst`].
-    pub fn span(&self, r: TirRef) -> Span {
+    pub fn span(&self, r: impl Into<TirRef>) -> Span {
+        let r = r.into();
         assert!(
             !r.is_param(),
             "Tir::span called with a param sentinel ref (raw={}); \
@@ -1716,9 +1724,11 @@ pub use dump::{TirDump, dump};
 mod tests;
 
 mod destructure;
+pub(crate) use destructure::destructure_extra;
 pub use destructure::{DestructureField, DestructureView};
 
 mod match_;
+pub(crate) use match_::try_decode_match_view;
 pub use match_::{
     Discriminant, MatchArmView, MatchBinding, MatchBodyView, MatchView, TypedMatchArm,
     TypedMatchBody, match_extra,

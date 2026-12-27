@@ -13,7 +13,11 @@ impl Flow {
         self.blocks.hash(&mut hash);
         self.steps.hash(&mut hash);
         self.terms.hash(&mut hash);
+        self.joins.hash(&mut hash);
+        self.join_args.hash(&mut hash);
+        self.forward_order.hash(&mut hash);
         self.places.hash(&mut hash);
+        self.binding_types.hash(&mut hash);
         self.binding_places.len().hash(&mut hash);
         for entry in &self.binding_places {
             match entry {

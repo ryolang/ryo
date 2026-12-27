@@ -79,7 +79,7 @@
 //!   not events — a pair whose distinct targets are all elided literals
 //!   can never double-fire (both emissions would be immediate returns).
 
-use super::{BlockId, DropPosition, Flow, Terminator};
+use super::{BlockId, DropPosition, Flow, Terminator, ValueId};
 use crate::tir::TirRef;
 
 /// An exact executable point: ordinals run `0..=n_steps` in a block —
@@ -157,7 +157,7 @@ impl<'f> FirePoints<'f> {
     pub fn new(flow: &'f Flow) -> Self {
         let mut step_roots = Vec::with_capacity(flow.steps.len());
         for s in &flow.steps {
-            let root = match flow.parent_of(s.inst) {
+            let root = match flow.parent_of(s.inst.source()) {
                 None => true,
                 Some(p) => flow.step_of(p).is_none() && flow.term_block_of(p).is_none(),
             };
@@ -275,7 +275,7 @@ impl<'f> FirePoints<'f> {
                     loop_inst: li,
                     exit,
                     ..
-                } if *li == loop_inst => return Some(*exit),
+                } if *li == ValueId::from_tir(loop_inst) => return Some(*exit),
                 _ => stack.extend_from_slice(self.flow.successors(b)),
             }
         }
@@ -319,13 +319,13 @@ impl<'f> FirePoints<'f> {
                 match_inst,
                 join: Some(join),
                 ..
-            } if *match_inst == inst => FireVerdict::Resolved(FirePoint {
+            } if *match_inst == ValueId::from_tir(inst) => FireVerdict::Resolved(FirePoint {
                 block: *join,
                 ordinal: 0,
             }),
             // Every arm diverges: the continuation is unreachable and
             // the anchor can never fire.
-            Terminator::Switch { match_inst, .. } if *match_inst == inst => {
+            Terminator::Switch { match_inst, .. } if *match_inst == ValueId::from_tir(inst) => {
                 FireVerdict::ResolvedPerArm(Vec::new())
             }
             // A loop completes at its exit block. A compound condition
@@ -345,7 +345,7 @@ impl<'f> FirePoints<'f> {
                             ordinal: 0,
                         })
                     }
-                    _ => match self.loop_test_exit(*header, *loop_inst) {
+                    _ => match self.loop_test_exit(*header, loop_inst.source()) {
                         Some(exit) => FireVerdict::Resolved(FirePoint {
                             block: exit,
                             ordinal: 0,

@@ -27,10 +27,10 @@ impl Flow {
                 let _ = writeln!(
                     text,
                     "    {:?} {:?} {:?} @ {:?}",
-                    step.inst,
-                    tir.inst(step.inst).tag,
+                    step.inst.source(),
+                    tir.inst(step.inst.source()).tag,
                     step.facts,
-                    tir.span(step.inst)
+                    tir.span(step.inst.source())
                 );
             }
             let _ = writeln!(

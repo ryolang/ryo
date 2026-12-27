@@ -245,7 +245,7 @@ impl StepIndex {
         for b in flow.forward_order() {
             for (i, s) in flow.block_steps(b).iter().enumerate() {
                 debug_assert!(
-                    map.insert(s.inst, (b, i as u32)).is_none(),
+                    map.insert(s.inst.source(), (b, i as u32)).is_none(),
                     "one step per instruction"
                 );
             }
@@ -445,7 +445,7 @@ pub(crate) fn generation_table(
                 if !matches!(
                     producer_tag,
                     TirTag::Var | TirTag::StrConst | TirTag::BytesConst
-                ) && let Some((b, ord)) = idx.get(*producer)
+                ) && let Some((b, ord)) = idx.get(producer.source())
                 {
                     // Static strings and bytes have no allocation to
                     // release, so they create no storage obligation.
@@ -623,19 +623,23 @@ pub(crate) fn place_roots(
     }
     for place in flow.places.iter() {
         if let Place::Local { decl, .. } = place {
-            if !lineage_decls.insert(*decl) {
+            if !lineage_decls.insert(decl.source()) {
                 continue;
             }
-            let Some(home) = flow.local_of_decl(*decl) else {
+            let Some(home) = flow.local_of_decl(decl.source()) else {
                 continue;
             };
             // The declaring VarDecl's initializer seats into the home.
-            if tir.inst(*decl).tag == TirTag::VarDecl {
-                seat(&mut parent, home, tir.var_decl_view(*decl).initializer);
+            if tir.inst(decl.source()).tag == TirTag::VarDecl {
+                seat(
+                    &mut parent,
+                    home,
+                    tir.var_decl_view(decl.source()).initializer,
+                );
             }
             // Every Assign the walk stamped with this binding seats its
             // value.
-            for &assign in reassign_orders.get(decl).into_iter().flatten() {
+            for &assign in reassign_orders.get(&decl.source()).into_iter().flatten() {
                 if tir.inst(assign).tag == TirTag::Assign {
                     seat(&mut parent, home, tir.assign_view(assign).value);
                 }
@@ -803,7 +807,7 @@ pub(crate) fn validate_positions(
                 scrutinee, arms, ..
             } => {
                 for i in arms.as_range() {
-                    arm_scrutinees.push((BlockId(flow.extra[i]), *scrutinee));
+                    arm_scrutinees.push((BlockId(flow.extra[i]), scrutinee.source()));
                 }
             }
             _ => {}
@@ -953,7 +957,7 @@ fn reseat_cuts(flow: &Flow, index: &StepIndex, roots: &[u32]) -> HashMap<u32, Ve
                 write.kind,
                 WriteKind::Replace | WriteKind::FieldReplace { .. }
             )
-            && let Some(point) = index.get(step.inst)
+            && let Some(point) = index.get(step.inst.source())
         {
             cuts.entry(roots[write.place.0 as usize])
                 .or_default()

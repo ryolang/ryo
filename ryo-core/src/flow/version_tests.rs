@@ -581,6 +581,7 @@ fn missing_copy_mutation_artifact(
     let step = flow.step_index_of(call).expect("call step") as usize;
     flow.steps[step].facts.mutations = None;
     flow.content_stamp = flow.representation_stamp();
+    flow.source_execution_stamp = flow.content_stamp;
     assert_eq!(flow.mutations(&flow.steps[step].facts).count(), 0);
     (tir, pool, flow, call)
 }
@@ -637,6 +638,7 @@ fn flow_require_bindings_rejects_wrong_inout_mutation_storage() {
     let mut flow = Flow::build(&tir, &pool);
     flow.values.instructions[argument.index()].data = crate::tir::TirData::Var(second_local);
     flow.content_stamp = flow.representation_stamp();
+    flow.source_execution_stamp = flow.content_stamp;
     let error = flow
         .require_bindings(&tir, &pool)
         .expect_err("a nonempty mutation list must name the argument's actual storage");
@@ -685,6 +687,7 @@ fn flow_require_bindings_rejects_never_inout_to_placeless_copy() {
     let mut flow = Flow::build(&tir, &pool);
     flow.values.instructions[argument.index()].data = crate::tir::TirData::Var(copy_binding);
     flow.content_stamp = flow.representation_stamp();
+    flow.source_execution_stamp = flow.content_stamp;
     assert!(flow.terms.iter().any(|term| matches!(
         term,
         super::Terminator::Call { call: term_call, .. } if *term_call == call

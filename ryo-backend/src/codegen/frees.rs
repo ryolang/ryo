@@ -292,7 +292,7 @@ impl<M: Module> Codegen<M> {
                     if let Some(binding) = flow.place(*base).binding_id() {
                         mutated[binding.index()] = true;
                     }
-                    let value = match tir.inst(step.inst).data {
+                    let value = match tir.inst(step.inst.source()).data {
                         TirData::Slice { base, .. } | TirData::UnOp(base) => base,
                         _ => unreachable!("view step has a base operand"),
                     };
@@ -587,12 +587,12 @@ impl<M: Module> Codegen<M> {
             // In-place mutations (compound assign, push, field writes)
             // preserve storage identity — they register nothing, as
             // before.
-            let value = match (tir.inst(step.inst).tag, write.kind) {
+            let value = match (tir.inst(step.inst.source()).tag, write.kind) {
                 (TirTag::VarDecl, ryo_core::flow::WriteKind::Init) => {
-                    tir.var_decl_view(step.inst).initializer
+                    tir.var_decl_view(step.inst.source()).initializer
                 }
                 (TirTag::Assign, ryo_core::flow::WriteKind::Replace) => {
-                    tir.assign_view(step.inst).value
+                    tir.assign_view(step.inst.source()).value
                 }
                 _ => continue,
             };
@@ -602,8 +602,8 @@ impl<M: Module> Codegen<M> {
             inst_ids[value.index()] = Some(binding);
             // A release may target the declaring `VarDecl` itself — the
             // seat of a binding whose owner is the binding's home place.
-            if tir.inst(step.inst).tag == TirTag::VarDecl {
-                inst_ids[step.inst.index()] = Some(binding);
+            if tir.inst(step.inst.source()).tag == TirTag::VarDecl {
+                inst_ids[step.inst.source().index()] = Some(binding);
             }
         }
         (inst_ids, param_ids)
@@ -811,7 +811,7 @@ impl<M: Module> Codegen<M> {
             let Some(read) = step.facts.read else {
                 continue;
             };
-            let mut cursor = step.inst;
+            let mut cursor = step.inst.source();
             while let Some(parent) = flow.parent_of(cursor) {
                 if tir.inst(parent).tag == TirTag::Assign
                     && flow

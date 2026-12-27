@@ -428,7 +428,7 @@ fn naive_place_roots(
                 seat(&mut parent, home, tir.var_decl_view(*decl).initializer);
             }
             for (slot, bound) in sidecar.assign_binding.iter().enumerate() {
-                if *bound == Some(*decl) {
+                if *bound == Some(decl.source()) {
                     let assign = TirRef::from_raw(slot as u32);
                     if tir.inst(assign).tag == TirTag::Assign {
                         seat(&mut parent, home, tir.assign_view(assign).value);
@@ -500,7 +500,7 @@ fn main():
         if let Place::Local { decl, name, .. } = place
             && pool.str(*name) == "s"
         {
-            Some(*decl)
+            Some(decl.source())
         } else {
             None
         }
@@ -565,14 +565,17 @@ fn main():
             .iter()
             .enumerate()
             .filter(|(slot, bound)| {
-                **bound == Some(*decl)
+                **bound == Some(decl.source())
                     && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
             })
             .map(|(slot, _)| TirRef::from_raw(slot as u32))
             .collect();
         saw_repeated_reassignment |= expected.len() >= 2;
         assert_eq!(
-            reassign_orders.get(decl).map(Vec::as_slice).unwrap_or(&[]),
+            reassign_orders
+                .get(&decl.source())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             expected,
             "shared assignments must match the sidecar scan for {decl:?}"
         );
@@ -1039,7 +1042,7 @@ fn view_protection_flags_release_before_view_use() {
                         // the fixture's single body
                         !t.body_stmts().is_empty()
                     })
-                    .map(|t| t.inst(s.inst).tag);
+                    .map(|t| t.inst(s.inst.source()).tag);
                 matches!(tag, Some(ryo_core::tir::TirTag::Var))
             })
         })

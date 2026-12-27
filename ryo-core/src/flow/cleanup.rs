@@ -1,7 +1,7 @@
 //! Resolve cleanup storage before machine-code emission.
 
 use super::{
-    DropPosition, Flow, PlaceId, WriteKind,
+    DropPosition, Flow, PlaceId, ValueId, WriteKind,
     fire_points::{FirePoints, FireVerdict},
 };
 use crate::ownership::FunctionSidecar;
@@ -59,12 +59,12 @@ impl CleanupPlan {
             let Some(write) = step.facts.write else {
                 continue;
             };
-            let value = match (tir.inst(step.inst).tag, write.kind) {
+            let value = match (tir.inst(step.inst.source()).tag, write.kind) {
                 (TirTag::VarDecl, WriteKind::Init) => {
-                    homes[step.inst.index()] = Some(write.place);
-                    tir.var_decl_view(step.inst).initializer
+                    homes[step.inst.source().index()] = Some(write.place);
+                    tir.var_decl_view(step.inst.source()).initializer
                 }
-                (TirTag::Assign, WriteKind::Replace) => tir.assign_view(step.inst).value,
+                (TirTag::Assign, WriteKind::Replace) => tir.assign_view(step.inst.source()).value,
                 _ => continue,
             };
             homes[value.index()] = Some(write.place);
@@ -73,7 +73,7 @@ impl CleanupPlan {
         for (index, place) in flow.places.iter().enumerate() {
             if let super::Place::Token { inst, .. } = place {
                 homes[inst.index()] = Some(PlaceId(index as u32));
-                last[index] = Some(*inst);
+                last[index] = Some(inst.source());
             }
         }
         let targets: HashSet<_> = cleanup.drops.iter().map(|drop| drop.target).collect();
@@ -100,9 +100,9 @@ impl CleanupPlan {
         for drop in &cleanup.drops {
             let payload = if let DropPosition::BlockStart { block } = drop.position {
                 payload_arms
-                    .get(&(block, drop.target))
+                    .get(&(block, ValueId::from_tir(drop.target)))
                     .map(|&(match_inst, arm_index)| {
-                        let view = tir.match_view(match_inst);
+                        let view = tir.match_view(match_inst.source());
                         let arm = view
                             .arms()
                             .nth(arm_index)
@@ -119,7 +119,7 @@ impl CleanupPlan {
                             _ => pool.struct_view(ty).fields.to_vec(),
                         };
                         PayloadRelease {
-                            match_inst,
+                            match_inst: match_inst.source(),
                             fields: fields
                                 .into_iter()
                                 .filter(|field| {

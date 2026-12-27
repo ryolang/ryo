@@ -162,7 +162,8 @@ impl Tir {
         Some(view)
     }
 
-    pub fn destructure_view(&self, r: TirRef) -> DestructureView {
+    pub fn destructure_view(&self, r: impl Into<TirRef>) -> DestructureView {
+        let r = r.into();
         let inst = self.inst(r);
         debug_assert!(matches!(inst.tag, TirTag::Destructure));
         let range = match inst.data {

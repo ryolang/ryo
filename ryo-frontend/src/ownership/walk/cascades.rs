@@ -360,10 +360,12 @@ fn collect_arm_reseats(
             let Some(write) = step.facts.write else {
                 continue;
             };
-            if write.kind != WriteKind::Replace || tir.inst(step.inst).tag != TirTag::Assign {
+            if write.kind != WriteKind::Replace
+                || tir.inst(step.inst.source()).tag != TirTag::Assign
+            {
                 continue;
             }
-            let value = tir.assign_view(step.inst).value;
+            let value = tir.assign_view(step.inst.source()).value;
             let inst = tir.inst(value);
             if !needs_tracking(inst.ty, pool)
                 || (inst.tag == TirTag::Var
