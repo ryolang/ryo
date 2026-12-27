@@ -1163,6 +1163,8 @@ impl Flow {
 #[cfg(test)]
 mod availability_tests;
 pub mod build;
+#[cfg(test)]
+mod call_tests;
 pub mod fire_points;
 #[cfg(debug_assertions)]
 mod invariants;
@@ -1170,3 +1172,5 @@ mod invariants;
 mod tests;
 #[cfg(test)]
 mod version_tests;
+#[cfg(test)]
+mod write_tests;

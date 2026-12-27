@@ -22,6 +22,46 @@ impl Flow {
     }
 }
 
+fn call_signature_changed(flow: &Flow, value: ValueId, data: TirData<ValueId>) -> bool {
+    let (TirData::Extra(previous_range), TirData::Extra(next_range)) =
+        (flow.values.inst(value).data, data)
+    else {
+        return false;
+    };
+    let (Ok(previous_words), Ok(next_words)) = (
+        flow.values.extra_words(previous_range),
+        flow.values.extra_words(next_range),
+    ) else {
+        return false;
+    };
+    let (Some(previous), Some(next)) = (
+        crate::tir::call_extra::try_decode_value::<ValueId>(previous_words),
+        crate::tir::call_extra::try_decode_value::<ValueId>(next_words),
+    ) else {
+        return false;
+    };
+    if previous.callee != next.callee
+        || previous.name != next.name
+        || previous.modes.iter().ne(next.modes.iter())
+        || previous.args.len() != next.args.len()
+    {
+        return true;
+    }
+    previous
+        .args
+        .iter()
+        .zip(next.args.iter())
+        .any(|(before, after)| {
+            match (
+                super::availability::value_type(flow, before),
+                super::availability::value_type(flow, after),
+            ) {
+                (Ok(before), Ok(after)) => before != after,
+                _ => false,
+            }
+        })
+}
+
 impl FlowTransform {
     fn fail(&mut self, error: String) {
         if self.error.is_none() {
@@ -30,11 +70,14 @@ impl FlowTransform {
     }
 
     pub fn replace_value(mut self, value: ValueId, data: TirData<ValueId>) -> Self {
-        let Some(inst) = self.flow.values.instructions.get_mut(value.index()) else {
+        let Some(inst) = self.flow.values.get(value) else {
             self.fail(format!("Flow value {value:?} has no operation"));
             return self;
         };
-        if match (inst.data, data) {
+        let previous_data = inst.data;
+        let result_ty = inst.ty;
+        let tag = inst.tag;
+        if match (previous_data, data) {
             (TirData::Var(previous), TirData::Var(next)) => previous != next,
             (TirData::Var(_), _) => true,
             _ => false,
@@ -45,7 +88,44 @@ impl FlowTransform {
             );
             return self;
         }
-        inst.data = data;
+        if tag == crate::tir::TirTag::Call && call_signature_changed(&self.flow, value, data) {
+            self.fail(format!(
+                "Flow call {value:?} signature changes require declaration-aware validation"
+            ));
+            return self;
+        }
+        if tag == crate::tir::TirTag::Match
+            && let (TirData::Extra(previous_range), TirData::Extra(next_range)) =
+                (previous_data, data)
+            && let (Ok(previous_words), Ok(next_words)) = (
+                self.flow.values.extra_words(previous_range),
+                self.flow.values.extra_words(next_range),
+            )
+            && let (Ok(previous), Ok(next)) = (
+                crate::tir::try_decode_match_view::<ValueId>(
+                    previous_words,
+                    result_ty,
+                    self.flow.values.instructions.len(),
+                ),
+                crate::tir::try_decode_match_view::<ValueId>(
+                    next_words,
+                    result_ty,
+                    self.flow.values.instructions.len(),
+                ),
+            )
+            && previous
+                .arms()
+                .flat_map(|arm| arm.bindings())
+                .map(|binding| binding.id)
+                .ne(next
+                    .arms()
+                    .flat_map(|arm| arm.bindings())
+                    .map(|binding| binding.id))
+        {
+            self.fail("Flow match binding availability changes require rebuilt arm steps".into());
+            return self;
+        }
+        self.flow.values.instructions[value.index()].data = data;
         self
     }
 

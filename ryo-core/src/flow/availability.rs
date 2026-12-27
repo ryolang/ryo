@@ -40,7 +40,7 @@ pub(super) fn graph(flow: &Flow) -> Result<Graph, String> {
                 edges.push(target(flow, then_)?);
                 edges.push(target(flow, else_)?);
             }
-            Terminator::Switch { arms, .. } => {
+            Terminator::Switch { arms, join, .. } => {
                 let range = arms
                     .try_as_range()
                     .ok_or_else(|| "Flow switch arm range overflows".to_string())?;
@@ -50,6 +50,9 @@ pub(super) fn graph(flow: &Flow) -> Result<Graph, String> {
                     .ok_or_else(|| "Flow switch arm range is out of bounds".to_string())?;
                 for &arm in words {
                     edges.push(target(flow, BlockId(arm))?);
+                }
+                if let Some(join) = join {
+                    target(flow, join)?;
                 }
             }
             Terminator::While { header, .. } | Terminator::For { header, .. } => {
@@ -144,7 +147,13 @@ fn require_short_circuit_conditions(flow: &Flow, reachable: &[bool]) -> Result<(
         let Some(first) = args.first() else {
             return Err("Flow logical join has no short-circuit argument".into());
         };
-        let Terminator::Branch { cond, .. } = flow.term(first.source) else {
+        let source = flow.terms.get(first.source.0 as usize).ok_or_else(|| {
+            format!(
+                "Flow short-circuit join source {:?} is out of bounds",
+                first.source
+            )
+        })?;
+        let Terminator::Branch { cond, .. } = source else {
             return Err("Flow logical join source is not a branch".into());
         };
         if *cond != lhs || first.value != lhs {
@@ -403,7 +412,7 @@ fn productions(flow: &Flow, dominators: &Dominators) -> Result<Vec<Option<Produc
     Ok(productions)
 }
 
-fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
+pub(super) fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
     if let Some(index) = value.as_param_index() {
         return flow
             .places
@@ -426,6 +435,68 @@ fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
 
 fn field_value_compatible(pool: &InternPool, expected: TypeId, actual: TypeId) -> bool {
     pool.is_error(expected) || pool.is_error(actual) || pool.compatible(actual, expected)
+}
+
+fn require_write_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::Extra(range) = inst.data else {
+        return Ok(());
+    };
+    let (expected_ty, value_index) = match inst.tag {
+        crate::tir::TirTag::VarDecl
+        | crate::tir::TirTag::Assign
+        | crate::tir::TirTag::CompoundAssign => {
+            let binding = flow
+                .values
+                .extra_binding_at(range, 0)
+                .ok_or_else(|| format!("Flow write {value:?} has no binding"))?;
+            let expected = flow
+                .binding_types
+                .get(binding.index())
+                .copied()
+                .ok_or_else(|| format!("Flow write {value:?} has an unknown binding"))?;
+            let value_index = if inst.tag == crate::tir::TirTag::Assign {
+                1
+            } else {
+                2
+            };
+            (expected, value_index)
+        }
+        crate::tir::TirTag::FieldAssign | crate::tir::TirTag::CompoundFieldAssign => {
+            let target = flow
+                .values
+                .extra_value_at(range, 0)
+                .ok_or_else(|| format!("Flow field write {value:?} has no target"))?;
+            let target_inst = flow
+                .values
+                .get(target)
+                .ok_or_else(|| format!("Flow field write {value:?} has no target operation"))?;
+            if !matches!(target_inst.data, crate::tir::TirData::FieldAccess { .. }) {
+                return Err(format!("Flow field write {value:?} has an invalid target"));
+            }
+            let value_index = if inst.tag == crate::tir::TirTag::FieldAssign {
+                1
+            } else {
+                2
+            };
+            (target_inst.ty, value_index)
+        }
+        _ => return Ok(()),
+    };
+    let written = flow
+        .values
+        .extra_value_at(range, value_index)
+        .ok_or_else(|| format!("Flow write {value:?} has no value operand"))?;
+    let actual_ty = value_type(flow, written)?;
+    if !field_value_compatible(pool, expected_ty, actual_ty) {
+        return Err(format!(
+            "Flow write {value:?} has value type {actual_ty:?}, expected {expected_ty:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn require_aggregate_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
@@ -1116,9 +1187,13 @@ impl Flow {
 
     fn require_available_values(&self, pool: &InternPool) -> Result<(), String> {
         self.require_current_values()?;
+        let check_write_types = self.source_execution_stamp != self.representation_stamp();
         for (index, _) in self.values.instructions.iter().enumerate().skip(1) {
             let value = ValueId::from_tir(TirRef::from_raw(index as u32));
             self.values.require_shape(value)?;
+            if check_write_types {
+                require_write_types(self, pool, value)?;
+            }
             require_aggregate_types(self, pool, value)?;
             require_value_binding(self, value)?;
             require_slice_types(self, pool, value)?;

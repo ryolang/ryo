@@ -349,7 +349,9 @@ fn sum_fixture() -> (Flow, InternPool, TirRef, TirRef) {
     let one = b.int_const(1, int, Span::EMPTY);
     let two = b.int_const(2, int, Span::EMPTY);
     let sum = b.binary(TirTag::IAdd, int, one, two, Span::EMPTY);
-    let other = b.int_const(4, int, Span::EMPTY);
+    let three = b.int_const(3, int, Span::EMPTY);
+    let four = b.int_const(4, int, Span::EMPTY);
+    let other = b.binary(TirTag::IAdd, int, three, four, Span::EMPTY);
     let ret = b.unary(TirTag::Return, int, other, Span::EMPTY);
     let tir = b.finish(&[sum, ret]);
     let flow = Flow::build(&tir, &pool);

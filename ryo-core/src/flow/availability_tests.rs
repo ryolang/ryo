@@ -873,6 +873,45 @@ fn join_marker_payload_shape_is_checked() {
 }
 
 #[test]
+fn out_of_range_short_circuit_source_is_rejected_without_panicking() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let bool_ty = pool.bool_();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let lhs = b.bool_const(true, bool_ty, Span::EMPTY);
+    let rhs = b.bool_const(false, bool_ty, Span::EMPTY);
+    let and = b.binary(TirTag::BoolAnd, bool_ty, lhs, rhs, Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), and, Span::EMPTY);
+    let tir = b.finish(&[statement]);
+    let flow = Flow::build(&tir, &pool);
+    let mut edited = flow;
+    edited.join_args[0].source = BlockId(u32::MAX);
+
+    let error = edited
+        .transform()
+        .finish(&pool)
+        .expect_err("an out-of-range join source must fail without panicking");
+    assert!(error.contains("out of bounds"), "{error}");
+}
+
+#[test]
+fn out_of_range_switch_join_is_rejected_without_panicking() {
+    let (flow, pool, ..) = join_fixture();
+    let mut edited = flow;
+    for term in &mut edited.terms {
+        if let Terminator::Switch { join, .. } = term {
+            *join = Some(BlockId(u32::MAX));
+        }
+    }
+
+    let error = edited
+        .transform()
+        .finish(&pool)
+        .expect_err("an out-of-range switch join must fail without panicking");
+    assert!(error.contains("out of bounds"), "{error}");
+}
+
+#[test]
 fn short_circuit_condition_must_match_join_lhs() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
@@ -1563,11 +1602,9 @@ fn copy_match_binding_cannot_be_rebound_across_arms() {
         Span::EMPTY,
     );
     let first_stmt = b.unary(TirTag::ExprStmt, pool.void(), first_match, Span::EMPTY);
-    let second_payload = b.int_const(2, int, Span::EMPTY);
-    let second_aggregate = b.struct_lit(pair, &[(0, second_payload)], Span::EMPTY);
     let second_value = b.var(second, int, Span::EMPTY);
     let second_match = b.match_expr(
-        second_aggregate,
+        first_aggregate,
         int,
         &[TypedMatchArm {
             span: Span::EMPTY,
@@ -1582,8 +1619,7 @@ fn copy_match_binding_cannot_be_rebound_across_arms() {
         }],
         Span::EMPTY,
     );
-    let second_stmt = b.unary(TirTag::ExprStmt, pool.void(), second_match, Span::EMPTY);
-    let tir = b.finish(&[first_stmt, second_stmt]);
+    let tir = b.finish(&[first_stmt]);
     let flow = Flow::build(&tir, &pool);
     assert!(flow.resolve(first).is_none() && flow.resolve(second).is_none());
 
@@ -1600,6 +1636,16 @@ fn copy_match_binding_cannot_be_rebound_across_arms() {
         .replace_value(ValueId::from_tir(first_value), TirData::Var(second))
         .finish(&pool)
         .expect_err("an intermediate payload cannot bypass binding preservation");
+    assert!(error.contains("binding availability"), "{error}");
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(first_match),
+            flow.values.inst(ValueId::from_tir(second_match)).data,
+        )
+        .finish(&pool)
+        .expect_err("match rewrites must preserve Copy binding definitions");
     assert!(error.contains("binding availability"), "{error}");
 }
 
