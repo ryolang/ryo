@@ -336,23 +336,27 @@ impl<'a> FlowRegions<'a> {
             })
     }
 
+    fn is_divergence(&self, value: ValueId) -> bool {
+        !value.is_param()
+            && matches!(
+                self.tag(value),
+                TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue
+            )
+    }
+
     pub(crate) fn may_return(&self, root: ValueId) -> bool {
         let mut values = HashSet::new();
         self.collect(root, &mut values);
-        values
-            .into_iter()
-            .any(|value| matches!(self.tag(value), TirTag::Return | TirTag::ReturnVoid))
+        values.into_iter().any(|value| {
+            self.is_divergence(value)
+                && matches!(self.tag(value), TirTag::Return | TirTag::ReturnVoid)
+        })
     }
 
     pub(crate) fn normally_completing(&self, root: ValueId) -> bool {
         let mut values = HashSet::new();
         self.collect(root, &mut values);
-        values.into_iter().all(|value| {
-            !matches!(
-                self.tag(value),
-                TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue
-            )
-        })
+        values.into_iter().all(|value| !self.is_divergence(value))
     }
 
     pub(crate) fn if_may_fall_through(&self, if_inst: ValueId) -> bool {

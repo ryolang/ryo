@@ -947,15 +947,73 @@ fn range_bound_fixture(computed: bool) -> (Flow, InternPool) {
     (flow, pool)
 }
 
+fn assert_range_predicates(flow: &Flow) {
+    let loop_inst = (1..flow.values().len() as u32)
+        .map(ValueId::from_raw)
+        .find(|&value| flow.values().inst(value).tag == TirTag::ForRange)
+        .expect("for-range loop");
+    let regions = FlowRegions::new(flow);
+    assert!(!regions.may_return(loop_inst));
+    assert!(!regions.normally_completing(loop_inst));
+}
+
 #[test]
 fn direct_parameter_range_bound() {
     let (flow, pool) = range_bound_fixture(false);
+    assert_range_predicates(&flow);
     assert_clean(&flow, &pool);
 }
 
 #[test]
 fn direct_parameter_computed_range_bound() {
     let (flow, pool) = range_bound_fixture(true);
+    assert_range_predicates(&flow);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_range_bound_owned_reassignment() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        int,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("s"), str_ty, true);
+    let initial = builder.str_const(pool.intern_str("initial"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, true, str_ty, initial, Span::EMPTY);
+    let loop_var = test_declare(&mut builder, pool.intern_str("i"), int, true);
+    let read = builder.var(BindingId::from_index(0), int, Span::EMPTY);
+    let end = builder.int_const(2, int, Span::EMPTY);
+    let replacement = builder.str_const(pool.intern_str("replacement"), str_ty, Span::EMPTY);
+    let assignment = builder.assign(local, str_ty, replacement, Span::EMPTY);
+    let break_inst = builder.break_stmt(pool.void(), Span::EMPTY);
+    let target = builder.for_range(
+        loop_var,
+        read,
+        end,
+        &[assignment, break_inst],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let replacement_loop = builder.for_range(
+        loop_var,
+        TirRef::param(0),
+        end,
+        &[assignment, break_inst],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, target]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement_loop);
+    assert_range_predicates(&flow);
     assert_clean(&flow, &pool);
 }
 
