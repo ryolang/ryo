@@ -61,10 +61,14 @@ pub(crate) fn rule7_owner_name(
     owner: Owner,
 ) -> String {
     for arg in args {
-        let name = match regions.inst(arg).data {
-            TirData::Var(name) => Some(regions.binding_name(name)),
-            TirData::FieldAccess { .. } => struct_base_name(regions, arg),
-            _ => None,
+        let name = if let Some(index) = arg.as_param_index() {
+            Some(regions.params()[index as usize].name)
+        } else {
+            match regions.inst(arg).data {
+                TirData::Var(name) => Some(regions.binding_name(name)),
+                TirData::FieldAccess { .. } => struct_base_name(regions, arg),
+                _ => None,
+            }
         };
         if let Some(name) = name
             && own.underlying_owner(arg) == owner

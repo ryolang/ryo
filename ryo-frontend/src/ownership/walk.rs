@@ -1157,6 +1157,10 @@ impl<'a> Walk<'a> {
                     // call starts.
                     let mut stack = vec![arg];
                     while let Some(cur) = stack.pop() {
+                        if cur.is_param() {
+                            push_unique(&mut borrowed, own.underlying_owner(cur));
+                            continue;
+                        }
                         let inst = self.regions.inst(cur);
                         match inst.tag {
                             // The read fact names the binding home

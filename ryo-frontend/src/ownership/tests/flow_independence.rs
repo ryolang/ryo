@@ -697,3 +697,103 @@ fn parameter_var_move_into_local_invalidates_later_parameter_read() {
         "moving a parameter through its Var read must invalidate the source: {diags:?}"
     );
 }
+
+fn direct_copy_call_fixture(aliasing: bool) -> (Flow, ryo_core::types::InternPool) {
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+    let mut pool = ryo_core::types::InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let param = TirParam::new(
+        ryo_core::tir::BindingId::from_index(0),
+        pool.intern_str("p"),
+        int,
+        if aliasing {
+            ParamMode::Inout
+        } else {
+            ParamMode::Borrow
+        },
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), int, true);
+    let one = builder.int_const(1, int, Span::EMPTY);
+    let decl = builder.var_decl(local, true, int, one, Span::EMPTY);
+    let parameter_var = ryo_core::tir::BindingId::from_index(0);
+    let first = builder.var(
+        if aliasing { parameter_var } else { local },
+        int,
+        Span::EMPTY,
+    );
+    let second = aliasing.then(|| builder.var(parameter_var, int, Span::EMPTY));
+    let mut args = vec![first];
+    args.extend(second);
+    let modes: Vec<_> = args
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            if aliasing && index == 0 {
+                ParamMode::Inout
+            } else {
+                ParamMode::Borrow
+            }
+        })
+        .collect();
+    let callee = pool.intern_str("f");
+    let call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &args,
+        &modes,
+        pool.void(),
+        Span::EMPTY,
+    );
+    let direct_args = vec![TirRef::param(0); args.len()];
+    let replacement = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &direct_args,
+        &modes,
+        pool.void(),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, call]);
+    let flow = Flow::build(&tir, &pool);
+    let transformed = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(call),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect("direct Copy parameter operands must publish");
+    (transformed, pool)
+}
+
+#[test]
+fn direct_copy_parameter_borrow_skips_instruction_traversal() {
+    let (flow, pool) = direct_copy_call_fixture(false);
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+}
+
+#[test]
+fn direct_copy_parameter_inout_borrow_alias_reports_parameter_name() {
+    let (flow, pool) = direct_copy_call_fixture(true);
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    let aliases: Vec<_> = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::MutableAliasingViolation)
+        .collect();
+    assert_eq!(
+        aliases.len(),
+        1,
+        "expected one Rule-7 diagnostic: {diags:?}"
+    );
+    assert_eq!(
+        aliases[0].message,
+        "cannot borrow `p` as immutable while it is mutably borrowed in the same call"
+    );
+}
