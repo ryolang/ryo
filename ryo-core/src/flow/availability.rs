@@ -424,6 +424,108 @@ fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
         .ok_or_else(|| format!("Flow value {value:?} has no operation"))
 }
 
+fn field_value_compatible(pool: &InternPool, expected: TypeId, actual: TypeId) -> bool {
+    pool.is_error(expected) || pool.is_error(actual) || pool.compatible(actual, expected)
+}
+
+fn require_aggregate_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::Extra(range) = inst.data else {
+        return Ok(());
+    };
+    let words = flow.values.extra_words(range)?;
+    match inst.tag {
+        crate::tir::TirTag::StructLit => {
+            let view = crate::tir::struct_lit_extra::try_decode(words)
+                .ok_or_else(|| format!("Flow struct {value:?} has a malformed payload"))?;
+            if pool.is_error(inst.ty) {
+                return Ok(());
+            }
+            if view.ty != inst.ty {
+                return Err(format!(
+                    "Flow struct {value:?} has encoded type {:?}, expected {:?}",
+                    view.ty, inst.ty
+                ));
+            }
+            if !matches!(pool.kind(view.ty), TypeKind::Struct | TypeKind::AnonStruct) {
+                return Err(format!("Flow struct {value:?} has a non-struct type"));
+            }
+            let layout = pool.struct_view(view.ty);
+            if view.fields().len() != layout.fields.len() {
+                return Err(format!("Flow struct {value:?} does not cover every field"));
+            }
+            for (index, field_value) in view.fields() {
+                let Some(field) = layout.fields.get(index as usize) else {
+                    return Err(format!("Flow struct {value:?} has invalid field {index}"));
+                };
+                let actual = value_type(flow, ValueId::from_tir(field_value))?;
+                if !field_value_compatible(pool, field.ty, actual) {
+                    return Err(format!(
+                        "Flow struct {value:?} field {index} has type {actual:?}, expected {:?}",
+                        field.ty
+                    ));
+                }
+            }
+        }
+        crate::tir::TirTag::EnumLit => {
+            let view = crate::tir::enum_lit_extra::try_decode::<ValueId>(words)
+                .ok_or_else(|| format!("Flow enum {value:?} has a malformed payload"))?;
+            if pool.is_error(inst.ty) {
+                return Ok(());
+            }
+            if view.ty != inst.ty {
+                return Err(format!(
+                    "Flow enum {value:?} has encoded type {:?}, expected {:?}",
+                    view.ty, inst.ty
+                ));
+            }
+            if !matches!(
+                pool.kind(view.ty),
+                TypeKind::Enum
+                    | TypeKind::DeclaredError
+                    | TypeKind::ErrorSet
+                    | TypeKind::ErrorUnion
+            ) {
+                return Err(format!("Flow enum {value:?} has a non-enum type"));
+            }
+            let variant = pool
+                .enum_view(view.ty)
+                .variants()
+                .nth(view.variant_index as usize)
+                .ok_or_else(|| format!("Flow enum {value:?} has an invalid variant"))?;
+            let mut seen = HashSet::new();
+            for (index, field_value) in view.fields() {
+                if index == crate::tir::enum_lit_extra::ORPHANED_FIELD {
+                    continue;
+                }
+                let Some(field) = variant.fields.get(index as usize) else {
+                    return Err(format!("Flow enum {value:?} has invalid field {index}"));
+                };
+                if !seen.insert(index) {
+                    return Err(format!("Flow enum {value:?} repeats field {index}"));
+                }
+                let actual = value_type(flow, field_value)?;
+                if !field_value_compatible(pool, field.ty, actual) {
+                    return Err(format!(
+                        "Flow enum {value:?} field {index} has type {actual:?}, expected {:?}",
+                        field.ty
+                    ));
+                }
+            }
+            if seen.len() != variant.fields.len() {
+                return Err(format!(
+                    "Flow enum {value:?} does not cover every payload field"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn require_value_binding(flow: &Flow, value: ValueId) -> Result<(), String> {
     let inst = flow
         .values
@@ -444,6 +546,44 @@ fn require_value_binding(flow: &Flow, value: ValueId) -> Result<(), String> {
             inst.ty,
             binding.raw()
         ));
+    }
+    Ok(())
+}
+
+fn require_slice_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::Slice {
+        base, start, end, ..
+    } = inst.data
+    else {
+        return Ok(());
+    };
+    let base_ty = value_type(flow, base)?;
+    if !pool.is_error(base_ty) && !pool.is_error(inst.ty) {
+        let valid = ((base_ty == pool.str_() || base_ty == pool.str_view())
+            && inst.ty == pool.str_view())
+            || ((base_ty == pool.bytes() || base_ty == pool.bytes_view())
+                && inst.ty == pool.bytes_view());
+        if !valid {
+            return Err(format!(
+                "Flow slice base and result types are incompatible: {base_ty:?} -> {:?}",
+                inst.ty
+            ));
+        }
+    }
+    for (label, bound) in [("start", start), ("end", end)] {
+        let Some(bound) = bound else {
+            continue;
+        };
+        let bound_ty = value_type(flow, bound)?;
+        if bound_ty != pool.int() && !pool.is_error(bound_ty) {
+            return Err(format!(
+                "Flow slice {label} bound has type {bound_ty:?}, expected int"
+            ));
+        }
     }
     Ok(())
 }
@@ -476,7 +616,20 @@ fn require_unary_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result
                     && inst.ty == pool.bytes_view())
         }
         crate::tir::TirTag::ViewAsOwner => pool.view_owner(operand_ty) == Some(inst.ty),
-        crate::tir::TirTag::DebugRepr => inst.ty == pool.str_(),
+        crate::tir::TirTag::DebugRepr => {
+            matches!(
+                pool.kind(operand_ty),
+                TypeKind::Int
+                    | TypeKind::Float
+                    | TypeKind::Bool
+                    | TypeKind::Struct
+                    | TypeKind::AnonStruct
+                    | TypeKind::Enum
+                    | TypeKind::DeclaredError
+                    | TypeKind::ErrorSet
+                    | TypeKind::ErrorUnion
+            ) && inst.ty == pool.str_()
+        }
         crate::tir::TirTag::ErrorMessage => {
             matches!(
                 pool.kind(operand_ty),
@@ -966,7 +1119,9 @@ impl Flow {
         for (index, _) in self.values.instructions.iter().enumerate().skip(1) {
             let value = ValueId::from_tir(TirRef::from_raw(index as u32));
             self.values.require_shape(value)?;
+            require_aggregate_types(self, pool, value)?;
             require_value_binding(self, value)?;
+            require_slice_types(self, pool, value)?;
             require_unary_types(self, pool, value)?;
             require_binary_types(self, pool, value)?;
         }

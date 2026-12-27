@@ -527,6 +527,113 @@ fn slice_base_change_preserves_owner_validation() {
 }
 
 #[test]
+fn slice_bounds_must_be_int_when_present() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let flag = TirParam::new(
+        crate::tir::BindingId::from_index(0),
+        pool.intern_str("flag"),
+        pool.bool_(),
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut b = TirBuilder::new(main, vec![flag], pool.void(), Span::EMPTY);
+    let text = pool.intern_str("text");
+    let value = b.str_const(text, pool.str_(), Span::EMPTY);
+    let decl = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("owner"),
+        false,
+        pool.str_(),
+        value,
+        Span::EMPTY,
+    );
+    let base = b.var(
+        crate::tir::BindingId::from_index(1),
+        pool.str_(),
+        Span::EMPTY,
+    );
+    let slice = b.slice(base, None, None, pool.str_view(), Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), slice, Span::EMPTY);
+    let tir = b.finish(&[decl, statement]);
+    let flow = Flow::build(&tir, &pool);
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(slice),
+            TirData::Slice {
+                base: ValueId::from_tir(base),
+                start: Some(ValueId::param(0)),
+                end: None,
+            },
+        )
+        .finish(&pool)
+        .expect_err("a Boolean slice start is invalid");
+    assert!(error.contains("type"), "{error}");
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(slice),
+            TirData::Slice {
+                base: ValueId::from_tir(base),
+                start: None,
+                end: Some(ValueId::param(0)),
+            },
+        )
+        .finish(&pool)
+        .expect_err("a Boolean slice end is invalid");
+    assert!(error.contains("type"), "{error}");
+}
+
+#[test]
+fn slice_base_and_result_types_must_match() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let text = pool.intern_str("text");
+    let count = pool.intern_str("count");
+    let pair = pool.anon_struct(&[(text, pool.str_()), (count, pool.int())]);
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let text_value = b.str_const(text, pool.str_(), Span::EMPTY);
+    let count_value = b.int_const(1, pool.int(), Span::EMPTY);
+    let aggregate = b.struct_lit(pair, &[(0, text_value), (1, count_value)], Span::EMPTY);
+    let decl = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("owner"),
+        false,
+        pair,
+        aggregate,
+        Span::EMPTY,
+    );
+    let binding = crate::tir::BindingId::from_index(0);
+    let count_owner = b.var(binding, pair, Span::EMPTY);
+    let count_access = b.field_access(count_owner, 1, pool.int(), Span::EMPTY);
+    let count_stmt = b.unary(TirTag::ExprStmt, pool.void(), count_access, Span::EMPTY);
+    let text_owner = b.var(binding, pair, Span::EMPTY);
+    let text_access = b.field_access(text_owner, 0, pool.str_(), Span::EMPTY);
+    let slice = b.slice(text_access, None, None, pool.str_view(), Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), slice, Span::EMPTY);
+    let tir = b.finish(&[decl, count_stmt, statement]);
+    let flow = Flow::build(&tir, &pool);
+    flow.require_available(&pool).unwrap();
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(slice),
+            TirData::Slice {
+                base: ValueId::from_tir(count_access),
+                start: None,
+                end: None,
+            },
+        )
+        .finish(&pool)
+        .expect_err("an integer field cannot become a string slice");
+    assert!(error.contains("type"), "{error}");
+}
+
+#[test]
 fn replacement_payload_must_match_instruction_tag() {
     let (flow, pool, _, other) = sum_fixture();
     let error = flow
@@ -636,8 +743,8 @@ fn compatible_projection_types_are_accepted() {
     let field = pool.intern_str("field");
     let pair = pool.anon_struct(&[(field, first)]);
     let main = pool.intern_str("main");
-    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-    let value = b.int_const(1, pool.int(), Span::EMPTY);
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
+    let value = b.enum_lit(first, 0, false, &[], Span::EMPTY);
     let aggregate = b.struct_lit(pair, &[(0, value)], Span::EMPTY);
     let access = b.field_access(aggregate, 0, second, Span::EMPTY);
     let statement = b.unary(TirTag::ExprStmt, pool.void(), access, Span::EMPTY);
@@ -1486,6 +1593,45 @@ fn copy_match_binding_cannot_be_rebound_across_arms() {
         .finish(&pool)
         .expect_err("rebinding requires rebuilt definition availability");
     assert!(error.contains("binding availability"), "{error}");
+
+    let error = flow
+        .transform()
+        .replace_value(ValueId::from_tir(first_value), TirData::Int(0))
+        .replace_value(ValueId::from_tir(first_value), TirData::Var(second))
+        .finish(&pool)
+        .expect_err("an intermediate payload cannot bypass binding preservation");
+    assert!(error.contains("binding availability"), "{error}");
+}
+
+#[test]
+fn debug_repr_rejects_non_renderable_operand() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let value = b.int_const(1, int, Span::EMPTY);
+    let debug = b.push_typed(
+        TirTag::DebugRepr,
+        TirData::UnOp(value),
+        pool.str_(),
+        Span::EMPTY,
+    );
+    let debug_stmt = b.unary(TirTag::ExprStmt, pool.void(), debug, Span::EMPTY);
+    let text = pool.intern_str("text");
+    let text = b.str_const(text, pool.str_(), Span::EMPTY);
+    let text_stmt = b.unary(TirTag::ExprStmt, pool.void(), text, Span::EMPTY);
+    let tir = b.finish(&[text_stmt, debug_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(debug),
+            TirData::UnOp(ValueId::from_tir(text)),
+        )
+        .finish(&pool)
+        .expect_err("strings are not DebugRepr operands");
+    assert!(error.contains("type"), "{error}");
 }
 
 #[test]
@@ -1576,4 +1722,165 @@ fn unary_conversion_operands_retain_opcode_types() {
             .expect_err("conversion operand types must match their opcode");
         assert!(error.contains("type"), "{tag:?}: {error}");
     }
+}
+
+#[test]
+fn struct_payload_types_are_checked() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let field = pool.intern_str("field");
+    let int_shape = pool.anon_struct(&[(field, pool.int())]);
+    let bool_shape = pool.anon_struct(&[(field, pool.bool_())]);
+    let (flow, target, other, error_encoded) = {
+        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
+        let target = b.struct_lit(int_shape, &[(0, target_value)], Span::EMPTY);
+        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+        let other_value = b.bool_const(true, pool.bool_(), Span::EMPTY);
+        let other = b.struct_lit(bool_shape, &[(0, other_value)], Span::EMPTY);
+        let other_stmt = b.unary(TirTag::ExprStmt, pool.void(), other, Span::EMPTY);
+        let error_encoded = b.struct_lit(pool.error_type(), &[(0, target_value)], Span::EMPTY);
+        let tir = b.finish(&[other_stmt, target_stmt]);
+        (Flow::build(&tir, &pool), target, other, error_encoded)
+    };
+    for replacement in [other, error_encoded] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("the encoded struct type must match the operation type");
+        assert!(error.contains("encoded type"), "{error}");
+        assert!(
+            error.contains(&format!("{:?}", ValueId::from_tir(target))),
+            "{error}"
+        );
+    }
+
+    let (flow, target, invalid) = {
+        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
+        let invalid = b.struct_lit(int_shape, &[(0, invalid_value)], Span::EMPTY);
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
+        let target = b.struct_lit(int_shape, &[(0, target_value)], Span::EMPTY);
+        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+        let tir = b.finish(&[invalid_stmt, target_stmt]);
+        (Flow::build(&tir, &pool), target, invalid)
+    };
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values.inst(ValueId::from_tir(invalid)).data,
+        )
+        .finish(&pool)
+        .expect_err("struct field values must match their declared types");
+    assert!(error.contains("field 0"), "{error}");
+    assert!(
+        error.contains(&format!("{:?}", ValueId::from_tir(invalid))),
+        "{error}"
+    );
+}
+
+#[test]
+fn enum_payload_types_are_checked() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let variant = pool.intern_str("Value");
+    let field = pool.intern_str("0");
+    let int_name = pool.intern_str("IntChoice");
+    let int_type = pool.declare_enum(crate::declaration::DeclId::synthetic(0), int_name);
+    pool.define_enum(
+        int_type,
+        int_name,
+        &[crate::types::EnumVariantDef {
+            name: variant,
+            kind: crate::types::VariantKind::Tuple,
+            fields: vec![(field, pool.int())],
+        }],
+        crate::types::StructFlags::default(),
+    );
+    let bool_name = pool.intern_str("BoolChoice");
+    let bool_type = pool.declare_enum(crate::declaration::DeclId::synthetic(1), bool_name);
+    pool.define_enum(
+        bool_type,
+        bool_name,
+        &[crate::types::EnumVariantDef {
+            name: variant,
+            kind: crate::types::VariantKind::Tuple,
+            fields: vec![(field, pool.bool_())],
+        }],
+        crate::types::StructFlags::default(),
+    );
+    let (flow, target, other, error_encoded) = {
+        let mut b =
+            TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
+        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
+        let target = b.enum_lit(int_type, 0, true, &[(0, target_value)], Span::EMPTY);
+        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+        let other_value = b.bool_const(true, pool.bool_(), Span::EMPTY);
+        let other = b.enum_lit(bool_type, 0, true, &[(0, other_value)], Span::EMPTY);
+        let other_stmt = b.unary(TirTag::ExprStmt, pool.void(), other, Span::EMPTY);
+        let error_encoded = b.enum_lit(pool.error_type(), 0, false, &[], Span::EMPTY);
+        let tir = b.finish(&[other_stmt, target_stmt]);
+        (Flow::build(&tir, &pool), target, other, error_encoded)
+    };
+    for replacement in [other, error_encoded] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("the encoded enum type must match the operation type");
+        assert!(error.contains("encoded type"), "{error}");
+        assert!(
+            error.contains(&format!("{:?}", ValueId::from_tir(target))),
+            "{error}"
+        );
+    }
+
+    let (flow, target, invalid) = {
+        let mut b =
+            TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
+        let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
+        let invalid = b.enum_lit(int_type, 0, true, &[(0, invalid_value)], Span::EMPTY);
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
+        let target = b.enum_lit(int_type, 0, true, &[(0, target_value)], Span::EMPTY);
+        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
+        let tir = b.finish(&[invalid_stmt, target_stmt]);
+        (Flow::build(&tir, &pool), target, invalid)
+    };
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values.inst(ValueId::from_tir(invalid)).data,
+        )
+        .finish(&pool)
+        .expect_err("enum payload values must match their declared types");
+    assert!(error.contains("field 0"), "{error}");
+    assert!(
+        error.contains(&format!("{:?}", ValueId::from_tir(invalid))),
+        "{error}"
+    );
+}
+
+#[test]
+fn inferred_union_enum_literal_is_rejected_without_panicking() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let inferred = pool.inferred_error_union(pool.int());
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let literal = b.enum_lit(inferred, 0, false, &[], Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), literal, Span::EMPTY);
+    let tir = b.with_layout_context(&pool).finish(&[statement]);
+
+    let error = Flow::try_build(&tir, &pool).expect_err("inferred unions are not literal layouts");
+    assert!(error.contains("type"), "{error}");
 }
