@@ -510,6 +510,20 @@ impl<'a> FlowRegions<'a> {
         values
     }
 
+    fn has_assignment_ancestor(&self, value: ValueId) -> bool {
+        let mut current = value;
+        loop {
+            let Some(parent) = self.flow.parent_of(current) else {
+                return false;
+            };
+            match self.tag(parent) {
+                TirTag::Assign => return true,
+                TirTag::Call => current = parent,
+                _ => return false,
+            }
+        }
+    }
+
     pub(crate) fn following_assignments(&self, loop_inst: ValueId) -> Vec<ValueId> {
         let Some(mut block) = self.boundary(loop_inst) else {
             return Vec::new();
@@ -539,11 +553,7 @@ impl<'a> FlowRegions<'a> {
                     match_inst,
                     join: Some(join),
                     ..
-                } if self
-                    .flow
-                    .parent_of(match_inst)
-                    .is_some_and(|parent| self.tag(parent) == TirTag::Assign) =>
-                {
+                } if self.has_assignment_ancestor(*match_inst) => {
                     block = *join;
                 }
                 _ => break,

@@ -1282,3 +1282,23 @@ fn conditional_continue_releases_live_payload_aot() {
         "2 second payload that needs heap storage\nempty\nempty\ndone\n",
     );
 }
+
+const FOLLOWING_MATCH_ASSIGNMENTS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn direct(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn wrapped(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\tdirect(0)\n\tdirect(1)\n\twrapped(0)\n\twrapped(1)\n";
+
+#[test]
+fn following_match_assignments_cover_loop_break_jit() {
+    assert_ryo_output(
+        "following_match_assignments_break.ryo",
+        FOLLOWING_MATCH_ASSIGNMENTS,
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn following_match_assignments_cover_loop_break_aot() {
+    assert_match_aot_output(
+        "following_match_assignments_break_aot.ryo",
+        FOLLOWING_MATCH_ASSIGNMENTS,
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
+    );
+}

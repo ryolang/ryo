@@ -4,6 +4,7 @@ use super::super::{
     Dominators, FlowRegions, Owner, OwnerState, Ownership, anchored_drops, drop_anchor,
     owner_sort_key,
 };
+use super::owner_binding_decl;
 use ryo_core::flow::{DropOp, DropPosition, Flow, ValueId};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
@@ -152,7 +153,10 @@ fn schedule_break_continue_frees(
         if consumed_scrutinees.contains(&r) {
             continue;
         }
-        if is_break && ctx.reassigned_after_loop_bindings.contains(&r) {
+        if is_break
+            && owner_binding_decl(regions, r, pool)
+                .is_some_and(|(decl, _)| ctx.reassigned_after_loop_bindings.contains(&decl))
+        {
             continue;
         }
         if inside_loop.contains(&r) {

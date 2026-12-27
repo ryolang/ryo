@@ -1668,3 +1668,92 @@ fn break_releases_reassigned_inner_shadow_without_touching_outer() {
         "the outer owner must not be released by the inner shadow's break: {drops:?}"
     );
 }
+
+#[test]
+fn following_match_assignments_cover_loop_break_storage() {
+    let direct = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let wrapped = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    for (label, src) in [("direct", direct), ("wrapped", wrapped)] {
+        let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.severity != ryo_core::diag::Severity::Error),
+            "{label}: no errors expected; got {diags:?}"
+        );
+        let pool = context.pool_mut();
+        let tir = tirs
+            .iter()
+            .find(|tir| pool.str(tir.name) == "run")
+            .expect("run body");
+        let make_name = pool.intern_str("make");
+        let pre_owner = (1..tir.instructions.len())
+            .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+            .find(|&r| {
+                tir.inst(r).tag == ryo_core::tir::TirTag::Call && tir.call_view(r).name == make_name
+            })
+            .expect("initial producer");
+        let break_inst = (1..tir.instructions.len())
+            .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+            .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Break)
+            .expect("loop break");
+        let sc = take_function_sidecar(&mut sidecar, tir.decl);
+        assert!(
+            !sc.drops.iter().any(|drop| {
+                drop.target == pre_owner
+                    && drop.position.anchor_inst() == Some(ValueId::from_tir(break_inst))
+            }),
+            "{label}: the post-loop assignment must own displaced storage: {:?}",
+            sc.drops
+        );
+    }
+}
+
+#[test]
+fn empty_arm_conditional_move_is_scheduled_once_after_loop_rewalks() {
+    let src = "fn take(move value: str):\n\tprint(value + \"\\n\")\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tvalue = int_to_str(i) + \" heap payload that needs cleanup\"\n\t\tif i == 2:\n\t\t\ttake(value)\n\tprint(\"done\\n\")\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "main")
+        .expect("main body");
+    let value_name = pool.intern_str("value");
+    let value_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == value_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("loop-local value initializer");
+    let if_inst = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("else-less if");
+    let flow = build_flow(tir, pool);
+    let else_block = flow
+        .branch_arm_blocks(ValueId::from_tir(if_inst))
+        .else_block;
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    let drops: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.target == value_init
+                && matches!(
+                    drop.position,
+                    ryo_core::flow::DropPosition::PreTerminator { block } if block == else_block
+                )
+        })
+        .collect();
+    assert_eq!(
+        drops.len(),
+        1,
+        "the final check pass must publish exactly one false-arm cleanup: {drops:?}"
+    );
+}
