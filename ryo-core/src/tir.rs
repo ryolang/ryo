@@ -1724,9 +1724,11 @@ pub use dump::{TirDump, dump};
 mod tests;
 
 mod destructure;
+pub(crate) use destructure::destructure_extra;
 pub use destructure::{DestructureField, DestructureView};
 
 mod match_;
+pub(crate) use match_::try_decode_match_view;
 pub use match_::{
     Discriminant, MatchArmView, MatchBinding, MatchBodyView, MatchView, TypedMatchArm,
     TypedMatchBody, match_extra,

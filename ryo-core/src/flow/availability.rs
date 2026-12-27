@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::{BlockId, Flow, Join, Step, Terminator, ValueId};
-use crate::types::{InternPool, TypeId};
+use crate::tir::TirRef;
+use crate::types::{InternPool, TypeId, TypeKind};
 
 pub(super) struct Graph {
     pub successors: Vec<Vec<BlockId>>,
@@ -116,6 +117,41 @@ fn arguments<'a>(flow: &'a Flow, join: &Join) -> Result<&'a [super::JoinArg], St
     flow.join_args
         .get(start..end)
         .ok_or_else(|| "Flow join argument range is out of bounds".into())
+}
+
+fn require_short_circuit_conditions(flow: &Flow, reachable: &[bool]) -> Result<(), String> {
+    for join in &flow.joins {
+        if reachable
+            .get(join.target.0 as usize)
+            .is_some_and(|reachable| !*reachable)
+        {
+            continue;
+        }
+        let inst = flow
+            .values
+            .get(join.result)
+            .ok_or_else(|| format!("Flow join result {:?} has no operation", join.result))?;
+        if !matches!(
+            inst.tag,
+            crate::tir::TirTag::BoolAnd | crate::tir::TirTag::BoolOr
+        ) {
+            continue;
+        }
+        let crate::tir::TirData::BinOp { lhs, .. } = inst.data else {
+            return Err("Flow logical join has no lhs operand".into());
+        };
+        let args = arguments(flow, join)?;
+        let Some(first) = args.first() else {
+            return Err("Flow logical join has no short-circuit argument".into());
+        };
+        let Terminator::Branch { cond, .. } = flow.term(first.source) else {
+            return Err("Flow logical join source is not a branch".into());
+        };
+        if *cond != lhs {
+            return Err("Flow short-circuit condition does not match join lhs".into());
+        }
+    }
+    Ok(())
 }
 
 struct Dominators {
@@ -385,6 +421,408 @@ fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
         .ok_or_else(|| format!("Flow value {value:?} has no operation"))
 }
 
+fn require_binary_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::BinOp { lhs, rhs } = inst.data else {
+        return Ok(());
+    };
+    let lhs_ty = value_type(flow, lhs)?;
+    let rhs_ty = value_type(flow, rhs)?;
+    if pool.is_error(lhs_ty) || pool.is_error(rhs_ty) || pool.is_error(inst.ty) {
+        return Ok(());
+    }
+    let int = pool.int();
+    let float = pool.float();
+    let bool_ = pool.bool_();
+    let str_ = pool.str_();
+    let str_view = pool.str_view();
+    let bytes = pool.bytes();
+    let bytes_view = pool.bytes_view();
+    let str_like = |ty| ty == str_ || ty == str_view;
+    let bytes_like = |ty| ty == bytes || ty == bytes_view;
+    use crate::tir::TirTag as Tag;
+    let valid = match inst.tag {
+        Tag::IAdd | Tag::ISub | Tag::IMul | Tag::ISDiv | Tag::IMod => {
+            lhs_ty == int && rhs_ty == int && inst.ty == int
+        }
+        Tag::ICmpEq | Tag::ICmpNe => {
+            (lhs_ty == int || lhs_ty == bool_) && lhs_ty == rhs_ty && inst.ty == bool_
+        }
+        Tag::ICmpLt | Tag::ICmpLe | Tag::ICmpGt | Tag::ICmpGe => {
+            lhs_ty == int && rhs_ty == int && inst.ty == bool_
+        }
+        Tag::FAdd | Tag::FSub | Tag::FMul | Tag::FDiv => {
+            lhs_ty == float && rhs_ty == float && inst.ty == float
+        }
+        Tag::FCmpEq | Tag::FCmpNe | Tag::FCmpLt | Tag::FCmpLe | Tag::FCmpGt | Tag::FCmpGe => {
+            lhs_ty == float && rhs_ty == float && inst.ty == bool_
+        }
+        Tag::StrConcat => lhs_ty == str_ && rhs_ty == str_ && inst.ty == str_,
+        Tag::StrCmpEq | Tag::StrCmpNe => str_like(lhs_ty) && str_like(rhs_ty) && inst.ty == bool_,
+        Tag::BytesConcat => lhs_ty == bytes && rhs_ty == bytes && inst.ty == bytes,
+        Tag::BytesCmpEq | Tag::BytesCmpNe => {
+            bytes_like(lhs_ty) && bytes_like(rhs_ty) && inst.ty == bool_
+        }
+        Tag::BytesIndex => bytes_like(lhs_ty) && rhs_ty == int && inst.ty == int,
+        Tag::StructEq | Tag::StructNe => {
+            let eq_capable = match pool.kind(lhs_ty) {
+                TypeKind::Struct => pool.struct_view(lhs_ty).is_eq(),
+                TypeKind::AnonStruct => pool.is_eq_capable(lhs_ty),
+                _ => false,
+            };
+            eq_capable && pool.compatible(lhs_ty, rhs_ty) && inst.ty == bool_
+        }
+        Tag::EnumEq | Tag::EnumNe => {
+            pool.kind(lhs_ty) == TypeKind::Enum
+                && pool.enum_view(lhs_ty).is_eq()
+                && pool.compatible(lhs_ty, rhs_ty)
+                && inst.ty == bool_
+        }
+        Tag::BoolAnd | Tag::BoolOr => lhs_ty == bool_ && rhs_ty == bool_ && inst.ty == bool_,
+        _ => return Ok(()),
+    };
+    if !valid {
+        return Err(format!(
+            "Flow value {value:?} has operand or result types incompatible with {:?}: {lhs_ty:?}, {rhs_ty:?} -> {:?}",
+            inst.tag, inst.ty
+        ));
+    }
+    Ok(())
+}
+
+fn require_projection(
+    flow: &Flow,
+    pool: &InternPool,
+    value: ValueId,
+    object: ValueId,
+    field_index: u32,
+) -> Result<(), String> {
+    let object_ty = value_type(flow, object)?;
+    let result_ty = value_type(flow, value)?;
+    if pool.is_error(object_ty) || pool.is_error(result_ty) {
+        return Ok(());
+    }
+    let index = field_index as usize;
+    let valid = match pool.kind(object_ty) {
+        TypeKind::Struct | TypeKind::AnonStruct => pool
+            .struct_view(object_ty)
+            .fields
+            .get(index)
+            .is_some_and(|field| pool.compatible(result_ty, field.ty)),
+        TypeKind::Enum | TypeKind::DeclaredError | TypeKind::ErrorSet | TypeKind::ErrorUnion => {
+            pool.enum_view(object_ty).variants().any(|variant| {
+                variant
+                    .fields
+                    .get(index)
+                    .is_some_and(|field| pool.compatible(result_ty, field.ty))
+            })
+        }
+        _ => {
+            return Err(format!(
+                "Flow field projection on {object_ty:?} has no fields"
+            ));
+        }
+    };
+    if !valid {
+        return Err(format!(
+            "Flow field projection {field_index} is invalid for {object_ty:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn token_inst(
+    flow: &Flow,
+    place: super::PlaceId,
+) -> Result<(ValueId, &crate::tir::TypedInst<ValueId>), String> {
+    let super::Place::Token { inst, .. } = flow.place(place) else {
+        return Err("Flow owner token place is not a token".into());
+    };
+    let operation = flow
+        .values
+        .get(*inst)
+        .ok_or_else(|| format!("Flow owner token {inst:?} has no operation"))?;
+    Ok((*inst, operation))
+}
+
+fn require_match_tokens(
+    flow: &Flow,
+    pool: &InternPool,
+    match_inst: ValueId,
+    places: &[super::PlaceId],
+) -> Result<(), String> {
+    let view = flow.values.match_view(match_inst)?;
+    let scrutinee_ty = value_type(flow, view.scrutinee)?;
+    let mut tokens = places.iter();
+    for arm in view.arms() {
+        for binding in arm.bindings().filter(|binding| !pool.is_copy(binding.ty)) {
+            let Some(place) = tokens.next() else {
+                return Err("Flow match has too few owner tokens".into());
+            };
+            let (token_id, inst) = token_inst(flow, *place)?;
+            let crate::tir::TirData::FieldAccess {
+                object,
+                field_index,
+            } = inst.data
+            else {
+                return Err("Flow match owner token is not a field access".into());
+            };
+            if object != view.scrutinee || field_index != binding.field_index {
+                return Err("Flow match owner token has the wrong receiver or field".into());
+            }
+            if flow.place(*place).binding_id() != Some(binding.id) {
+                return Err("Flow match owner token has the wrong binding".into());
+            }
+            if !pool.compatible(inst.ty, binding.ty) {
+                return Err("Flow match owner token has an incompatible binding type".into());
+            }
+            match arm.discriminant {
+                crate::tir::Discriminant::Variant(index) => {
+                    let variant = pool
+                        .enum_view(scrutinee_ty)
+                        .variants()
+                        .nth(index as usize)
+                        .ok_or_else(|| {
+                            "Flow match owner token has an invalid variant".to_string()
+                        })?;
+                    let field = variant
+                        .fields
+                        .get(binding.field_index as usize)
+                        .ok_or_else(|| {
+                            "Flow match owner token has an invalid payload field".to_string()
+                        })?;
+                    if !pool.compatible(inst.ty, field.ty) {
+                        return Err(
+                            "Flow match owner token has an incompatible payload type".into()
+                        );
+                    }
+                }
+                crate::tir::Discriminant::Wildcard => {
+                    require_projection(flow, pool, token_id, view.scrutinee, field_index)?;
+                }
+                _ => return Err("Flow match owner token has no payload fields".into()),
+            }
+        }
+    }
+    if tokens.next().is_some() {
+        return Err("Flow match has too many owner tokens".into());
+    }
+    Ok(())
+}
+
+fn require_destructure_tokens(
+    flow: &Flow,
+    pool: &InternPool,
+    destructure: ValueId,
+    places: &[super::PlaceId],
+) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(destructure)
+        .ok_or_else(|| format!("Flow destructure {destructure:?} has no operation"))?;
+    let crate::tir::TirData::Extra(range) = inst.data else {
+        return Err("Flow destructure has malformed payload".into());
+    };
+    let words = flow.values.extra_words(range)?;
+    let view = crate::tir::destructure_extra::try_decode(words)
+        .ok_or_else(|| "Flow destructure has malformed payload".to_string())?;
+    let rhs = ValueId::from_tir(view.rhs);
+    let mut tokens = places.iter();
+    for field in view.fields.iter().filter(|field| field.bind.is_some()) {
+        let Some(place) = tokens.next() else {
+            return Err("Flow destructure has too few owner tokens".into());
+        };
+        let (token_id, token) = token_inst(flow, *place)?;
+        let crate::tir::TirData::FieldAccess {
+            object,
+            field_index,
+        } = token.data
+        else {
+            return Err("Flow destructure owner token is not a field access".into());
+        };
+        if object != rhs || field_index != field.field_index {
+            return Err("Flow destructure owner token has the wrong receiver or field".into());
+        }
+        if flow.place(*place).binding_id() != field.bind {
+            return Err("Flow destructure owner token has the wrong binding".into());
+        }
+        if !pool.compatible(token.ty, field.ty) {
+            return Err("Flow destructure owner token has an incompatible type".into());
+        }
+        require_projection(flow, pool, token_id, rhs, field_index)?;
+    }
+    if tokens.next().is_some() {
+        return Err("Flow destructure has too many owner tokens".into());
+    }
+    Ok(())
+}
+
+fn require_owner_tokens(flow: &Flow, pool: &InternPool) -> Result<(), String> {
+    for (owner, places) in flow.token_places_iter() {
+        let owner = ValueId::from_tir(owner);
+        match flow.values.get(owner).map(|inst| inst.tag) {
+            Some(crate::tir::TirTag::Match) => {
+                require_match_tokens(flow, pool, owner, places)?;
+            }
+            Some(crate::tir::TirTag::Destructure) => {
+                require_destructure_tokens(flow, pool, owner, places)?;
+            }
+            _ => return Err("Flow owner tokens have an invalid parent".into()),
+        }
+    }
+    Ok(())
+}
+
+fn if_conditions(flow: &Flow, if_inst: TirRef) -> Result<Vec<ValueId>, String> {
+    let range = operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+    let words = flow.values.extra_words(range)?;
+    let malformed = || format!("Flow IfStmt {if_inst:?} has a malformed payload");
+    let count = |index| {
+        words
+            .get(index)
+            .copied()
+            .map(|count| count as usize)
+            .ok_or_else(malformed)
+    };
+    let mut conditions = vec![flow.values.extra_value_at(range, 0).ok_or_else(malformed)?];
+    let then_count = count(1)?;
+    let mut pos = 2usize.checked_add(then_count).ok_or_else(malformed)?;
+    let elif_count = count(pos)?;
+    pos = pos.checked_add(1).ok_or_else(malformed)?;
+    for _ in 0..elif_count {
+        conditions.push(
+            flow.values
+                .extra_value_at(range, pos)
+                .ok_or_else(malformed)?,
+        );
+        let body_count = count(pos + 1)?;
+        pos = pos
+            .checked_add(2)
+            .and_then(|pos| pos.checked_add(body_count))
+            .ok_or_else(malformed)?;
+    }
+    let else_marker = count(pos)?;
+    if else_marker > 1 {
+        return Err(malformed());
+    }
+    pos = pos.checked_add(1).ok_or_else(malformed)?;
+    if else_marker == 1 {
+        let else_count = count(pos)?;
+        pos = pos
+            .checked_add(1)
+            .and_then(|pos| pos.checked_add(else_count))
+            .ok_or_else(malformed)?;
+    }
+    if pos != words.len() {
+        return Err(malformed());
+    }
+    Ok(conditions)
+}
+
+fn require_elif_conditions(flow: &Flow) -> Result<(), String> {
+    for (&if_inst, arms) in &flow.branch_arms {
+        let conditions = if_conditions(flow, if_inst)?;
+        if conditions.len() != arms.elif_blocks.len() + 1 {
+            return Err("Flow elif count does not match its IfStmt".into());
+        }
+        for (index, &block) in arms.elif_blocks.iter().enumerate() {
+            let Terminator::Branch { cond, .. } = flow.term(block) else {
+                return Err("Flow elif block does not end in a branch".into());
+            };
+            if *cond != conditions[index + 1] {
+                return Err("Flow elif condition does not match its IfStmt".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn operation_extra(
+    flow: &Flow,
+    value: ValueId,
+    tag: crate::tir::TirTag,
+) -> Result<crate::extra::ExtraRange, String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow terminator operation {value:?} is missing"))?;
+    if inst.tag != tag {
+        return Err(format!(
+            "Flow terminator operation {value:?} has the wrong instruction tag"
+        ));
+    }
+    match inst.data {
+        crate::tir::TirData::Extra(range) => Ok(range),
+        _ => Err(format!(
+            "Flow terminator operation {value:?} has no structural payload"
+        )),
+    }
+}
+
+fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), String> {
+    match *flow.term(block) {
+        Terminator::Branch { cond, .. } => {
+            if let Some(if_inst) = flow.branch_if(block) {
+                let range =
+                    operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+                if flow.values.extra_value_at(range, 0) != Some(cond) {
+                    return Err("Flow terminator condition does not match its IfStmt".into());
+                }
+            }
+        }
+        Terminator::Switch {
+            match_inst,
+            scrutinee,
+            ..
+        } => {
+            if flow.term_payload(block) != Some(match_inst.source())
+                || flow.values.match_view(match_inst)?.scrutinee != scrutinee
+            {
+                return Err("Flow terminator scrutinee does not match its Match".into());
+            }
+        }
+        Terminator::WhileTest {
+            loop_inst, cond, ..
+        } => {
+            let range = operation_extra(flow, loop_inst, crate::tir::TirTag::WhileLoop)?;
+            if flow.values.extra_value_at(range, 0) != Some(cond) {
+                return Err("Flow terminator condition does not match its WhileLoop".into());
+            }
+        }
+        Terminator::ForTest {
+            loop_inst,
+            var,
+            end,
+            ..
+        } => {
+            let range = operation_extra(flow, loop_inst, crate::tir::TirTag::ForRange)?;
+            let binding = flow.values.extra_binding_at(range, 0);
+            let expected_place = binding.and_then(|id| flow.resolve(id));
+            if expected_place != Some(var) || flow.values.extra_value_at(range, 2) != Some(end) {
+                return Err("Flow terminator operands do not match their ForRange".into());
+            }
+        }
+        Terminator::Return { value } => {
+            let valid = flow.term_payload(block).is_some_and(|payload| {
+                flow.values
+                    .get(ValueId::from_tir(payload))
+                    .is_some_and(|inst| {
+                        inst.tag == crate::tir::TirTag::Return
+                            && matches!(inst.data, crate::tir::TirData::UnOp(expected) if expected == value)
+                    })
+            });
+            if !valid {
+                return Err("Flow terminator value does not match its Return".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn require_use(
     flow: &Flow,
     value: ValueId,
@@ -421,6 +859,11 @@ impl Flow {
 
     fn require_available_values(&self, pool: &InternPool) -> Result<(), String> {
         self.require_current_values()?;
+        for (index, _) in self.values.instructions.iter().enumerate().skip(1) {
+            let value = ValueId::from_tir(TirRef::from_raw(index as u32));
+            self.values.require_shape(value)?;
+            require_binary_types(self, pool, value)?;
+        }
         let graph = graph(self)?;
         for (index, _) in self.blocks.iter().enumerate() {
             let block = BlockId(index as u32);
@@ -430,8 +873,11 @@ impl Flow {
                 return Err(format!("Flow block {block:?} has stale edge metadata"));
             }
             steps_for(self, block)?;
+            require_terminator_consistency(self, block)?;
         }
+        require_elif_conditions(self)?;
         let dominators = dominators(&graph, self.entry)?;
+        require_short_circuit_conditions(self, &dominators.reachable)?;
         let productions = productions(self, &dominators)?;
         self.validate_call_mutations(pool)?;
 
@@ -450,6 +896,28 @@ impl Flow {
                 {
                     continue;
                 }
+                let required_write = self.operation_write(value);
+                if step.facts.write != required_write {
+                    return Err(format!(
+                        "Flow step {value:?} write facts do not match its operation"
+                    ));
+                }
+                let view_valid = match (step.facts.view, self.operation_view_base(value)) {
+                    (None, None) => true,
+                    (Some(place), Some((expected_base, expected_ty))) => {
+                        matches!(
+                            self.places.get(place.0 as usize),
+                            Some(super::Place::View { producer, base, ty })
+                                if *producer == value && *base == expected_base && *ty == expected_ty
+                        )
+                    }
+                    _ => false,
+                };
+                if !view_valid {
+                    return Err(format!(
+                        "Flow step {value:?} view facts do not match its operation"
+                    ));
+                }
                 let required_read = self.operation_read_place(value);
                 if step.facts.read != required_read {
                     return Err(format!(
@@ -457,6 +925,13 @@ impl Flow {
                         step.facts.read,
                         self.values.inst(value)
                     ));
+                }
+                if let crate::tir::TirData::FieldAccess {
+                    object,
+                    field_index,
+                } = self.values.inst(value).data
+                {
+                    require_projection(self, pool, value, object, field_index)?;
                 }
                 self.values.walk_operands(value, &mut |operand| {
                     require_use(
@@ -480,6 +955,20 @@ impl Flow {
                 Terminator::ForTest { end, .. } => {
                     require_use(self, *end, block, position, &productions, &dominators)?;
                 }
+                Terminator::For { loop_inst, .. } => {
+                    let range = operation_extra(self, *loop_inst, crate::tir::TirTag::ForRange)?;
+                    let start = self
+                        .values
+                        .extra_value_at(range, 1)
+                        .ok_or_else(|| format!("Flow range {loop_inst:?} has no start operand"))?;
+                    require_use(self, start, block, position, &productions, &dominators)?;
+                    let start_ty = value_type(self, start)?;
+                    if start_ty != pool.int() && !pool.is_error(start_ty) {
+                        return Err(format!(
+                            "Flow range start has type {start_ty:?}, expected int"
+                        ));
+                    }
+                }
                 Terminator::Call { call, .. } => {
                     self.values.walk_operands(*call, &mut |operand| {
                         require_use(self, operand, block, position, &productions, &dominators)
@@ -490,7 +979,6 @@ impl Flow {
                 }
                 Terminator::Goto { .. }
                 | Terminator::While { .. }
-                | Terminator::For { .. }
                 | Terminator::Backedge { .. }
                 | Terminator::Break { .. }
                 | Terminator::Continue { .. }
@@ -547,6 +1035,7 @@ impl Flow {
                 ));
             }
         }
+        require_owner_tokens(self, pool)?;
         Ok(())
     }
 }

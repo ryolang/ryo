@@ -1638,6 +1638,17 @@ impl FlowBuilder<'_> {
         for (i, blk) in self.blocks.iter_mut().enumerate() {
             blk.unreachable = BlockId(i as u32) != entry && !visited[i];
         }
+        let mut live_join_args = Vec::with_capacity(self.join_args.len());
+        for join in &mut self.joins {
+            let start = live_join_args.len() as u32;
+            for arg in &self.join_args[join.args.start as usize..join.args.end as usize] {
+                if visited[arg.source.0 as usize] {
+                    live_join_args.push(*arg);
+                }
+            }
+            join.args = start..live_join_args.len() as u32;
+        }
+        self.join_args = live_join_args;
 
         let (place_write_ranges, place_write_list) =
             Self::flatten_writes(&self.places.len(), &self.writes_flat);
@@ -1681,6 +1692,17 @@ impl FlowBuilder<'_> {
             place_write_ranges,
             place_write_list,
         };
+        let mut graph_changed = false;
+        for (index, term) in flow.terms.iter_mut().enumerate() {
+            if !visited[index] && matches!(term, Terminator::Goto { .. }) {
+                *term = Terminator::Unreachable;
+                graph_changed = true;
+            }
+        }
+        if graph_changed {
+            super::availability::refresh_graph(&mut flow)
+                .expect("Flow builder produced valid graph handles");
+        }
         if has_literal_true_loop {
             refine_implicit_fallthrough(&mut flow, self.tir);
         }

@@ -164,6 +164,148 @@ impl ValueTable {
         crate::tir::call_extra::decode_value(&self.extra[range.as_range()])
     }
 
+    pub(super) fn try_call_view(&self, id: ValueId) -> Result<CallView<'_, ValueId>, String> {
+        let inst = self
+            .get(id)
+            .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return Err(format!("Flow call {id:?} has malformed call payload")),
+        };
+        let words = self
+            .extra
+            .get(
+                range
+                    .try_as_range()
+                    .ok_or_else(|| format!("Flow call {id:?} has malformed call payload"))?,
+            )
+            .ok_or_else(|| format!("Flow call {id:?} has malformed call payload"))?;
+        crate::tir::call_extra::try_decode_value(words)
+            .ok_or_else(|| format!("Flow call {id:?} has malformed call payload"))
+    }
+
+    pub(super) fn match_view(
+        &self,
+        id: ValueId,
+    ) -> Result<crate::tir::MatchView<'_, ValueId>, String> {
+        let inst = self
+            .get(id)
+            .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
+        if inst.tag != crate::tir::TirTag::Match {
+            return Err(format!("Flow value {id:?} is not a match"));
+        }
+        let range = match inst.data {
+            TirData::Extra(range) => range,
+            _ => return Err(format!("Flow match {id:?} has malformed payload")),
+        };
+        let words = self
+            .extra
+            .get(
+                range
+                    .try_as_range()
+                    .ok_or_else(|| format!("Flow match {id:?} has malformed payload"))?,
+            )
+            .ok_or_else(|| format!("Flow match {id:?} has malformed payload"))?;
+        if words.len() < 2 || ValueId::try_from_extra(words[0]).is_none() {
+            return Err(format!("Flow match {id:?} has malformed payload"));
+        }
+        crate::tir::try_decode_match_view(words, inst.ty, self.instructions.len())
+    }
+
+    pub(super) fn require_shape(&self, id: ValueId) -> Result<(), String> {
+        let inst = self
+            .get(id)
+            .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
+        use crate::tir::TirTag as Tag;
+        let valid = match inst.data {
+            TirData::None => matches!(
+                inst.tag,
+                Tag::Unreachable | Tag::Break | Tag::Continue | Tag::ReturnVoid
+            ),
+            TirData::Int(_) => inst.tag == Tag::IntConst,
+            TirData::Float(_) => inst.tag == Tag::FloatConst,
+            TirData::Str(_) => matches!(inst.tag, Tag::StrConst | Tag::BytesConst),
+            TirData::Bool(_) => inst.tag == Tag::BoolConst,
+            TirData::Var(_) => inst.tag == Tag::Var,
+            TirData::UnOp(_) => matches!(
+                inst.tag,
+                Tag::StrLen
+                    | Tag::INeg
+                    | Tag::FNeg
+                    | Tag::ToView
+                    | Tag::ViewAsOwner
+                    | Tag::DebugRepr
+                    | Tag::ErrorMessage
+                    | Tag::Return
+                    | Tag::ExprStmt
+                    | Tag::BoolNot
+                    | Tag::ErrorUnionCoerce
+            ),
+            TirData::BinOp { .. } => matches!(
+                inst.tag,
+                Tag::IAdd
+                    | Tag::ISub
+                    | Tag::IMul
+                    | Tag::ISDiv
+                    | Tag::IMod
+                    | Tag::ICmpEq
+                    | Tag::ICmpNe
+                    | Tag::ICmpLt
+                    | Tag::ICmpLe
+                    | Tag::ICmpGt
+                    | Tag::ICmpGe
+                    | Tag::StrConcat
+                    | Tag::StrCmpEq
+                    | Tag::StrCmpNe
+                    | Tag::BytesConcat
+                    | Tag::BytesCmpEq
+                    | Tag::BytesCmpNe
+                    | Tag::BytesIndex
+                    | Tag::StructEq
+                    | Tag::StructNe
+                    | Tag::EnumEq
+                    | Tag::EnumNe
+                    | Tag::FAdd
+                    | Tag::FSub
+                    | Tag::FMul
+                    | Tag::FDiv
+                    | Tag::FCmpEq
+                    | Tag::FCmpNe
+                    | Tag::FCmpLt
+                    | Tag::FCmpLe
+                    | Tag::FCmpGt
+                    | Tag::FCmpGe
+                    | Tag::BoolAnd
+                    | Tag::BoolOr
+            ),
+            TirData::Slice { .. } => inst.tag == Tag::Slice,
+            TirData::FieldAccess { .. } => inst.tag == Tag::FieldAccess,
+            TirData::Extra(_) => matches!(
+                inst.tag,
+                Tag::Call
+                    | Tag::VarDecl
+                    | Tag::Assign
+                    | Tag::CompoundAssign
+                    | Tag::WhileLoop
+                    | Tag::ForRange
+                    | Tag::StructLit
+                    | Tag::EnumLit
+                    | Tag::FieldAssign
+                    | Tag::CompoundFieldAssign
+                    | Tag::Destructure
+                    | Tag::Match
+                    | Tag::IfStmt
+            ),
+        };
+        if !valid {
+            return Err(format!(
+                "Flow value {id:?} payload does not match instruction tag {:?}",
+                inst.tag
+            ));
+        }
+        Ok(())
+    }
+
     pub fn enum_lit_view(
         &self,
         id: ValueId,
@@ -181,7 +323,7 @@ impl ValueTable {
             .flatten()
     }
 
-    fn extra_words(&self, range: crate::extra::ExtraRange) -> Result<&[u32], String> {
+    pub(super) fn extra_words(&self, range: crate::extra::ExtraRange) -> Result<&[u32], String> {
         let range = range
             .try_as_range()
             .ok_or_else(|| "Flow value payload range overflows".to_string())?;

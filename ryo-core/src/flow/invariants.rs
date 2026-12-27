@@ -288,6 +288,9 @@ fn check_bool_split_shapes(flow: &Flow, tir: &Tir) {
     // the merge block of exactly one split.
     for (i, _blk) in flow.blocks.iter().enumerate() {
         let join = BlockId(i as u32);
+        if flow.blocks[i].unreachable {
+            continue;
+        }
         let Some(first) = flow.block_steps(join).first() else {
             continue;
         };

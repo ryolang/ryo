@@ -90,7 +90,7 @@ pub struct StepFacts {
 }
 
 /// A write of a place's storage.
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PlaceWrite {
     pub place: PlaceId,
     pub kind: WriteKind,
@@ -701,6 +701,44 @@ impl Flow {
         }
     }
 
+    pub(super) fn operation_write(&self, value: ValueId) -> Option<PlaceWrite> {
+        let inst = *self.values.get(value)?;
+        let crate::tir::TirData::Extra(range) = inst.data else {
+            return None;
+        };
+        let kind = match inst.tag {
+            crate::tir::TirTag::VarDecl => WriteKind::Init,
+            crate::tir::TirTag::Assign => WriteKind::Replace,
+            crate::tir::TirTag::CompoundAssign => WriteKind::Mutate,
+            crate::tir::TirTag::FieldAssign | crate::tir::TirTag::CompoundFieldAssign => {
+                let target = self.values.extra_value_at(range, 0)?;
+                let target_inst = self.values.get(target)?;
+                let crate::tir::TirData::FieldAccess { field_index, .. } = target_inst.data else {
+                    return None;
+                };
+                let base = self.view_base_place(&self.values, target)?;
+                return Some(PlaceWrite {
+                    place: base,
+                    kind: WriteKind::FieldReplace { field: field_index },
+                });
+            }
+            _ => return None,
+        };
+        let binding = self.values.extra_binding_at(range, 0)?;
+        let place = self.resolve(binding)?;
+        Some(PlaceWrite { place, kind })
+    }
+
+    pub(super) fn operation_view_base(&self, value: ValueId) -> Option<(PlaceId, TypeId)> {
+        let inst = *self.values.get(value)?;
+        let base = match (inst.tag, inst.data) {
+            (crate::tir::TirTag::Slice, crate::tir::TirData::Slice { base, .. })
+            | (crate::tir::TirTag::ToView, crate::tir::TirData::UnOp(base)) => base,
+            _ => return None,
+        };
+        Some((self.view_base_place(&self.values, base)?, inst.ty))
+    }
+
     pub fn require_call_mutations(&self, pool: &InternPool) -> Result<(), String> {
         self.require_layout(pool)?;
         self.require_current_values()?;
@@ -714,7 +752,7 @@ impl Flow {
             if values.inst(inst).tag != crate::tir::TirTag::Call {
                 continue;
             }
-            let call = values.call_view(inst);
+            let call = values.try_call_view(inst)?;
             let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
             let mut recorded = self.mutations(&step.facts);
             for (index, arg) in call.args.iter().enumerate() {
@@ -747,7 +785,7 @@ impl Flow {
             let Terminator::Call { call: inst, .. } = term else {
                 continue;
             };
-            let call = values.call_view(*inst);
+            let call = values.try_call_view(*inst)?;
             let push = matches!(pool.str(call.name), "str_push" | "bytes_push");
             for (index, arg) in call.args.iter().enumerate() {
                 if call.modes.get(index) != Some(crate::tir::ParamMode::Inout)
