@@ -1,11 +1,11 @@
 //! Resolve cleanup storage before machine-code emission.
 
 use super::{
-    DropPosition, Flow, PlaceId, ValueId, WriteKind,
+    DropPosition, Flow, PlaceId, ValueId, ValueTable, WriteKind,
     fire_points::{FirePoints, FireVerdict},
 };
 use crate::ownership::FunctionSidecar;
-use crate::tir::{Tir, TirRef, TirTag};
+use crate::tir::TirTag;
 use crate::types::{InternPool, TypeId};
 use std::collections::HashSet;
 
@@ -14,14 +14,14 @@ pub enum ReleaseStorage {
     /// Read the path's current contents of this exact declaring binding.
     Binding(PlaceId),
     /// Destroy the produced value, which a later write displaced from its home.
-    Value(TirRef),
+    Value(ValueId),
 }
 
 impl ReleaseStorage {
     /// A static producer owns no allocation. A mutable home can still own one.
-    pub fn is_static_noop(self, tir: &Tir) -> bool {
+    pub fn is_static_noop(self, values: &ValueTable) -> bool {
         matches!(self, Self::Value(target) if !target.is_param()
-            && matches!(tir.inst(target).tag, TirTag::StrConst | TirTag::BytesConst))
+            && matches!(values.inst(target).tag, TirTag::StrConst | TirTag::BytesConst))
     }
 }
 
@@ -34,7 +34,7 @@ pub struct PayloadField {
 
 #[derive(Clone, Debug)]
 pub struct PayloadRelease {
-    pub match_inst: TirRef,
+    pub match_inst: ValueId,
     pub fields: Vec<PayloadField>,
 }
 
@@ -46,25 +46,24 @@ pub struct CleanupPlan {
 
 impl CleanupPlan {
     pub fn resolve(
-        tir: &Tir,
         flow: &Flow,
         cleanup: &FunctionSidecar,
         pool: &InternPool,
     ) -> Result<Self, String> {
         // Callers enforce artifact association at their phase boundary. This
         // resolver also serves validators that deliberately corrupt raw schedules.
-        let mut homes = vec![None; tir.instructions.len()];
+        let mut homes = vec![None; flow.values().len()];
         let mut last = vec![None; flow.places.len()];
         for step in &flow.steps {
             let Some(write) = step.facts.write else {
                 continue;
             };
-            let value = match (tir.inst(step.inst.source()).tag, write.kind) {
+            let value = match (flow.values().inst(step.inst).tag, write.kind) {
                 (TirTag::VarDecl, WriteKind::Init) => {
-                    homes[step.inst.source().index()] = Some(write.place);
-                    tir.var_decl_view(step.inst.source()).initializer
+                    homes[step.inst.index()] = Some(write.place);
+                    flow.values().var_decl_view(step.inst).initializer
                 }
-                (TirTag::Assign, WriteKind::Replace) => tir.assign_view(step.inst.source()).value,
+                (TirTag::Assign, WriteKind::Replace) => flow.values().assign_view(step.inst).value,
                 _ => continue,
             };
             homes[value.index()] = Some(write.place);
@@ -73,7 +72,7 @@ impl CleanupPlan {
         for (index, place) in flow.places.iter().enumerate() {
             if let super::Place::Token { inst, .. } = place {
                 homes[inst.index()] = Some(PlaceId(index as u32));
-                last[index] = Some(inst.source());
+                last[index] = Some(*inst);
             }
         }
         let targets: HashSet<_> = cleanup.drops.iter().map(|drop| drop.target).collect();
@@ -100,14 +99,14 @@ impl CleanupPlan {
         for drop in &cleanup.drops {
             let payload = if let DropPosition::BlockStart { block } = drop.position {
                 payload_arms
-                    .get(&(block, ValueId::from_tir(drop.target)))
+                    .get(&(block, drop.target))
                     .map(|&(match_inst, arm_index)| {
-                        let view = tir.match_view(match_inst.source());
+                        let view = flow.values().match_view(match_inst);
                         let arm = view
                             .arms()
                             .nth(arm_index)
                             .expect("Flow arm matches TIR payload");
-                        let ty = tir.inst(view.scrutinee).ty;
+                        let ty = flow.values().inst(view.scrutinee).ty;
                         let fields = match arm.discriminant {
                             crate::tir::Discriminant::Variant(index) => pool
                                 .enum_view(ty)
@@ -119,7 +118,7 @@ impl CleanupPlan {
                             _ => pool.struct_view(ty).fields.to_vec(),
                         };
                         PayloadRelease {
-                            match_inst: match_inst.source(),
+                            match_inst,
                             fields: fields
                                 .into_iter()
                                 .filter(|field| {

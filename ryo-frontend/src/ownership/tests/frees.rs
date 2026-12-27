@@ -90,7 +90,7 @@ fn match_payload_last_use_across_if_paths_frees_at_if_join() {
     assert_eq!(frees.len(), 1, "one payload Free: {frees:?}");
     assert_eq!(
         frees[0].position.anchor_inst(),
-        Some(if_inst),
+        Some(ValueId::from_tir(if_inst)),
         "the payload is live across both if paths, so free it at their join"
     );
 }
@@ -255,7 +255,7 @@ fn reassignment_records_free_on_old_owner() {
     // Reassign frees l1 (old owner) keyed on the Assign inst.
     assert_eq!(
         sidecar.free_on_reassign[assign.index()],
-        Some(l1),
+        Some(ValueId::from_tir(l1)),
         "expected free_on_reassign[assign] = l1"
     );
 
@@ -313,10 +313,19 @@ fn concat_intermediate_freed_after_consumer() {
 
     // Three Frees: la, lb, cat. Anchored after consumers (la/lb on
     // cat, cat on call). Order-independent.
-    let targets: HashSet<TirRef> = sidecar.drops.iter().map(|fp| fp.target).collect();
-    assert!(targets.contains(&la), "expected la in the drops schedule");
-    assert!(targets.contains(&lb), "expected lb in the drops schedule");
-    assert!(targets.contains(&cat), "expected cat in the drops schedule");
+    let targets: HashSet<ValueId> = sidecar.drops.iter().map(|fp| fp.target).collect();
+    assert!(
+        targets.contains(&ValueId::from_tir(la)),
+        "expected la in the drops schedule"
+    );
+    assert!(
+        targets.contains(&ValueId::from_tir(lb)),
+        "expected lb in the drops schedule"
+    );
+    assert!(
+        targets.contains(&ValueId::from_tir(cat)),
+        "expected cat in the drops schedule"
+    );
     assert_eq!(sidecar.drops.len(), 3);
 }
 
@@ -382,7 +391,7 @@ fn last_use_uses_pre_rebind_owner_not_post() {
     // (anchored after read2), not "Alice".
     assert_eq!(
         sidecar.free_on_reassign[assign.index()],
-        Some(alice_lit),
+        Some(ValueId::from_tir(alice_lit)),
         "expected free_on_reassign[assign] = alice_lit"
     );
     // the drops schedule must not contain a DropOp with target=alice_lit
@@ -784,7 +793,7 @@ fn rebind_then_reassign_does_not_double_free() {
     // Without this the test would pass on a leak (temp_a never freed).
     assert_eq!(
         sc.free_on_reassign[assign.index()],
-        Some(lit_a),
+        Some(ValueId::from_tir(lit_a)),
         "temp_a must be freed once via free_on_reassign (not leaked); got {sc:?}",
     );
     // lit_b is never read, so it is a dead store and is freed exactly

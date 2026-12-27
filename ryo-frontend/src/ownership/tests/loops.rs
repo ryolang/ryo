@@ -872,7 +872,7 @@ fn loop_nesting_chains_depth_three() {
     let tir = tb.finish(&[fr]);
 
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
-    let nesting = collect_loop_nesting(&tir, &flow);
+    let nesting = collect_loop_nesting(&FlowRegions::new(&flow), &flow);
 
     // Depths: the loop instructions themselves sit at the ENCLOSING
     // depth; their subtrees (bounds, conditions, bodies) sit one
@@ -887,7 +887,14 @@ fn loop_nesting_chains_depth_three() {
 
     // Ancestors by parent hops, innermost first.
     let ancestors: Vec<_> = nesting.ancestors_innermost_first(print_call).collect();
-    assert_eq!(ancestors, vec![wl_inner, wl_outer, fr]);
+    assert_eq!(
+        ancestors,
+        vec![
+            ValueId::from_tir(wl_inner),
+            ValueId::from_tir(wl_outer),
+            ValueId::from_tir(fr)
+        ]
+    );
     assert!(nesting.ancestors_innermost_first(fr).next().is_none());
 
     // `ancestor_at_depth(r, d)` == position `d` of the old
@@ -951,7 +958,7 @@ fn loop_nesting_cond_match_arms_stay_at_loop_depth() {
     let tir = tb.finish(&[x_decl, wl]);
 
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
-    let nesting = collect_loop_nesting(&tir, &flow);
+    let nesting = collect_loop_nesting(&FlowRegions::new(&flow), &flow);
 
     // The loop statement sits at the enclosing depth; its whole subtree
     // — cond match and both arm bodies included — sits one level deeper.
@@ -991,14 +998,14 @@ fn loop_carried_concat_break_gets_no_jump_free() {
     );
     let tir = &tirs[0];
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
-    let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
+    let jumps: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::Break | TirTag::Continue))
         .collect();
     assert!(!jumps.is_empty(), "expected a break in the loop");
-    let concats: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::StrConcat))
+    let concats: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::StrConcat))
         .collect();
     assert_eq!(concats.len(), 1, "expected one concat; got {concats:?}");
     let concat = concats[0];
@@ -1037,19 +1044,19 @@ fn loop_carried_concat_continue_gets_no_jump_free() {
     );
     let tir = &tirs[0];
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
-    let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
+    let jumps: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::Break | TirTag::Continue))
         .collect();
     assert!(
         jumps
             .iter()
-            .any(|&r| matches!(tir.inst(r).tag, TirTag::Continue)),
+            .any(|&r| matches!(tir.inst(r.source()).tag, TirTag::Continue)),
         "expected a continue in the loop"
     );
     let concat = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .find(|&r| matches!(tir.inst(r).tag, TirTag::StrConcat))
+        .map(ValueId::from_raw)
+        .find(|&r| matches!(tir.inst(r.source()).tag, TirTag::StrConcat))
         .expect("expected a concat");
     assert!(
         sc.drops
@@ -1569,7 +1576,8 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
         .expect("while loop");
     let flow = build_flow(tir, pool);
     let dead_stores = DeadStoreAnalysis::default();
-    let mut walk = Walk::new(tir, &flow, pool, &dead_stores, None);
+    let regions = FlowRegions::new(&flow);
+    let mut walk = Walk::new(&regions, &flow, pool, &dead_stores, None);
     for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
         if inst.tag != TirTag::VarDecl {
             continue;
@@ -1580,12 +1588,15 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
         walk.decl_rank.entry(view.id).or_insert(rank);
     }
     walk.loop_regions
-        .push((loop_inst, flow.forward_order().collect()));
+        .push((ValueId::from_tir(loop_inst), flow.forward_order().collect()));
 
-    let owners = collect_loop_carried_owners(tir, &flow, &walk);
-    assert!(owners.contains(&outer_value), "genuine carried owner");
+    let owners = collect_loop_carried_owners(&FlowRegions::new(&flow), &flow, &walk);
     assert!(
-        !owners.contains(&inner_value),
+        owners.contains(&ValueId::from_tir(outer_value)),
+        "genuine carried owner"
+    );
+    assert!(
+        !owners.contains(&ValueId::from_tir(inner_value)),
         "same-spelled inner declaration must not inherit the outer rank"
     );
 }

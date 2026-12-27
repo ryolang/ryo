@@ -46,7 +46,7 @@ impl<M: Module> Codegen<M> {
             {
                 ctx.fire_marked[idx] = true;
             }
-            let target = ctx.sidecar.drops[idx].target;
+            let target = ctx.sidecar.drops[idx].target.source();
             if !ctx.freed_targets.contains(&target) {
                 pending.push((idx, target));
             }
@@ -530,7 +530,7 @@ impl<M: Module> Codegen<M> {
             {
                 ctx.fire_marked[idx] = true;
             }
-            let target = ctx.sidecar.drops[idx].target;
+            let target = ctx.sidecar.drops[idx].target.source();
             if let Some(payload) = ctx.cleanup_plan.payloads[idx].clone() {
                 if ctx.freed_targets.contains(&target) {
                     continue;
@@ -732,7 +732,7 @@ impl<M: Module> Codegen<M> {
                 if !ctx.freed_at[idx] {
                     continue; // the consumption assert reports it
                 }
-                let target = drop.target;
+                let target = drop.target.source();
                 if ctx.fire_marked[idx] {
                     let resolved = match ctx.cleanup_plan.releases[idx] {
                         ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => {
@@ -746,7 +746,7 @@ impl<M: Module> Codegen<M> {
                             })
                         }
                         ryo_core::flow::cleanup::ReleaseStorage::Value(value) => {
-                            Self::cached_repr(ctx, value).is_some()
+                            Self::cached_repr(ctx, value.source()).is_some()
                         }
                     } || ctx.cleanup_plan.payloads[idx].is_some();
                     if !resolved {
@@ -813,7 +813,7 @@ impl<M: Module> Codegen<M> {
             };
             let mut cursor = step.inst.source();
             while let Some(parent) = flow.parent_of(cursor) {
-                if tir.inst(parent).tag == TirTag::Assign
+                if tir.inst(parent.source()).tag == TirTag::Assign
                     && flow
                         .facts_of(parent)
                         .and_then(|f| f.write)
@@ -821,7 +821,7 @@ impl<M: Module> Codegen<M> {
                 {
                     aliases[parent.index()] = true;
                 }
-                cursor = parent;
+                cursor = parent.source();
             }
         }
         aliases

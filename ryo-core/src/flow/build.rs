@@ -42,11 +42,11 @@ pub(super) struct FlowBuilder<'a> {
     loops: Vec<LoopFrame>,
     /// Dense per-instruction metadata (single arena alloc, R3).
     inst_meta: Vec<InstMeta>,
-    token_places: HashMap<TirRef, Box<[PlaceId]>>,
+    token_places: HashMap<ValueId, Box<[PlaceId]>>,
     /// Block → terminator payload instruction (see [`Flow::term_payload`]).
-    term_payload: Vec<Option<TirRef>>,
+    term_payload: Vec<Option<ValueId>>,
     /// Arm blocks recorded per `IfStmt` (see [`super::BranchArms`]).
-    branch_arms: HashMap<TirRef, super::BranchArms>,
+    branch_arms: HashMap<ValueId, super::BranchArms>,
     /// Flat (place, write inst) pairs, counting-sorted into per-place
     /// lineage at finish — one Vec total instead of one Vec per place.
     writes_flat: Vec<(PlaceId, TirRef)>,
@@ -211,7 +211,7 @@ impl FlowBuilder<'_> {
         if let Some(inst) = payload {
             self.stamp_order(inst);
             self.inst_meta[inst.index()].term_block = Some(b.0);
-            self.term_payload[b.0 as usize] = Some(inst);
+            self.term_payload[b.0 as usize] = Some(ValueId::from_tir(inst));
         }
     }
 
@@ -1122,7 +1122,7 @@ impl FlowBuilder<'_> {
         self.close_region(self.cur, join);
 
         self.branch_arms.insert(
-            stmt,
+            ValueId::from_tir(stmt),
             super::BranchArms {
                 then_block,
                 elif_blocks: elif_branch_blocks,
@@ -1422,11 +1422,15 @@ impl FlowBuilder<'_> {
                 )
             })
             .collect();
-        self.token_places.insert(inst, places.into_boxed_slice());
+        self.token_places
+            .insert(ValueId::from_tir(inst), places.into_boxed_slice());
     }
 
     fn token_places_of(&self, inst: TirRef) -> &[PlaceId] {
-        self.token_places.get(&inst).map(|p| &p[..]).unwrap_or(&[])
+        self.token_places
+            .get(&ValueId::from_tir(inst))
+            .map(|p| &p[..])
+            .unwrap_or(&[])
     }
 
     /// Per-place write lineage: counting-sort the flat (place, write)
@@ -1435,7 +1439,7 @@ impl FlowBuilder<'_> {
     fn flatten_writes(
         place_count: &usize,
         writes_flat: &[(PlaceId, TirRef)],
-    ) -> (Vec<Range<u32>>, Vec<TirRef>) {
+    ) -> (Vec<Range<u32>>, Vec<ValueId>) {
         // Empty fast path: no writes — every place has an empty range.
         if writes_flat.is_empty() {
             return (vec![0u32..0; *place_count], Vec::new());
@@ -1457,11 +1461,11 @@ impl FlowBuilder<'_> {
         }
         // Placeholder is never observed: the counting sort writes every
         // slot (slot count == pair count per place).
-        place_write_list.resize(writes_flat.len(), TirRef::from_raw(1));
+        place_write_list.resize(writes_flat.len(), ValueId::from_raw(1));
         for &(place, w) in writes_flat {
             let slot = bucket[place.0 as usize];
             bucket[place.0 as usize] += 1;
-            place_write_list[slot as usize] = w;
+            place_write_list[slot as usize] = ValueId::from_tir(w);
         }
         (place_write_ranges, place_write_list)
     }
@@ -1471,7 +1475,7 @@ impl FlowBuilder<'_> {
     /// The cascade-entry block → IfStmt reverse map (see
     /// [`Flow::branch_if`]). Every `IfStmt` stamps its first `Branch`'s
     /// block in `inst_meta.term_block` while lowering.
-    fn branch_if_map(&self) -> HashMap<BlockId, TirRef> {
+    fn branch_if_map(&self) -> HashMap<BlockId, ValueId> {
         self.branch_arms
             .keys()
             .filter_map(|&if_inst| {

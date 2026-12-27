@@ -1,15 +1,15 @@
-//! Ownership pass — validates move safety on per-`TirRef` lattice.
+//! Ownership pass — validates move safety on per-`ValueId` lattice.
 //!
-//! Runs between sema and codegen. Walks each `Tir` forward, tracking
-//! ownership state for every Move-typed value. Catches use-after-move,
+//! Runs between sema and codegen. Walks each verified Flow body, tracking
+//! ownership state for every Move-typed `ValueId`. Catches use-after-move,
 //! moves out of borrowed parameters, and returns of borrowed values.
 //! M8.4 adds slice-projection tracking (final spec §3.2/§3.3): bound
 //! `strview` views register against their root owner (P3), an owner with
 //! a live projection is frozen against moves and mutation (P2),
 //! projections end at their last use (P4), destruction defers to the
 //! last projection use (P5), and views cannot escape (E1/E2). Emits
-//! diagnostics into the shared `DiagSink` — does not mutate TIR and
-//! does not insert Free instructions (that lands in M8.1c).
+//! diagnostics into the shared `DiagSink` and emits cleanup operations
+//! without reading executable operations from TIR.
 //!
 //! ## State lattice
 //!
@@ -27,6 +27,7 @@ use ryo_core::diag::DiagSink;
 use ryo_core::diag::{Diag, DiagCode};
 #[cfg(all(test, debug_assertions))]
 use ryo_core::flow::DropPosition;
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{Analysis, BlockId, DropOp, Flow, PlaceId};
 
 mod diag_fmt;
@@ -39,6 +40,8 @@ mod cleanup;
 pub(crate) use cleanup::*;
 mod materialization;
 pub(crate) use materialization::*;
+mod regions;
+pub(crate) use regions::*;
 mod loops;
 pub(crate) use loops::*;
 mod match_;
@@ -62,7 +65,9 @@ mod walk;
 pub(crate) use walk::*;
 
 pub use ryo_core::ownership::{FunctionSidecar, OwnershipSidecar, PromoFree};
-use ryo_core::tir::{ParamMode, Span, Tir, TirRef, TirTag};
+#[cfg(test)]
+use ryo_core::tir::TirRef;
+use ryo_core::tir::{ParamMode, Span, Tir, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeId};
 use std::collections::{HashMap, HashSet};
 
@@ -77,7 +82,7 @@ pub(crate) fn is_move_type(ty: TypeId, pool: &InternPool) -> bool {
     pool.needs_drop(ty)
 }
 
-/// Predicate the ownership walk uses to decide whether a `TirRef`
+/// Predicate the ownership walk uses to decide whether a `ValueId`
 /// needs a lattice slot. Currently identical to `is_move_type`, but
 /// kept as its own name so the walk reads correctly when borrows
 /// land and the answer becomes "move OR borrowed-of-move".
@@ -103,7 +108,7 @@ pub(crate) enum HazardKind {
     Mutate,
 }
 
-/// Per-`TirRef` ownership state. Anything Copy-typed lives in
+/// Per-`ValueId` ownership state. Anything Copy-typed lives in
 /// `NotTracked` for its whole lifetime (the walk skips it). Move-
 /// typed values start at `Valid` on definition, transition to
 /// `Borrowed` while a borrow is live, and to `Moved` once consumed.
@@ -124,14 +129,14 @@ pub(crate) enum OwnerState {
 pub(crate) struct Owner(pub(crate) PlaceId);
 
 impl Owner {
-    /// The `TirRef` codegen resolves this owner by — the place's
+    /// The `ValueId` codegen resolves this owner by — the place's
     /// identity instruction: a param's virtual ref, a `Local`'s
     /// declaring `VarDecl`, a `Token`'s inst, a `Temp`'s producer, a
     /// match result's match inst. Every Free target / codegen lookup
     /// goes through here (DropOp.target, free_on_reassign values).
-    pub(crate) fn tirref(self, flow: &Flow) -> TirRef {
+    pub(crate) fn value(self, flow: &Flow) -> ValueId {
         match flow.place(self.0) {
-            ryo_core::flow::Place::Param { index, .. } => TirRef::param(*index as usize),
+            ryo_core::flow::Place::Param { index, .. } => ValueId::param(*index as usize),
             ryo_core::flow::Place::Local { decl, .. }
             | ryo_core::flow::Place::Token { inst: decl, .. }
             | ryo_core::flow::Place::Temp { producer: decl, .. }
@@ -141,28 +146,28 @@ impl Owner {
             | ryo_core::flow::Place::LoopVar {
                 loop_inst: decl, ..
             }
-            | ryo_core::flow::Place::View { producer: decl, .. } => decl.source(),
+            | ryo_core::flow::Place::View { producer: decl, .. } => *decl,
         }
     }
 
-    /// The owner as an instruction `TirRef`, or `None` for a param
+    /// The owner as an instruction `ValueId`, or `None` for a param
     /// (param identity is its virtual ref, not an instruction). View
     /// owners resolve through their producing slice/conversion inst —
     /// the dense view tables are inst-indexed.
-    pub(crate) fn inst_tirref(self, flow: &Flow) -> Option<TirRef> {
+    pub(crate) fn inst_value(self, flow: &Flow) -> Option<ValueId> {
         match flow.place(self.0) {
             ryo_core::flow::Place::Param { .. } => None,
-            _ => Some(self.tirref(flow)),
+            _ => Some(self.value(flow)),
         }
     }
 
     /// The diagnostic span of the owning place's identity instruction
     /// (payload lookup — the place names the inst whose span labels
     /// the owner).
-    pub(crate) fn span(self, flow: &Flow, tir: &Tir) -> Span {
+    pub(crate) fn span(self, flow: &Flow, regions: &FlowRegions) -> Span {
         match flow.place(self.0) {
-            ryo_core::flow::Place::Param { index, .. } => tir.params[*index as usize].span,
-            _ => tir.span(self.tirref(flow)),
+            ryo_core::flow::Place::Param { index, .. } => regions.params()[*index as usize].span,
+            _ => regions.span(self.value(flow)),
         }
     }
 }
@@ -172,7 +177,7 @@ impl Owner {
 /// conditionality is expressed by the anchor's block membership, so no
 /// other `DropPosition` variant reaches the anchor-order scans. The
 /// `expect` pins that invariant at every read site.
-pub(crate) fn drop_anchor(fp: &DropOp) -> TirRef {
+pub(crate) fn drop_anchor(fp: &DropOp) -> ValueId {
     fp.position.anchor_inst().expect("step-anchored drop")
 }
 
@@ -195,7 +200,7 @@ pub(crate) fn anchored_drops(sidecar: &FunctionSidecar) -> impl Iterator<Item = 
 /// `current_owner[facts.read].unwrap_or(facts.read)`, so
 /// reassignment reseats ownership without disturbing the producing
 /// value's state.
-pub(crate) type DeadStoreEntry = (StringId, Span, TirRef, PlaceId);
+pub(crate) type DeadStoreEntry = (StringId, Span, ValueId, PlaceId);
 
 #[derive(Default, Clone)]
 pub(crate) struct Ownership {
@@ -211,7 +216,7 @@ pub(crate) struct Ownership {
     /// plus per-step `StepFacts`); every query of "who owns the value
     /// of inst r" goes through this table instead of re-deriving
     /// storage relationships from TIR shape. `None` for untracked
-    /// instructions (slot 0, Copy values, control payloads).
+    /// instructions (slot 0, Copy regions, control payloads).
     pub inst_place: Vec<Option<PlaceId>>,
     /// Param index → the param's place (params are the outermost
     /// scope; their places are built first). The `Owner` of a param
@@ -224,7 +229,7 @@ pub(crate) struct Ownership {
     /// times). Slot 0 stays 0, so `is_empty` is a safe "not built yet"
     /// sentinel.
     pub order: Vec<u32>,
-    /// SSA values that allocated heap-owned strings during the
+    /// SSA regions that allocated heap-owned strings during the
     /// forward walk: `StrConst`, `StrConcat`, and Move-typed `Call`
     /// results. Used by the anonymous-temporary-free pass to identify
     /// candidates for scheduling. A temp_owner that ends up bound to
@@ -244,7 +249,7 @@ pub(crate) struct Ownership {
     /// Dense per-instruction table, sized to the arena.
     pub owner_at_read: Vec<Option<Owner>>,
 
-    /// Dense per-parameter `inout` flags derived from `tir.params[idx].mode`.
+    /// Dense per-parameter `inout` flags derived from `regions.params()[idx].mode`.
     /// The value bound to such a param ESCAPES through write-back, so it
     /// must not be freed by the callee (no last-use/dead-store Free, no
     /// W0001) and must not be moved out — but reassigning the param drops
@@ -263,7 +268,7 @@ pub(crate) struct Ownership {
 
     /// Owners still `Valid` at each `Return`/`ReturnVoid`, snapshotted
     /// mid-walk while the lattice state is path-correct for that exit
-    /// point. The function must destroy those values on that path —
+    /// point. The function must destroy those regions on that path —
     /// they are dead at the return, but the last-use / temp / drain
     /// passes (which run at function exit) anchor their Frees on OTHER
     /// paths or program points the early return never reaches.
@@ -274,7 +279,7 @@ pub(crate) struct Ownership {
     /// seeding can leave a body-local owner `Valid` at a return it
     /// lexically precedes, and such a value cannot exist on the
     /// return's path.
-    pub return_epilogue: Vec<(TirRef, Vec<Owner>)>,
+    pub return_epilogue: Vec<(ValueId, Vec<Owner>)>,
 
     /// P3 (final spec §3.2): each bound view → the root owner it
     /// projects (re-slices resolve transitively to the original
@@ -289,7 +294,7 @@ pub(crate) struct Ownership {
     /// projection ends (P4: at its last read, at a rebind that kills
     /// it, at a loop exit for loop-deferred reads, or at a branch
     /// join for branch-local deaths). Consume/mutate sites of the
-    /// owner consult this set. `Vec` values are in registration
+    /// owner consult this set. `Vec` regions are in registration
     /// (walk) order, which keeps the freeze note's span choice
     /// deterministic.
     pub live_projections: HashMap<Owner, Vec<Owner>>,
@@ -314,7 +319,7 @@ pub(crate) struct Ownership {
     /// entries per arm (see `arm_last_reads`) and restores them at
     /// each arm's end. Dense per-instruction table, sized like
     /// `origin`.
-    pub view_last_use: Vec<Option<TirRef>>,
+    pub view_last_use: Vec<Option<ValueId>>,
 
     /// Walk-constant pre-pass liveness (P4 per-arm refinement): the
     /// arm's Flow IR entry block → per-arm (view instruction → its
@@ -324,14 +329,14 @@ pub(crate) struct Ownership {
     /// missing/`Unavailable` entry never refines (conservative
     /// over-liveness), a `Present` map overrides/kills per view.
     /// Constant per function, so branch merges need no per-field rule.
-    pub arm_last_reads: HashMap<BlockId, Analysis<HashMap<TirRef, TirRef>>>,
+    pub arm_last_reads: HashMap<BlockId, Analysis<HashMap<ValueId, ValueId>>>,
 
     /// Walk-constant pre-pass liveness (P4): view instruction → the
     /// loop at whose exit the projection dies. A view whose last read
     /// sits inside a loop its creation is outside of re-executes on
     /// later iterations, so it stays live through the whole loop.
     /// Dense per-instruction table, sized to the arena.
-    pub view_defer_loop: Vec<Option<TirRef>>,
+    pub view_defer_loop: Vec<Option<ValueId>>,
 
     /// Walk-constant pre-pass structure: per-instruction loop nesting
     /// as parent-pointer chains (`inst` → innermost enclosing
@@ -364,7 +369,7 @@ pub(crate) struct Ownership {
     /// discharges obligations only through transfers and releases —
     /// `InoutPass`/`Mutate` hazards are neither: the value returns from
     /// the pass, and a reassign's discharge is its displacement release).
-    pub owner_hazards: Vec<(Owner, TirRef, HazardKind)>,
+    pub owner_hazards: Vec<(Owner, ValueId, HazardKind)>,
 
     /// View-creating insts over borrowed-param bases, recorded by the
     /// walk (`record_promo_candidate`, anchored to its enclosing
@@ -377,14 +382,14 @@ impl Ownership {
     /// Read a dense per-instruction slot. Refs outside the arena read
     /// as no entry; param sentinels never key these tables (the
     /// `debug_assert!` pins that invariant).
-    pub(crate) fn dense_get<V: Copy>(table: &[Option<V>], r: TirRef) -> Option<V> {
+    pub(crate) fn dense_get<V: Copy>(table: &[Option<V>], r: ValueId) -> Option<V> {
         debug_assert!(!r.is_param());
         table.get(r.index()).copied().flatten()
     }
 
     /// Write a dense per-instruction slot (overwriting, matching the
     /// old `HashMap::insert` semantics).
-    pub(crate) fn dense_set<V: Copy>(table: &mut [Option<V>], r: TirRef, v: V) {
+    pub(crate) fn dense_set<V: Copy>(table: &mut [Option<V>], r: ValueId, v: V) {
         debug_assert!(!r.is_param());
         table[r.index()] = Some(v);
     }
@@ -397,7 +402,7 @@ impl Ownership {
     /// inst with no place (error-shaped TIR, unregistered reads) maps
     /// to the shared `UNTRACKED` owner — `NotTracked` in the lattice,
     /// exactly the old `Owner::Inst` fallback's behavior.
-    pub(crate) fn underlying_owner(&self, r: TirRef) -> Owner {
+    pub(crate) fn underlying_owner(&self, r: ValueId) -> Owner {
         match self.inst_place[r.index()] {
             Some(p) => self.current_owner.get(&p).copied().unwrap_or(Owner(p)),
             None => Owner(UNTRACKED_PLACE),
@@ -407,7 +412,7 @@ impl Ownership {
     /// The owner identity for a value-producing instruction that is
     /// its own storage (fresh temps, tokens, match results): the
     /// inst's own place, panicking if the inst is not an owner.
-    pub(crate) fn owner_of_inst(&self, r: TirRef) -> Owner {
+    pub(crate) fn owner_of_inst(&self, r: ValueId) -> Owner {
         Owner(self.inst_place[r.index()].expect("inst has an owner place"))
     }
 }
@@ -415,7 +420,7 @@ impl Ownership {
 /// The shared owner for instructions with no resolvable place
 /// (error-shaped TIR) — never seated, so `states` reads `NotTracked`
 /// and every transition no-ops, mirroring the old `Owner::Inst`
-/// fallback for unregistered values.
+/// fallback for unregistered regions.
 pub(crate) const UNTRACKED_PLACE: PlaceId = PlaceId(u32::MAX);
 
 /// The owner place an instruction's value IS (G2), derived from Flow
@@ -423,7 +428,7 @@ pub(crate) const UNTRACKED_PLACE: PlaceId = PlaceId(u32::MAX);
 /// place for `Var`/`FieldAccess` reads (the chain's root — Flow
 /// resolves it at build), the view place for slices/conversions, the
 /// temp place for producers. `None` for untracked instructions.
-pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<TirRef>) -> Option<PlaceId> {
+pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<ValueId>) -> Option<PlaceId> {
     let r = r.into();
     if let Some(p) = flow.temp_of(r) {
         return Some(p);
@@ -442,7 +447,7 @@ pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<TirRef>) -> Option<Plac
 /// owner still valid. Release it after the arm's last use.
 #[derive(Clone, Debug)]
 pub(crate) struct ReseatDrop {
-    pub if_stmt: TirRef,
+    pub if_stmt: ValueId,
     pub home: PlaceId,
     pub pre_owner: Owner,
     pub reseat_owners: HashSet<Owner>,
@@ -455,13 +460,13 @@ pub(crate) struct ReseatDrop {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PromoCandidate {
     /// The `Slice`/`ToView` instruction.
-    pub(crate) view_inst: TirRef,
+    pub(crate) view_inst: ValueId,
     /// Its base operand (a `Var` of the borrowed param).
-    pub(crate) base: TirRef,
+    pub(crate) base: ValueId,
     /// The statement being walked when the inst was visited: the
     /// binding statement for bound views, the enclosing statement for
     /// transient slices.
-    pub(crate) stmt: TirRef,
+    pub(crate) stmt: ValueId,
 }
 
 #[derive(Clone)]
@@ -571,19 +576,47 @@ fn try_check_with_optimizations(
             .to_owned()
             .into());
     }
-    for flow in flows {
-        flow.require_layout(pool)?;
+    for (tir, flow) in tirs.iter().zip(flows) {
+        flow.require_body(tir)?;
     }
-    debug_assert_eq!(tirs.len(), flows.len(), "one Flow IR per TIR body");
+    try_check_flows_with_optimizations(
+        flows,
+        pool,
+        sink,
+        optional_optimizations,
+        loop_height_cap_override,
+    )
+}
+
+pub fn check_flow(flow: &Flow, pool: &InternPool, sink: &mut DiagSink) -> OwnershipSidecar {
+    check_flows(std::slice::from_ref(flow), pool, sink)
+}
+
+pub fn check_flows(flows: &[Flow], pool: &InternPool, sink: &mut DiagSink) -> OwnershipSidecar {
+    try_check_flows_with_optimizations(flows, pool, sink, true, None)
+        .expect("ownership analysis failed")
+}
+
+fn try_check_flows_with_optimizations(
+    flows: &[Flow],
+    pool: &InternPool,
+    sink: &mut DiagSink,
+    optional_optimizations: bool,
+    loop_height_cap_override: Option<LoopHeightCapOverride>,
+) -> Result<OwnershipSidecar, OwnershipError> {
+    for flow in flows {
+        flow.require_analysis(pool)?;
+    }
     #[cfg(all(test, debug_assertions))]
     cleanup_validation::clear_test_ownerships();
     let mut sidecar = OwnershipSidecar::default();
     let synth = materialization::SynthCalleeIds::resolve(pool);
     let mut warnings = DiagSink::new();
-    for (tir, flow) in tirs.iter().zip(flows.iter()) {
-        let mut func_sidecar = FunctionSidecar::for_flow(tir, flow)?;
+    for flow in flows {
+        let regions = FlowRegions::new(flow);
+        let mut func_sidecar = FunctionSidecar::for_analysis(flow, pool)?;
         analyze_function(
-            tir,
+            &regions,
             flow,
             pool,
             &synth,
@@ -593,7 +626,7 @@ fn try_check_with_optimizations(
             optional_optimizations,
             loop_height_cap_override.clone(),
         )?;
-        sidecar.insert(tir.decl, func_sidecar)?;
+        sidecar.insert(regions.decl(), func_sidecar)?;
     }
     if !sink.has_errors() {
         for d in warnings.into_diags() {
@@ -604,14 +637,18 @@ fn try_check_with_optimizations(
 }
 
 #[allow(clippy::too_many_lines)]
-fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> Ownership {
+fn initialize_function_ownership(
+    regions: &FlowRegions,
+    flow: &Flow,
+    pool: &InternPool,
+) -> Ownership {
     let mut own = Ownership {
-        inout_str_params: vec![false; tir.params.len()],
+        inout_str_params: vec![false; regions.params().len()],
         // Dense per-instruction tables, sized to the arena (slot 0 is
         // the reserved sentinel and stays empty). `loop_nesting` /
         // `view_last_use` / `view_defer_loop` are initialized by the
         // pre-pass assignments below instead.
-        owner_at_read: vec![None; tir.instructions.len()],
+        owner_at_read: vec![None; regions.len()],
         ..Ownership::default()
     };
 
@@ -620,8 +657,8 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
     // projection's last use (and which loop exit defers it). The
     // nesting map the deferral table is derived from is computed first;
     // both are built from Flow IR blocks (see views.rs / loops.rs).
-    own.loop_nesting = collect_loop_nesting(tir, flow);
-    let liveness = collect_view_liveness(tir, flow, pool, &own.loop_nesting);
+    own.loop_nesting = collect_loop_nesting(regions, flow);
+    let liveness = collect_view_liveness(regions, flow, pool, &own.loop_nesting);
     own.view_last_use = liveness.last_use;
     own.view_defer_loop = liveness.defer_to_loop;
     own.arm_last_reads = liveness.arm_last_reads;
@@ -631,8 +668,8 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
     // Param places are minted first (the outermost scope), then
     // temp/token/match-result producers, then per-step facts (write
     // beats read beats view).
-    own.inst_place = vec![None; tir.instructions.len()];
-    own.param_places = vec![PlaceId(u32::MAX); tir.params.len()];
+    own.inst_place = vec![None; regions.len()];
+    own.param_places = vec![PlaceId(u32::MAX); regions.params().len()];
     for (i, place) in flow.places.iter().enumerate() {
         if let ryo_core::flow::Place::Param { index, .. } = place {
             own.param_places[*index as usize] = PlaceId(i as u32);
@@ -646,10 +683,10 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
         .inst_place
         .iter_mut()
         .enumerate()
-        .take(tir.instructions.len())
+        .take(regions.len())
         .skip(1)
     {
-        let r = TirRef::from_raw(u32::try_from(inst).expect("TIR arena index fits u32"));
+        let r = ValueId::from_raw(u32::try_from(inst).expect("TIR arena index fits u32"));
         if let Some(p) = flow.temp_of(r) {
             *place = Some(p);
         } else if let Some(p) = flow.match_result(r) {
@@ -661,9 +698,9 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
     for (owner_inst, places) in flow.token_places_iter() {
         // The token refs come from the producing instruction's wire —
         // a match's by-move refs, a destructure's bound-owner refs.
-        let refs = match tir.inst(owner_inst).tag {
-            TirTag::Match => tir.match_by_move_owner_refs(owner_inst, pool),
-            TirTag::Destructure => tir.destructure_bound_owner_refs(owner_inst),
+        let refs = match regions.inst(owner_inst).tag {
+            TirTag::Match => regions.match_by_move_owner_refs(owner_inst, pool),
+            TirTag::Destructure => regions.destructure_bound_owner_refs(owner_inst),
             other => unreachable!("token places only for matches/destructures: {other:?}"),
         };
         debug_assert_eq!(refs.len(), places.len(), "token/place mismatch");
@@ -678,7 +715,7 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
     // mutability, not ownership). Copy-typed params skip the lattice
     // entirely. Non-inout parameters participate in dead-store analysis;
     // inout write-back is caller-visible even without an explicit read.
-    for (idx, param) in tir.params.iter().enumerate() {
+    for (idx, param) in regions.params().iter().enumerate() {
         let home = own.param_places[idx];
         let owner = Owner(home);
         if needs_tracking(param.ty, pool) {
@@ -699,7 +736,7 @@ fn initialize_function_ownership(tir: &Tir, flow: &Flow, pool: &InternPool) -> O
 
 #[allow(clippy::too_many_arguments)]
 fn analyze_function(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     synth: &materialization::SynthCalleeIds,
@@ -709,8 +746,9 @@ fn analyze_function(
     optional_optimizations: bool,
     loop_height_cap_override: Option<LoopHeightCapOverride>,
 ) -> Result<(), OwnershipError> {
-    let mut own = initialize_function_ownership(tir, flow, pool);
-    let dead_stores = DeadStoreAnalysis::analyze_with_nesting(tir, flow, pool, &own.loop_nesting);
+    let mut own = initialize_function_ownership(regions, flow, pool);
+    let dead_stores =
+        DeadStoreAnalysis::analyze_with_nesting(regions, flow, pool, &own.loop_nesting);
 
     // The forward walk, driven by Flow IR: the driver iterates blocks
     // in construction order; each block's steps run in evaluation
@@ -721,7 +759,7 @@ fn analyze_function(
     // processed later with the merged state. Dead continuations the
     // regions never reach (statements after a return/break) are
     // processed inline by the driver in block order.
-    let mut w = Walk::new(tir, flow, pool, &dead_stores, loop_height_cap_override);
+    let mut w = Walk::new(regions, flow, pool, &dead_stores, loop_height_cap_override);
     let epoch = w.next_epoch();
     for b in flow.forward_order() {
         if w.is_processed(b) {
@@ -743,7 +781,6 @@ fn analyze_function(
     // per-read `owner_at_read` snapshot keys the owner map).
     let last_use = std::mem::take(&mut w.last_use);
     let last_read_by_name = std::mem::take(&mut w.last_read_by_name);
-    let body_stmts = tir.body_stmts();
     // P5 (final spec §3.2): root owner → every view that ever
     // projected it (sorted for deterministic iteration).
     // Program-order ranks, built once per function and shared by the
@@ -752,22 +789,22 @@ fn analyze_function(
     // stamp, dense per instruction (0 = unstamped). Same shape as the
     // old `program_order` table — every consumer's comparisons carry
     // over.
-    let order: Vec<u32> = (0..tir.instructions.len() as u32)
+    let order: Vec<u32> = (0..regions.len() as u32)
         .map(|i| {
             if i == 0 {
                 0
             } else {
-                flow.order_of(TirRef::from_raw(i)).unwrap_or(0)
+                flow.order_of(ValueId::from_raw(i)).unwrap_or(0)
             }
         })
         .collect();
     // Values assigned inside a loop to a binding declared BEFORE it
     // survive the loop — driven by the walk-recorded body regions and
     // document-order ranks (see loops.rs).
-    let loop_carried_owners: HashSet<TirRef> = collect_loop_carried_owners(tir, flow, &w);
-    let mut projections_of: HashMap<Owner, Vec<TirRef>> = HashMap::new();
+    let loop_carried_owners: HashSet<ValueId> = collect_loop_carried_owners(regions, flow, &w);
+    let mut projections_of: HashMap<Owner, Vec<ValueId>> = HashMap::new();
     for (view, root) in &own.root_owner {
-        if let Some(vi) = view.inst_tirref(flow) {
+        if let Some(vi) = view.inst_value(flow) {
             projections_of.entry(*root).or_default().push(vi);
         }
     }
@@ -796,7 +833,7 @@ fn analyze_function(
         .filter(|(index, target)| {
             target.is_some()
                 && flow
-                    .step_block_of(TirRef::from_raw(*index as u32))
+                    .step_block_of(ValueId::from_raw(*index as u32))
                     .is_some_and(|block| !flow.blocks[block.0 as usize].unreachable)
         })
         .flat_map(|(_, target)| target)
@@ -812,7 +849,7 @@ fn analyze_function(
     // Identity and displacement-only reassign points per binding, plus
     // owner-value → binding maps (see the helpers for their consumers).
     let (_reassign_orders, displacement_orders, decl_of_init, assign_value_of) =
-        binding_value_maps(tir, sidecar, &order);
+        binding_value_maps(regions, sidecar, &order);
     let live_binding_owners: HashSet<Owner> = own.current_owner.values().copied().collect();
     // Owners that escape through an `inout str` param's write-back
     // pointer at function exit: whatever value is CURRENTLY bound to each
@@ -826,12 +863,11 @@ fn analyze_function(
         .filter_map(|(idx, _)| own.current_owner.get(&own.param_places[idx]).copied())
         .collect();
     let cleanup = CleanupContext {
-        tir,
+        regions,
         flow,
         pool,
         fire_points: ryo_core::flow::fire_points::FirePoints::new(flow),
         dominators: std::cell::OnceCell::new(),
-        body_stmts,
         order: &order,
         projections_of: &projections_of,
         last_use: &last_use,
@@ -858,14 +894,23 @@ fn analyze_function(
     // W0003 case B (M8.4.1.2): redundant bound materializations. Runs
     // after the walk so the escape classification it reuses — final
     // lattice states plus the hazard log — is complete.
-    warn_redundant_materialize(tir, flow, pool, synth, &own, &dead_stores, &order, warnings);
+    warn_redundant_materialize(
+        regions,
+        flow,
+        pool,
+        synth,
+        &own,
+        &dead_stores,
+        &order,
+        warnings,
+    );
 
     // W0004: bound `to_bytes()` copies that never mutate nor escape.
     // Same post-walk shape as W0003 case B, plus the last-use map to
     // bound the window where a receiver hazard collides with the
     // suggested view.
     warn_redundant_to_bytes(
-        tir,
+        regions,
         flow,
         pool,
         synth,

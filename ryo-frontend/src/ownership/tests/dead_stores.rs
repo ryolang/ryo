@@ -40,7 +40,7 @@ fn nested_control_dead_store_pass_uses_binding_generations() {
     );
 
     let flow = Flow::build(&tirs[0], pool);
-    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, pool);
+    let analysis = DeadStoreAnalysis::analyze(&FlowRegions::new(&flow), &flow, pool);
     let mut pending: Vec<_> = analysis
         .pending()
         .map(|(_, entry)| pool.str(entry.0))
@@ -404,7 +404,7 @@ fn revisit_merge_preserves_last_cleanup_generation() {
         .collect();
     assert_eq!(assignments.len(), 2);
     let flow = Flow::build(&tirs[0], _pool.pool());
-    let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, _pool.pool());
+    let analysis = DeadStoreAnalysis::analyze(&FlowRegions::new(&flow), &flow, _pool.pool());
     let pending: Vec<_> = analysis.pending().map(|(_, entry)| entry).collect();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(

@@ -760,7 +760,7 @@ fn flow_match_arm_body_uses_value_identity() {
     let Terminator::Switch { match_inst, .. } = flow.term(flow.entry) else {
         panic!("match fixture must have a switch")
     };
-    let view = flow.values.match_view(*match_inst).unwrap();
+    let view = flow.values.try_match_view(*match_inst).unwrap();
     let _: crate::tir::MatchBodyView<'_, ValueId> = view.arm(0).body;
 }
 
@@ -1068,10 +1068,7 @@ fn return_operation_must_match_terminator() {
     let ret = flow.term_payload(flow.entry).expect("return payload");
     let error = flow
         .transform()
-        .replace_value(
-            ValueId::from_tir(ret),
-            TirData::UnOp(ValueId::from_tir(sum)),
-        )
+        .replace_value(ret, TirData::UnOp(ValueId::from_tir(sum)))
         .finish(&pool)
         .expect_err("the terminator and return operation must stay synchronized");
     assert!(error.contains("terminator"), "{error}");
@@ -1293,7 +1290,7 @@ fn out_of_range_match_body_is_rejected_without_panicking() {
     let values = ValueTable::from_tir(&tir);
 
     let error = values
-        .match_view(ValueId::from_tir(match_))
+        .try_match_view(ValueId::from_tir(match_))
         .expect_err("match body handles must stay within the value arena");
     assert!(error.contains("Match arm"), "{error}");
 }

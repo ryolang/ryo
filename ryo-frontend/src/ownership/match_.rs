@@ -13,7 +13,7 @@
 //! What match adds over if/elif/else:
 //!
 //! * payload bindings become fresh owners keyed on the by-move owner
-//!   tokens (`Tir::match_by_move_owner_refs`, the M10 destructure
+//!   tokens (`ValueTable::match_by_move_owner_refs`, the M10 destructure
 //!   convention) — arm-local, seeded before the arm body walks;
 //! * an arm binding at least one non-`Copy` field by move consumes the
 //!   SCRUTINEE on that arm's path (the whole-value model), except that
@@ -31,6 +31,7 @@
 //! * an aggregate-typed match result can never ride a borrowed owner
 //!   (E0138, the borrowed-result family — unchanged guard).
 
+use super::FlowRegions;
 use super::{
     BranchState, HazardKind, Owner, OwnerState, Ownership, RegionStop, Walk,
     check_source_projected, check_use_moved, consume_for_assignment, consumed_binding_name,
@@ -38,9 +39,10 @@ use super::{
     prune_branch_dead_projections, refine_view_liveness_for_arm, restore_view_last_use,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Place, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{ChildKind, MatchArmView, MatchBodyView, Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{MatchArmView, MatchBodyView, TirTag};
 use ryo_core::types::{InternPool, StructField, TypeId};
 use std::collections::HashSet;
 
@@ -56,17 +58,17 @@ pub(crate) fn analyze_match_switch(
     sink: &mut DiagSink,
     sidecar: &mut FunctionSidecar,
     sw: BlockId,
-    match_inst: TirRef,
+    match_inst: ValueId,
     epoch: u32,
 ) -> Result<Option<BlockId>, super::OwnershipError> {
-    let view = w.tir.match_view(match_inst);
+    let view = w.regions.match_view(match_inst);
     if view.is_empty() {
         // Defensive: sema diagnoses source-level; well-formed TIR
         // always has at least the catch-all arm.
         return Ok(None);
     }
     let scrutinee = view.scrutinee;
-    let scrutinee_ty = w.tir.inst(scrutinee).ty;
+    let scrutinee_ty = w.regions.inst(scrutinee).ty;
     let tracked = needs_tracking(scrutinee_ty, w.pool);
     // Whether ANY arm binds a non-`Copy` field by move — the consume
     // authority for the scrutinee.
@@ -81,16 +83,23 @@ pub(crate) fn analyze_match_switch(
     if tracked && !any_consumes {
         // No arm consumes: nothing else will check the scrutinee read —
         // a moved scrutinee is a use-after-move here.
-        check_use_moved(w.tir, w.pool, own, sink, scrutinee, w.tir.span(scrutinee));
+        check_use_moved(
+            w.regions,
+            w.pool,
+            own,
+            sink,
+            scrutinee,
+            w.regions.span(scrutinee),
+        );
     }
     // Borrow-ness is sourced from OWNERSHIP's own lattice (unchanged).
     let scrutinee_owner = own.underlying_owner(scrutinee);
     let borrowed = matches!(own.states.get(&scrutinee_owner), Some(OwnerState::Borrowed));
     // Shared direct-catch arms receive independent payload copies, so
     // the original error stays owned and readable until its last use.
-    let shared_catch = any_consumes && w.tir.is_direct_catch_match(match_inst);
+    let shared_catch = any_consumes && w.regions.is_direct_catch_match(match_inst);
     // The borrowed-source family keeps its unchanged guards.
-    let aggregate_result = w.pool.needs_drop(w.tir.inst(match_inst).ty);
+    let aggregate_result = w.pool.needs_drop(w.regions.inst(match_inst).ty);
 
     // The arm blocks (wire order) and the join from the Switch.
     let Terminator::Switch {
@@ -104,7 +113,7 @@ pub(crate) fn analyze_match_switch(
     // By-move owner tokens, arm order then binding order (the
     // `TirBuilder::match_expr` convention) — and their Flow places
     // (same order, non-`Copy` only), the owner identities.
-    let tokens = w.tir.match_by_move_owner_refs(match_inst, w.pool);
+    let tokens = w.regions.match_by_move_owner_refs(match_inst, w.pool);
     let token_places = w.flow.token_places(match_inst);
 
     // Arm regions + the whole-match block set, precomputed for the
@@ -134,12 +143,12 @@ pub(crate) fn analyze_match_switch(
     let snap = own.snapshot_branch();
     let mut arm_results: Vec<BranchState> = Vec::with_capacity(view.len());
     let mut falls_through: Vec<bool> = Vec::with_capacity(view.len());
-    let mut arm_lasts: Vec<Option<TirRef>> = Vec::with_capacity(view.len());
+    let mut arm_lasts: Vec<Option<ValueId>> = Vec::with_capacity(view.len());
     let mut token_cursor = 0;
     for (arm_index, arm) in view.arms().enumerate() {
         // (a) Seed the arm's payload bindings as fresh owners keyed on
         // their owner tokens — arm-local. Copy binds need no owner.
-        let mut arm_binds: Vec<(TirRef, PlaceId)> = Vec::new();
+        let mut arm_binds: Vec<(ValueId, PlaceId)> = Vec::new();
         for b in arm.bindings() {
             if w.pool.is_copy(b.ty) {
                 continue;
@@ -160,10 +169,10 @@ pub(crate) fn analyze_match_switch(
         // whose binding owns a deep copy instead.
         let consumes = !arm_binds.is_empty();
         if consumes && tracked {
-            let span = w.tir.span(match_inst);
-            let consumed_name = consumed_binding_name(w.tir, scrutinee);
+            let span = w.regions.span(match_inst);
+            let consumed_name = consumed_binding_name(w.regions, scrutinee);
             check_source_projected(
-                w.tir,
+                w.regions,
                 w.flow,
                 w.pool,
                 own,
@@ -175,7 +184,7 @@ pub(crate) fn analyze_match_switch(
             );
             if !shared_catch {
                 consume_for_assignment(
-                    w.tir,
+                    w.regions,
                     w.pool,
                     own,
                     sink,
@@ -192,7 +201,7 @@ pub(crate) fn analyze_match_switch(
         // ONE block-start drop per arm, target = the scrutinee: codegen
         // recomputes the arm's unbound fields at the fire point (the
         // same `unbound_payload_fields` derivation) and drops each —
-        // keeping the target a TirRef the free path can resolve while
+        // keeping the target a ValueId the free path can resolve while
         // the field list stays derivable from the typed match wire.
         if consumes
             && !shared_catch
@@ -205,13 +214,13 @@ pub(crate) fn analyze_match_switch(
                 },
                 target: scrutinee,
                 binding: None,
-                span: w.tir.span(scrutinee),
+                span: w.regions.span(scrutinee),
             });
         }
         // (d) The E0138 borrowed-source guard runs BEFORE the arm body
         // steps (it inspects the pre-arm lattice).
         if let MatchBodyView::Expr(e) = arm.body {
-            check_arm_result_borrowed(w.tir, own, sink, e, aggregate_result);
+            check_arm_result_borrowed(w.regions, own, sink, e, aggregate_result);
         }
         // (e) Per-arm freeze refinement, then the body walk from the
         // pre-match snapshot.
@@ -247,8 +256,8 @@ pub(crate) fn analyze_match_switch(
             // skip the consume there or the same arm would double-report
             // (E0138 + the transfer's E0021).
             if aggregate_result
-                && needs_tracking(w.tir.inst(e).ty, w.pool)
-                && !arm_result_borrows_caller(w.tir, own, e)
+                && needs_tracking(w.regions.inst(e).ty, w.pool)
+                && !arm_result_borrows_caller(w.regions, own, e)
             {
                 transfer_arm_result(w, own, sink, match_inst, e);
             }
@@ -261,7 +270,7 @@ pub(crate) fn analyze_match_switch(
         // * a Break/Continue end — codegen fires due Frees before the
         //   jump, and the loop-exit pass dedups against it;
         // * any other end — only when the arm falls through.
-        let anchor_fires = match arm_last.map(|a| w.tir.inst(a).tag) {
+        let anchor_fires = match arm_last.map(|a| w.regions.inst(a).tag) {
             Some(TirTag::Return | TirTag::ReturnVoid) => false,
             Some(TirTag::Break | TirTag::Continue) => true,
             _ => match arm_exit.map(|block| w.flow.term(block)) {
@@ -313,7 +322,7 @@ pub(crate) fn analyze_match_switch(
                         .flow
                         .block_steps(block)
                         .iter()
-                        .any(|step| step.inst.source() == *decl)
+                        .any(|step| step.inst == *decl)
                     {
                         return None;
                     }
@@ -324,7 +333,7 @@ pub(crate) fn analyze_match_switch(
             local_owners.sort_by_key(owner_sort_key);
             local_owners.dedup();
             for owner in local_owners {
-                let target = owner.tirref(w.flow);
+                let target = owner.value(w.flow);
                 let already_scheduled = sidecar.drops.iter().any(|drop| {
                     if drop.target != target {
                         return false;
@@ -342,7 +351,7 @@ pub(crate) fn analyze_match_switch(
                         position: DropPosition::PreTerminator { block },
                         target,
                         binding: None,
-                        span: owner.span(w.flow, w.tir),
+                        span: owner.span(w.flow, w.regions),
                     });
                 }
             }
@@ -359,7 +368,7 @@ pub(crate) fn analyze_match_switch(
 
     // (g) Conditional divergence frees + union merge + join prune.
     schedule_arm_divergence_frees(
-        w.tir,
+        w.regions,
         w.flow,
         w.pool,
         own,
@@ -395,20 +404,20 @@ fn arm_reaches_stop(w: &Walk<'_>, region: &[BlockId], join: Option<BlockId>) -> 
 /// are legalized by the arm-result transfer instead
 /// (`transfer_arm_result`).
 fn check_arm_result_borrowed(
-    tir: &Tir,
+    regions: &FlowRegions,
     own: &Ownership,
     sink: &mut DiagSink,
-    e: TirRef,
+    e: ValueId,
     aggregate_result: bool,
 ) {
-    if !aggregate_result || !arm_result_borrows_caller(tir, own, e) {
+    if !aggregate_result || !arm_result_borrows_caller(regions, own, e) {
         return;
     }
     sink.emit(
         Diag::error(
-            tir.span(e),
+            regions.span(e),
             DiagCode::MatchValueArmBorrowed,
-            "match value arms cannot yield values borrowed from the caller",
+            "match value arms cannot yield regions borrowed from the caller",
         )
         .with_help(
             "yield an owned value in the arm, or restructure with a \
@@ -444,18 +453,18 @@ fn transfer_arm_result(
     w: &Walk<'_>,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    match_inst: TirRef,
-    e: TirRef,
+    match_inst: ValueId,
+    e: ValueId,
 ) {
-    let span = w.tir.span(match_inst);
-    let consumed_name = consumed_binding_name(w.tir, e);
+    let span = w.regions.span(match_inst);
+    let consumed_name = consumed_binding_name(w.regions, e);
     // The arm body's read fact names the root place for FieldAccess
     // chains (Flow resolves the chain at build); producers resolve to
     // their temp. `underlying_owner` covers both.
     let owner = own.underlying_owner(e);
     // P2 freeze (final spec §3.2): the consume moves the owner.
     check_source_projected(
-        w.tir,
+        w.regions,
         w.flow,
         w.pool,
         own,
@@ -504,7 +513,7 @@ fn transfer_arm_result(
             );
         }
         OwnerState::Moved { .. } => {
-            check_use_moved(w.tir, w.pool, own, sink, e, span);
+            check_use_moved(w.regions, w.pool, own, sink, e, span);
         }
         OwnerState::NotTracked => {}
     }
@@ -521,7 +530,7 @@ fn transfer_arm_result(
 
 /// True when an aggregate-typed expression arm's body reads (a field
 /// projection of) a BORROWED owner — the borrowed-source family.
-fn arm_result_borrows_caller(_tir: &Tir, own: &Ownership, e: TirRef) -> bool {
+fn arm_result_borrows_caller(_tir: &FlowRegions, own: &Ownership, e: ValueId) -> bool {
     // The body's read fact resolves FieldAccess chains to their root
     // place; producers and plain reads resolve to themselves.
     let root = own.underlying_owner(e);
@@ -539,7 +548,7 @@ fn arm_result_borrows_caller(_tir: &Tir, own: &Ownership, e: TirRef) -> bool {
 fn unbound_payload_fields(
     pool: &InternPool,
     scrutinee_ty: TypeId,
-    arm: &MatchArmView<'_>,
+    arm: &MatchArmView<'_, ValueId>,
 ) -> Vec<(u32, TypeId)> {
     let fields: Vec<StructField> = match arm.discriminant {
         ryo_core::tir::Discriminant::Variant(vidx) => {
@@ -568,12 +577,12 @@ fn unbound_payload_fields(
 /// exemption the else-less fall-through arm has in `analyze_if_cascade`.
 #[allow(clippy::too_many_arguments)]
 fn schedule_arm_divergence_frees(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     pool: &InternPool,
     pre_match: &Ownership,
     sidecar: &mut FunctionSidecar,
-    arm_lasts: &[Option<TirRef>],
+    arm_lasts: &[Option<ValueId>],
     arm_regions: &[Vec<BlockId>],
     arm_results: &[BranchState],
     falls_through: &[bool],
@@ -588,7 +597,7 @@ fn schedule_arm_divergence_frees(
     for owner in all_keys {
         let is_tracked = match flow.place(owner.0) {
             ryo_core::flow::Place::Param { index, .. } => {
-                needs_tracking(tir.params[*index as usize].ty, pool)
+                needs_tracking(regions.params()[*index as usize].ty, pool)
             }
             _ => true,
         };
@@ -629,82 +638,13 @@ fn schedule_arm_divergence_frees(
             {
                 sidecar.drops.push(DropOp {
                     position: DropPosition::AfterStep { inst: after },
-                    target: owner.tirref(flow),
+                    target: owner.value(flow),
                     binding: None,
-                    span: owner.span(flow, tir),
+                    span: owner.span(flow, regions),
                 });
             }
         }
     }
-}
-
-// ---------- Kept TIR-shape match helpers ----------
-//
-// The post-walk scheduling passes (loop-exit frees, return epilogue,
-// W0003/W0004) stay statement-recursive and still need to recognize
-// statement-level and value-position matches. The walk itself drives
-// from Flow IR blocks, where both shapes are one `Switch` and no
-// unwrap/memo machinery is needed.
-
-/// Each match arm's body statements in arm order — empty for an
-/// expression arm. The Match-shaped descent every kept statement-list
-/// walker mirrors on its `IfStmt` arms.
-pub(crate) fn match_arm_bodies(tir: &Tir, r: TirRef) -> Vec<Vec<TirRef>> {
-    tir.match_view(r)
-        .arms()
-        .map(|arm| arm.body.stmts().collect())
-        .collect()
-}
-
-/// The `Match` instruction a statement-list slot refers to: the
-/// statement itself when it is a bare `Match`, or the operand of an
-/// `ExprStmt` wrapper — sema lowers a statement-level `match` to
-/// `ExprStmt(Match)`. Every kept statement-list walker unwraps through
-/// this before its tag dispatch.
-pub(crate) fn stmt_match(tir: &Tir, r: TirRef) -> Option<TirRef> {
-    // Match-free bodies cannot contain a statement-level match: the
-    // builder-stamped flag answers without decoding the instruction.
-    if !tir.contains_match {
-        return None;
-    }
-    let inst = tir.inst(r);
-    match (inst.tag, inst.data) {
-        (TirTag::Match, _) => Some(r),
-        (TirTag::ExprStmt, TirData::UnOp(o)) if tir.inst(o).tag == TirTag::Match => Some(o),
-        _ => None,
-    }
-}
-
-/// Visit every `Match` nested in `r`'s expression operands — a
-/// `VarDecl` initializer, an `Assign` value, a `Return` operand, a
-/// call argument — at any depth. The walk continues through every
-/// operand (including each found match's scrutinee and expression-arm
-/// bodies) so multiple/nested operand matches are ALL visited; statement
-/// arm bodies are deliberately skipped, because the callback owns those
-/// via `match_arm_bodies` and its own statement recursion.
-///
-/// Two gates keep match-free bodies at ~zero cost: the
-/// builder-stamped [`Tir::contains_match`] flag rejects them in one
-/// load, and once a body is known to contain matches, every descent is
-/// gated on [`Tir::subtree_has_match`] — the shared per-body memo.
-pub(crate) fn visit_operand_matches(tir: &Tir, r: TirRef, f: &mut impl FnMut(TirRef)) {
-    if !tir.contains_match {
-        return;
-    }
-    fn visit(tir: &Tir, memo: &[bool], r: TirRef, f: &mut impl FnMut(TirRef)) {
-        if !memo[r.index()] {
-            return;
-        }
-        tir.walk_operands(r, &mut |_parent, child, kind| {
-            if tir.inst(child).tag == TirTag::Match {
-                f(child);
-            }
-            if matches!(kind, ChildKind::Operand) {
-                visit(tir, memo, child, f);
-            }
-        });
-    }
-    visit(tir, tir.operand_match_memo(), r, f);
 }
 
 // ---------- If-arm region machinery ----------
@@ -728,7 +668,7 @@ pub(crate) fn walk_if_arm(
     refine_key: Option<BlockId>,
     join: BlockId,
     epoch: u32,
-) -> Result<(BranchState, bool, Option<TirRef>), super::OwnershipError> {
+) -> Result<(BranchState, bool, Option<ValueId>), super::OwnershipError> {
     if let Some(key) = refine_key {
         let arm_set: HashSet<BlockId> = arm_regions[arm_index].iter().copied().collect();
         let analysis = own.arm_last_reads.get(&key).cloned();

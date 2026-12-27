@@ -155,7 +155,7 @@ impl<'a> CheckedInputs<'a> {
             .sidecar
             .function(tir.decl)
             .ok_or_else(|| format!("missing cleanup artifact for {:?}", tir.decl))?;
-        let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(tir, flow, cleanup, self.pool)?;
+        let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, self.pool)?;
         Ok(BackendReadyBody {
             tir,
             flow,

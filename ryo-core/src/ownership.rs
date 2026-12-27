@@ -1,8 +1,9 @@
 mod version;
 
 use crate::declaration::DeclId;
+use crate::flow::ValueId;
 use crate::flow::{DropOp, DropPosition};
-use crate::tir::{Span, TirRef};
+use crate::tir::Span;
 use crate::types::StringId;
 use std::collections::HashMap;
 
@@ -11,10 +12,10 @@ use std::collections::HashMap;
 /// callee's inline copy to heap and records the result in a scratch
 /// slot keyed by `base`; codegen emits a flag-conditional
 /// `ryo_str_free(ptr, cap)` from that slot at the given position.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromoFree {
     pub position: DropPosition,
-    pub base: TirRef,
+    pub base: ValueId,
     pub span: Span,
 }
 
@@ -22,14 +23,14 @@ pub struct PromoFree {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StorageTransfer {
     pub source: crate::flow::PlaceId,
-    pub target: TirRef,
-    pub site: TirRef,
+    pub target: ValueId,
+    pub site: ValueId,
 }
 
 /// Per-declaration ownership artifacts produced alongside diagnostics.
 /// Consumers select entries through `Tir::decl`; TIR order, not map
 /// iteration order, determines diagnostics and emission order.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipSidecar {
     functions: HashMap<DeclId, FunctionSidecar>,
 }
@@ -64,11 +65,11 @@ impl OwnershipSidecar {
     }
 }
 
-/// Per-function ownership metadata. Owns the four TirRef-keyed maps
+/// Per-function ownership metadata. Owns the four ValueId-keyed maps
 /// that codegen consults during lowering. Created fresh by the
 /// ownership pass (`ryo-frontend`'s `check`, one per body, in order)
 /// and inserted under its declaration in the parent [`OwnershipSidecar`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSidecar {
     content_stamp: Option<u64>,
     flow_identity: Option<crate::artifact::ArtifactId>,
@@ -83,21 +84,21 @@ pub struct FunctionSidecar {
     /// Moves into bindings, aggregates, call arguments, and return values.
     pub transfers: Vec<StorageTransfer>,
     /// Reassignment Frees. Dense side table indexed by the `Assign`
-    /// instruction's `TirRef::index()` (slot 0 unused — refs are
-    /// 1-based), sized to the owning function's TIR arena length.
+    /// instruction's `ValueId::index()` (slot 0 unused — refs are
+    /// 1-based), sized to the owning function's Flow value arena length.
     /// `Some(target)` at slot `r` means: the buffer of `target` must be
     /// freed *before* the new fat-pointer triple is stored into the
     /// binding's `FatLocals`. Keys are always real instruction refs
     /// (never param sentinels); `target` itself may be a param sentinel
     /// ref for `inout` params.
-    pub free_on_reassign: Vec<Option<TirRef>>,
+    pub free_on_reassign: Vec<Option<ValueId>>,
     /// The lexical binding each `Assign` targets, recorded by the
     /// ownership walk. Dense side table indexed by the `Assign`
-    /// instruction's `TirRef::index()`, sized like `free_on_reassign`.
+    /// instruction's `ValueId::index()`, sized like `free_on_reassign`.
     /// `Some(decl)` at slot `r` means: the name the `Assign` at `r`
     /// stores into resolved to the binding declared by `decl` — a
-    /// `VarDecl` instruction's `TirRef`, or a param's virtual ref
-    /// (`TirRef::param`) for param bindings. The free-scheduling passes
+    /// `VarDecl` instruction's `ValueId`, or a param's virtual ref
+    /// (`ValueId::param`) for param bindings. The free-scheduling passes
     /// use it to group reassignments by BINDING rather than by name:
     /// one name can denote several bindings (an explicit `mut` shadow or
     /// sibling-scope declarations), and name-grouped suppression lets a
@@ -105,10 +106,10 @@ pub struct FunctionSidecar {
     /// cleanup (a same-name reassign anchored after an outer owner's
     /// last use suppresses the outer owner's Free — leaking the outer
     /// buffer on paths where the outer reassign never ran).
-    pub assign_binding: Vec<Option<TirRef>>,
+    pub assign_binding: Vec<Option<ValueId>>,
     /// In-place concat selections (consuming-concat optimization).
     /// Dense side table indexed by the `Assign` instruction's
-    /// `TirRef::index()`, sized like `free_on_reassign`. `Some(concat)`
+    /// `ValueId::index()`, sized like `free_on_reassign`. `Some(concat)`
     /// at slot `r` means: the Assign's value is the StrConcat/
     /// BytesConcat `concat` whose lhs is a plain local binding that
     /// dies exactly at this reassign (Valid owner, no live views — the
@@ -116,15 +117,15 @@ pub struct FunctionSidecar {
     /// append the rhs onto the lhs buffer in place instead of
     /// allocating. The old buffer is CONSUMED, not orphaned: codegen
     /// must skip the `free_on_reassign` free for this Assign.
-    pub consumed_concat_lhs: Vec<Option<TirRef>>,
+    pub consumed_concat_lhs: Vec<Option<ValueId>>,
     /// Field-reassignment Frees (M9). Dense side table indexed by the
     /// `FieldAssign`/`CompoundFieldAssign` instruction's
-    /// `TirRef::index()`, sized like `free_on_reassign`. `Some(target)`
+    /// `ValueId::index()`, sized like `free_on_reassign`. `Some(target)`
     /// at slot `r` means: the field designated by the `target`
     /// `FieldAccess` chain holds a needs-drop value that must be freed
     /// *before* the new value is stored into it. Codegen
     /// walks the chain to compute the old field's address.
-    pub field_free_on_reassign: Vec<Option<TirRef>>,
+    pub field_free_on_reassign: Vec<Option<ValueId>>,
     /// ALL scheduled destruction travels through this one DropOp list
     /// (the unified cleanup schedule): `AfterStep`/`BeforeStep`/`PreTerminator` anchors plus
     /// `BlockStart` drops — match-arm-start payload destruction (one
@@ -260,6 +261,16 @@ impl FunctionSidecar {
         Ok(result)
     }
 
+    pub fn for_analysis(
+        flow: &crate::flow::Flow,
+        pool: &crate::types::InternPool,
+    ) -> Result<Self, String> {
+        flow.require_analysis(pool)?;
+        let mut result = Self::new(flow.values().name(), flow.values().len());
+        result.flow_identity = Some(flow.identity());
+        Ok(result)
+    }
+
     /// Check representation compatibility before any cleanup indices are consumed.
     pub fn require_flow(
         &self,
@@ -275,7 +286,7 @@ impl FunctionSidecar {
     }
 
     /// Empty sidecar for the function named `name`, with the dense
-    /// `TirRef`-indexed tables sized to the function's TIR arena
+    /// `ValueId`-indexed tables sized to the function's TIR arena
     /// length (`tir.instructions.len()`). `Default` is deliberately
     /// not derived: every artifact needs its compatibility name and
     /// exact TIR arena length.

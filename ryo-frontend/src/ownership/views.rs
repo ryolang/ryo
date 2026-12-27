@@ -10,14 +10,16 @@
 //! overrides/kills per view. Runs before the forward walk so the walk
 //! knows when it passes a projection's last use.
 
+use super::FlowRegions;
 use super::aggregates::field_path_of;
 use super::{
     LoopNesting, Owner, OwnerState, Ownership, StopKind, collect_region, format_binding,
     needs_tracking,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{Analysis, BlockId, Flow, PlaceId, Terminator};
-use ryo_core::tir::{BindingId, Span, Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{BindingId, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId};
 use std::collections::{HashMap, HashSet};
 
@@ -38,10 +40,10 @@ pub(crate) fn owner_sort_key(owner: &Owner) -> (u8, u32) {
 /// current buffer exactly like reads do.
 pub(crate) fn projection_root(
     own: &Ownership,
-    _tir: &Tir,
+    _tir: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
-    r: TirRef,
+    r: ValueId,
 ) -> Option<Owner> {
     // The projection's place: a slice/conversion's VIEW fact, else the
     // step's READ fact (a `Var` read of a view, a `ViewAsOwner`
@@ -86,19 +88,19 @@ pub(crate) fn projection_root(
 /// `Var` arm resolves through the read fact's place.
 fn projection_field_path(
     own: &Ownership,
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
-    r: TirRef,
+    r: ValueId,
 ) -> Option<Vec<u32>> {
-    let inst = *tir.inst(r);
+    let inst = *regions.inst(r);
     if inst.tag == TirTag::ViewAsOwner
         && let TirData::UnOp(inner) = inst.data
     {
-        return projection_field_path(own, tir, pool, inner);
+        return projection_field_path(own, regions, pool, inner);
     }
     if needs_tracking(inst.ty, pool) {
         if let TirData::FieldAccess { .. } = inst.data {
-            return field_path_of(tir, r);
+            return field_path_of(regions, r);
         }
         return None;
     }
@@ -113,9 +115,9 @@ fn projection_field_path(
             .flatten()
             .map(|p| own.current_owner.get(&p).copied().unwrap_or(Owner(p)))
             .and_then(|owner| own.projection_fields.get(&owner).cloned()),
-        TirData::Slice { base, .. } => projection_field_path(own, tir, pool, base),
+        TirData::Slice { base, .. } => projection_field_path(own, regions, pool, base),
         TirData::UnOp(inner) if inst.tag == TirTag::ToView => {
-            projection_field_path(own, tir, pool, inner)
+            projection_field_path(own, regions, pool, inner)
         }
         _ => None,
     }
@@ -125,15 +127,15 @@ fn projection_field_path(
 /// the root owner its initializer resolves to. Idempotent.
 pub(crate) fn register_projection(
     own: &mut Ownership,
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
-    init: TirRef,
+    init: ValueId,
     view_owner: Owner,
 ) {
-    if let Some(root) = projection_root(own, tir, flow, pool, init) {
+    if let Some(root) = projection_root(own, regions, flow, pool, init) {
         own.root_owner.insert(view_owner, root);
-        if let Some(path) = projection_field_path(own, tir, pool, init) {
+        if let Some(path) = projection_field_path(own, regions, pool, init) {
             own.projection_fields.insert(view_owner, path);
         }
         let projections = own.live_projections.entry(root).or_default();
@@ -166,7 +168,7 @@ pub(crate) fn drain_dying_views(own: &mut Ownership) {
 /// P4 (final spec §3.2): projections whose last read is inside this
 /// loop but whose creation is outside it stayed live through the body;
 /// they die at the loop's exit.
-pub(crate) fn remove_loop_deferred_views(own: &mut Ownership, loop_ref: TirRef) {
+pub(crate) fn remove_loop_deferred_views(own: &mut Ownership, loop_ref: ValueId) {
     let dead: Vec<Owner> = own
         .view_defer_loop
         .iter()
@@ -177,7 +179,7 @@ pub(crate) fn remove_loop_deferred_views(own: &mut Ownership, loop_ref: TirRef) 
                 return None;
             }
             let raw = u32::try_from(i).expect("TIR arena index fits u32");
-            let r = TirRef::from_raw(raw);
+            let r = ValueId::from_raw(raw);
             Some(Owner(own.inst_place[r.index()].expect("view owner place")))
         })
         .collect();
@@ -202,7 +204,7 @@ pub(crate) fn prune_branch_dead_projections(
         .root_owner
         .keys()
         .filter(|view| {
-            let Some(vi) = view.inst_tirref(flow) else {
+            let Some(vi) = view.inst_value(flow) else {
                 return false;
             };
             // P2/P4: loop-deferred views die at loop exit, not here.
@@ -230,7 +232,7 @@ pub(crate) fn prune_branch_dead_projections(
 /// for "move", when it is `Borrowed` (E0021/E0022 cover it).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_source_projected(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     own: &Ownership,
@@ -254,10 +256,10 @@ pub(crate) fn check_source_projected(
     }
     // Registration order is walk order, so projections[0] is a
     // deterministic choice for the note's span.
-    let (note_span, note_msg) = match projections[0].inst_tirref(flow) {
+    let (note_span, note_msg) = match projections[0].inst_value(flow) {
         Some(vi) => match Ownership::dense_get(&own.view_last_use, vi) {
-            Some(lu) => (tir.span(lu), "last slice use here"),
-            None => (tir.span(vi), "slice created here"),
+            Some(lu) => (regions.span(lu), "last slice use here"),
+            None => (regions.span(vi), "slice created here"),
         },
         None => (span, "slice projection live here"),
     };
@@ -282,7 +284,7 @@ pub(crate) fn check_source_projected(
 /// path lies at or below `target_path`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_field_target_projected(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     own: &Ownership,
@@ -309,10 +311,10 @@ pub(crate) fn check_field_target_projected(
     let Some(first) = threatened.first() else {
         return;
     };
-    let (note_span, note_msg) = match first.inst_tirref(flow) {
+    let (note_span, note_msg) = match first.inst_value(flow) {
         Some(vi) => match Ownership::dense_get(&own.view_last_use, vi) {
-            Some(lu) => (tir.span(lu), "last slice use here"),
-            None => (tir.span(vi), "slice created here"),
+            Some(lu) => (regions.span(lu), "last slice use here"),
+            None => (regions.span(vi), "slice created here"),
         },
         None => (span, "slice projection live here"),
     };
@@ -334,40 +336,40 @@ pub(crate) fn check_field_target_projected(
 
 /// Pre-walk liveness for bound views (P4, final spec §3.2). See the
 /// module header. `last_use` / `defer_to_loop` are dense
-/// per-instruction tables sized to `tir.instructions.len()` (slot 0,
+/// per-instruction tables sized to `regions.len()` (slot 0,
 /// the reserved sentinel, stays empty) — the walk writes them into
 /// `Ownership` wholesale.
 pub(crate) struct ViewLiveness {
     /// Bound view instruction → its last reading instruction.
-    pub(crate) last_use: Vec<Option<TirRef>>,
+    pub(crate) last_use: Vec<Option<ValueId>>,
     /// View instruction → the loop at whose exit the projection dies.
-    pub(crate) defer_to_loop: Vec<Option<TirRef>>,
+    pub(crate) defer_to_loop: Vec<Option<ValueId>>,
     /// Per-arm view reads keyed by the arm's Flow IR entry block:
     /// `Present` arms override/kill during the per-arm refinement; a
     /// missing/`Unavailable` entry never refines.
-    pub(crate) arm_last_reads: HashMap<BlockId, Analysis<HashMap<TirRef, TirRef>>>,
+    pub(crate) arm_last_reads: HashMap<BlockId, Analysis<HashMap<ValueId, ValueId>>>,
 }
 
-/// View-binding tracker for the liveness pre-walk: a `BindingId → TirRef`
+/// View-binding tracker for the liveness pre-walk: a `BindingId → ValueId`
 /// map plus an undo log, so branch arms and loop bodies restore the
 /// pre-branch state by replaying the log instead of cloning the whole
 /// map per arm.
 type UndoEntry = (
     BindingId,
-    Option<HashSet<Option<TirRef>>>,
-    Option<HashSet<Option<TirRef>>>,
+    Option<HashSet<Option<ValueId>>>,
+    Option<HashSet<Option<ValueId>>>,
 );
 
 #[derive(Default)]
 pub(crate) struct Bindings {
-    map: HashMap<BindingId, HashSet<Option<TirRef>>>,
+    map: HashMap<BindingId, HashSet<Option<ValueId>>>,
     log: Vec<UndoEntry>,
 }
 
 impl Bindings {
-    fn insert_all(&mut self, k: BindingId, values: HashSet<Option<TirRef>>) {
-        let old = self.map.insert(k, values.clone());
-        self.log.push((k, old, Some(values)));
+    fn insert_all(&mut self, k: BindingId, regions: HashSet<Option<ValueId>>) {
+        let old = self.map.insert(k, regions.clone());
+        self.log.push((k, old, Some(regions)));
     }
 
     fn mark(&self) -> usize {
@@ -375,8 +377,8 @@ impl Bindings {
     }
 
     /// Restore the map to `mark` and return the segment's write set.
-    fn rollback(&mut self, mark: usize) -> HashMap<BindingId, Option<HashSet<Option<TirRef>>>> {
-        let mut writes: HashMap<BindingId, Option<HashSet<Option<TirRef>>>> = HashMap::new();
+    fn rollback(&mut self, mark: usize) -> HashMap<BindingId, Option<HashSet<Option<ValueId>>>> {
+        let mut writes: HashMap<BindingId, Option<HashSet<Option<ValueId>>>> = HashMap::new();
         for (k, _, new) in &self.log[mark..] {
             writes.insert(*k, new.clone());
         }
@@ -399,7 +401,7 @@ impl Bindings {
 /// walk (open id-ordered driver + construct dispatch), recording view
 /// reads and per-arm read maps. Runs before the forward walk.
 pub(crate) fn collect_view_liveness(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     nesting: &LoopNesting,
@@ -412,15 +414,15 @@ pub(crate) fn collect_view_liveness(
         epoch_next: 0,
         region_scratch: Vec::new(),
     };
-    let mut last_use: HashMap<TirRef, TirRef> = HashMap::new();
+    let mut last_use: HashMap<ValueId, ValueId> = HashMap::new();
     let epoch = lw.next_epoch();
     for b in flow.forward_order() {
         if lw.processed[b.0 as usize] {
             continue;
         }
-        lw.walk_open(tir, flow, pool, b, epoch, &mut last_use);
+        lw.walk_open(regions, flow, pool, b, epoch, &mut last_use);
     }
-    let mut defer_to_loop = vec![None; tir.instructions.len()];
+    let mut defer_to_loop = vec![None; regions.len()];
     for (view, read) in &last_use {
         let created_depth = nesting.depth_of(*view);
         let read_depth = nesting.depth_of(*read);
@@ -433,7 +435,7 @@ pub(crate) fn collect_view_liveness(
             defer_to_loop[view.index()] = Some(nesting.ancestor_at_depth(*read, created_depth));
         }
     }
-    let mut last_use_dense = vec![None; tir.instructions.len()];
+    let mut last_use_dense = vec![None; regions.len()];
     for (view, read) in last_use {
         last_use_dense[view.index()] = Some(read);
     }
@@ -449,7 +451,7 @@ pub(crate) fn collect_view_liveness(
 /// diagnostics.
 struct LivenessWalk {
     bindings: Bindings,
-    arm_last_reads: HashMap<BlockId, Analysis<HashMap<TirRef, TirRef>>>,
+    arm_last_reads: HashMap<BlockId, Analysis<HashMap<ValueId, ValueId>>>,
     processed: Vec<bool>,
     epoch: Vec<u32>,
     epoch_next: u32,
@@ -466,12 +468,12 @@ impl LivenessWalk {
     /// continuations, like `Walk::walk_region`.
     fn walk_open(
         &mut self,
-        tir: &Tir,
+        regions: &FlowRegions,
         flow: &Flow,
         pool: &InternPool,
         entry: BlockId,
         epoch: u32,
-        reads: &mut HashMap<TirRef, TirRef>,
+        reads: &mut HashMap<ValueId, ValueId>,
     ) {
         let mut stack = vec![entry];
         while let Some(b) = stack.pop() {
@@ -480,7 +482,7 @@ impl LivenessWalk {
             }
             self.epoch[b.0 as usize] = epoch;
             self.processed[b.0 as usize] = true;
-            let conts = self.visit_block(tir, flow, pool, b, epoch, reads);
+            let conts = self.visit_block(regions, flow, pool, b, epoch, reads);
             for c in conts.into_iter().flatten().rev() {
                 stack.push(c);
             }
@@ -491,12 +493,12 @@ impl LivenessWalk {
     /// (every reachable block is a list member).
     fn walk_list(
         &mut self,
-        tir: &Tir,
+        regions: &FlowRegions,
         flow: &Flow,
         pool: &InternPool,
         list: &[BlockId],
         epoch: u32,
-        reads: &mut HashMap<TirRef, TirRef>,
+        reads: &mut HashMap<ValueId, ValueId>,
     ) {
         for &b in list {
             if self.epoch[b.0 as usize] == epoch {
@@ -504,46 +506,40 @@ impl LivenessWalk {
             }
             self.epoch[b.0 as usize] = epoch;
             self.processed[b.0 as usize] = true;
-            let _ = self.visit_block(tir, flow, pool, b, epoch, reads);
+            let _ = self.visit_block(regions, flow, pool, b, epoch, reads);
         }
     }
 
     /// Steps + terminator dispatch for one block.
     fn visit_block(
         &mut self,
-        tir: &Tir,
+        regions: &FlowRegions,
         flow: &Flow,
         pool: &InternPool,
         b: BlockId,
         epoch: u32,
-        reads: &mut HashMap<TirRef, TirRef>,
+        reads: &mut HashMap<ValueId, ValueId>,
     ) -> [Option<BlockId>; 2] {
         for step in flow.block_steps(b) {
-            liveness_step(
-                tir,
-                flow,
-                pool,
-                step.inst.source(),
-                &mut self.bindings,
-                reads,
-            );
+            liveness_step(regions, flow, pool, step.inst, &mut self.bindings, reads);
         }
         match *flow.term(b) {
             Terminator::Goto { target } => [Some(target), None],
             Terminator::Branch { then_, else_, .. } => match flow.branch_if(b) {
                 Some(if_inst) => [
-                    liveness_if(self, tir, flow, pool, b, if_inst, epoch, reads),
+                    liveness_if(self, regions, flow, pool, b, if_inst, epoch, reads),
                     None,
                 ],
                 None => [Some(then_), Some(else_)],
             },
             Terminator::Switch { match_inst, .. } => [
-                liveness_match(self, tir, flow, pool, b, match_inst.source(), epoch, reads),
+                liveness_match(self, regions, flow, pool, b, match_inst, epoch, reads),
                 None,
             ],
-            Terminator::While { .. } | Terminator::For { .. } => {
-                [liveness_loop(self, tir, flow, pool, b, epoch, reads), None]
-            }
+            Terminator::While { .. } | Terminator::For { .. } => [
+                liveness_loop(self, regions, flow, pool, b, epoch, reads),
+                None,
+            ],
             _ => [None, None],
         }
     }
@@ -553,14 +549,14 @@ impl LivenessWalk {
 /// it aliases, then apply view-binding updates at declaration steps
 /// (the initializer/value steps ran earlier — block iteration order).
 fn liveness_step(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
-    r: TirRef,
+    r: ValueId,
     bindings: &mut Bindings,
-    reads: &mut HashMap<TirRef, TirRef>,
+    reads: &mut HashMap<ValueId, ValueId>,
 ) {
-    let inst = *tir.inst(r);
+    let inst = *regions.inst(r);
     if inst.tag == TirTag::Var
         && pool.is_view(inst.ty)
         && let TirData::Var(name) = inst.data
@@ -582,17 +578,18 @@ fn liveness_step(
     }
     match inst.tag {
         TirTag::VarDecl => {
-            let view = tir.var_decl_view(r);
+            let view = regions.var_decl_view(r);
             if pool.is_view(inst.ty)
-                && let Some(targets) = view_binding_targets(tir, &bindings.map, view.initializer)
+                && let Some(targets) =
+                    view_binding_targets(regions, &bindings.map, view.initializer)
             {
                 bindings.insert_all(view.id, targets);
             }
         }
         TirTag::Assign => {
-            let view = tir.assign_view(r);
+            let view = regions.assign_view(r);
             if pool.is_view(inst.ty) {
-                match view_binding_targets(tir, &bindings.map, view.value) {
+                match view_binding_targets(regions, &bindings.map, view.value) {
                     Some(targets) => {
                         bindings.insert_all(view.id, targets);
                     }
@@ -607,9 +604,9 @@ fn liveness_step(
 }
 
 fn record_arm_reads(
-    arm_last_reads: &mut HashMap<BlockId, Analysis<HashMap<TirRef, TirRef>>>,
+    arm_last_reads: &mut HashMap<BlockId, Analysis<HashMap<ValueId, ValueId>>>,
     arm: BlockId,
-    reads: HashMap<TirRef, TirRef>,
+    reads: HashMap<ValueId, ValueId>,
     flow: &Flow,
 ) {
     let current = arm_last_reads.remove(&arm);
@@ -621,7 +618,11 @@ fn record_arm_reads(
     arm_last_reads.insert(arm, Analysis::Present(merged));
 }
 
-fn merge_reads(target: &mut HashMap<TirRef, TirRef>, reads: HashMap<TirRef, TirRef>, flow: &Flow) {
+fn merge_reads(
+    target: &mut HashMap<ValueId, ValueId>,
+    reads: HashMap<ValueId, ValueId>,
+    flow: &Flow,
+) {
     for (view, read) in reads {
         let later = target.get(&view).is_none_or(|&current| {
             flow.order_of(current).unwrap_or(0) < flow.order_of(read).unwrap_or(0)
@@ -633,9 +634,9 @@ fn merge_reads(target: &mut HashMap<TirRef, TirRef>, reads: HashMap<TirRef, TirR
 }
 
 fn union_binding_states(
-    base: &HashMap<BindingId, HashSet<Option<TirRef>>>,
-    additional: &HashMap<BindingId, HashSet<Option<TirRef>>>,
-) -> HashMap<BindingId, HashSet<Option<TirRef>>> {
+    base: &HashMap<BindingId, HashSet<Option<ValueId>>>,
+    additional: &HashMap<BindingId, HashSet<Option<ValueId>>>,
+) -> HashMap<BindingId, HashSet<Option<ValueId>>> {
     let mut merged = base.clone();
     for (&name, targets) in additional {
         merged.entry(name).or_default().extend(targets);
@@ -650,15 +651,15 @@ fn union_binding_states(
 #[allow(clippy::too_many_arguments)]
 fn liveness_if(
     lw: &mut LivenessWalk,
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     fb: BlockId,
-    if_inst: TirRef,
+    if_inst: ValueId,
     epoch: u32,
-    reads: &mut HashMap<TirRef, TirRef>,
+    reads: &mut HashMap<ValueId, ValueId>,
 ) -> Option<BlockId> {
-    let view = tir.if_stmt_view(if_inst);
+    let view = regions.if_stmt_view(if_inst);
     let arms = flow.branch_arm_blocks(if_inst);
     let join = arms.join;
     let mut arm_entries: Vec<BlockId> = Vec::with_capacity(2 + view.elif_branches.len());
@@ -681,10 +682,10 @@ fn liveness_if(
         .collect();
 
     let mark = lw.bindings.mark();
-    let mut arm_maps: Vec<HashMap<BindingId, Option<HashSet<Option<TirRef>>>>> = Vec::new();
+    let mut arm_maps: Vec<HashMap<BindingId, Option<HashSet<Option<ValueId>>>>> = Vec::new();
     // Then arm.
     let mut then_reads = HashMap::new();
-    lw.walk_list(tir, flow, pool, &arm_regions[0], epoch, &mut then_reads);
+    lw.walk_list(regions, flow, pool, &arm_regions[0], epoch, &mut then_reads);
     merge_reads(reads, then_reads.clone(), flow);
     record_arm_reads(&mut lw.arm_last_reads, arm_entries[0], then_reads, flow);
     arm_maps.push(lw.bindings.rollback(mark));
@@ -698,9 +699,16 @@ fn liveness_if(
         let (chain, _) = collect_region(flow, &mut lw.region_scratch, prev_else, |b| {
             super::RegionStop::Through(holder).kind(b)
         });
-        lw.walk_list(tir, flow, pool, &chain, epoch, reads);
+        lw.walk_list(regions, flow, pool, &chain, epoch, reads);
         let mut body_reads = HashMap::new();
-        lw.walk_list(tir, flow, pool, &arm_regions[1 + e], epoch, &mut body_reads);
+        lw.walk_list(
+            regions,
+            flow,
+            pool,
+            &arm_regions[1 + e],
+            epoch,
+            &mut body_reads,
+        );
         merge_reads(reads, body_reads.clone(), flow);
         record_arm_reads(&mut lw.arm_last_reads, arm_entries[1 + e], body_reads, flow);
         arm_maps.push(lw.bindings.rollback(mark));
@@ -713,7 +721,14 @@ fn liveness_if(
     // the empty synthetic fallthrough, whose (absent) reads simply fold.
     let last = arm_regions.len() - 1;
     let mut else_reads = HashMap::new();
-    lw.walk_list(tir, flow, pool, &arm_regions[last], epoch, &mut else_reads);
+    lw.walk_list(
+        regions,
+        flow,
+        pool,
+        &arm_regions[last],
+        epoch,
+        &mut else_reads,
+    );
     merge_reads(reads, else_reads.clone(), flow);
     if view.else_stmts.is_some() {
         record_arm_reads(&mut lw.arm_last_reads, arm_entries[last], else_reads, flow);
@@ -724,16 +739,16 @@ fn liveness_if(
     let entry = lw.bindings.map.clone();
     let names: HashSet<BindingId> = arm_maps.iter().flat_map(|m| m.keys().copied()).collect();
     for name in names {
-        let mut values = HashSet::new();
+        let mut regions = HashSet::new();
         for arm in &arm_maps {
             match arm.get(&name) {
-                Some(Some(targets)) => values.extend(targets.iter().copied()),
+                Some(Some(targets)) => regions.extend(targets.iter().copied()),
                 Some(None) => {}
-                None => values.extend(entry.get(&name).into_iter().flatten().copied()),
+                None => regions.extend(entry.get(&name).into_iter().flatten().copied()),
             }
         }
-        if !values.is_empty() {
-            lw.bindings.insert_all(name, values);
+        if !regions.is_empty() {
+            lw.bindings.insert_all(name, regions);
         }
     }
     Some(join)
@@ -745,15 +760,15 @@ fn liveness_if(
 #[allow(clippy::too_many_arguments)]
 fn liveness_match(
     lw: &mut LivenessWalk,
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     sw: BlockId,
-    match_inst: TirRef,
+    match_inst: ValueId,
     epoch: u32,
-    reads: &mut HashMap<TirRef, TirRef>,
+    reads: &mut HashMap<ValueId, ValueId>,
 ) -> Option<BlockId> {
-    let view = tir.match_view(match_inst);
+    let view = regions.match_view(match_inst);
     let Terminator::Switch {
         arms: rng, join, ..
     } = *flow.term(sw)
@@ -766,14 +781,14 @@ fn liveness_match(
         None => super::RegionStop::At(BlockId::NONE),
     };
     let mark = lw.bindings.mark();
-    let mut arm_maps: Vec<HashMap<BindingId, Option<HashSet<Option<TirRef>>>>> =
+    let mut arm_maps: Vec<HashMap<BindingId, Option<HashSet<Option<ValueId>>>>> =
         Vec::with_capacity(arm_blocks.len());
     for (i, _arm) in view.arms().enumerate() {
         let (region, _) = collect_region(flow, &mut lw.region_scratch, arm_blocks[i], |b| {
             stop.kind(b)
         });
         let mut body_reads = HashMap::new();
-        lw.walk_list(tir, flow, pool, &region, epoch, &mut body_reads);
+        lw.walk_list(regions, flow, pool, &region, epoch, &mut body_reads);
         merge_reads(reads, body_reads.clone(), flow);
         record_arm_reads(&mut lw.arm_last_reads, arm_blocks[i], body_reads, flow);
         arm_maps.push(lw.bindings.rollback(mark));
@@ -781,16 +796,16 @@ fn liveness_match(
     let entry = lw.bindings.map.clone();
     let names: HashSet<BindingId> = arm_maps.iter().flat_map(|m| m.keys().copied()).collect();
     for name in names {
-        let mut values = HashSet::new();
+        let mut regions = HashSet::new();
         for arm in &arm_maps {
             match arm.get(&name) {
-                Some(Some(targets)) => values.extend(targets.iter().copied()),
+                Some(Some(targets)) => regions.extend(targets.iter().copied()),
                 Some(None) => {}
-                None => values.extend(entry.get(&name).into_iter().flatten().copied()),
+                None => regions.extend(entry.get(&name).into_iter().flatten().copied()),
             }
         }
-        if !values.is_empty() {
-            lw.bindings.insert_all(name, values);
+        if !regions.is_empty() {
+            lw.bindings.insert_all(name, regions);
         }
     }
     join
@@ -801,12 +816,12 @@ fn liveness_match(
 /// zero-iteration path for reads after the loop.
 fn liveness_loop(
     lw: &mut LivenessWalk,
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     ph: BlockId,
     _epoch: u32,
-    reads: &mut HashMap<TirRef, TirRef>,
+    reads: &mut HashMap<ValueId, ValueId>,
 ) -> Option<BlockId> {
     let (loop_inst, header) = match *flow.term(ph) {
         Terminator::While { loop_inst, header } | Terminator::For { loop_inst, header } => {
@@ -839,8 +854,8 @@ fn liveness_loop(
     loop {
         lw.bindings.map.clone_from(&header_bindings);
         let pass_epoch = lw.next_epoch();
-        lw.walk_list(tir, flow, pool, &cond_region, pass_epoch, reads);
-        lw.walk_list(tir, flow, pool, &region, pass_epoch, reads);
+        lw.walk_list(regions, flow, pool, &cond_region, pass_epoch, reads);
+        lw.walk_list(regions, flow, pool, &region, pass_epoch, reads);
         let body_exit = lw.bindings.map.clone();
         lw.bindings.rollback(mark);
 
@@ -854,7 +869,7 @@ fn liveness_loop(
     // The fixed-point `clone_from` above bypassed the undo log, so the
     // map still holds the last header state; reset it to the true
     // pre-loop state. Otherwise the logged writes below record header
-    // values as `old`, and an enclosing arm's rollback would restore
+    // regions as `old`, and an enclosing arm's rollback would restore
     // the loop's merged bindings instead of the pre-branch state,
     // crediting sibling arms with reads of loop-rebound views.
     lw.bindings.map.clone_from(&entry);
@@ -874,11 +889,11 @@ fn liveness_loop(
 /// itself. `None` inside the set represents non-local storage (e.g. a
 /// `strview` parameter) and is ignored when recording local last uses.
 pub(crate) fn view_binding_targets(
-    tir: &Tir,
-    bindings: &HashMap<BindingId, HashSet<Option<TirRef>>>,
-    init: TirRef,
-) -> Option<HashSet<Option<TirRef>>> {
-    match tir.inst(init).data {
+    regions: &FlowRegions,
+    bindings: &HashMap<BindingId, HashSet<Option<ValueId>>>,
+    init: ValueId,
+) -> Option<HashSet<Option<ValueId>>> {
+    match regions.inst(init).data {
         TirData::Var(name) => Some(
             bindings
                 .get(&name)
@@ -888,7 +903,7 @@ pub(crate) fn view_binding_targets(
         TirData::Slice { .. } => Some(HashSet::from([Some(init)])),
         // A bound ToView (`u: strview = s`) projects the operand's
         // owner full-range; the conversion inst stands in as the view.
-        _ if tir.inst(init).tag == TirTag::ToView => Some(HashSet::from([Some(init)])),
+        _ if regions.inst(init).tag == TirTag::ToView => Some(HashSet::from([Some(init)])),
         _ => None,
     }
 }
@@ -923,19 +938,19 @@ pub(crate) fn refine_view_liveness_for_arm(
     flow: &Flow,
     branch_blocks: &HashSet<BlockId>,
     arm_blocks: &HashSet<BlockId>,
-    analysis: Option<&Analysis<HashMap<TirRef, TirRef>>>,
-) -> Vec<(TirRef, TirRef)> {
+    analysis: Option<&Analysis<HashMap<ValueId, ValueId>>>,
+) -> Vec<(ValueId, ValueId)> {
     // Missing analysis information must preserve a live projection.
     let Some(Analysis::Present(reads)) = analysis else {
         return Vec::new();
     };
-    let actions: Vec<(TirRef, Option<TirRef>, TirRef)> = own
+    let actions: Vec<(ValueId, Option<ValueId>, ValueId)> = own
         .view_last_use
         .iter()
         .enumerate()
         .filter_map(|(i, slot)| {
             let &global_lu = slot.as_ref()?;
-            let vi = TirRef::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
+            let vi = ValueId::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
             let lu_block = flow.step_block_of(global_lu)?;
             if !(branch_blocks.contains(&lu_block) && !arm_blocks.contains(&lu_block))
                 || Ownership::dense_get(&own.view_defer_loop, vi).is_some()
@@ -972,7 +987,7 @@ pub(crate) fn refine_view_liveness_for_arm(
 /// Undo `refine_view_liveness_for_arm`'s overrides after an arm walk:
 /// the walk-constant global max is back in place for the next arm and
 /// for the join-time `prune_branch_dead_projections`.
-pub(crate) fn restore_view_last_use(own: &mut Ownership, saved: Vec<(TirRef, TirRef)>) {
+pub(crate) fn restore_view_last_use(own: &mut Ownership, saved: Vec<(ValueId, ValueId)>) {
     for (vi, global_lu) in saved {
         Ownership::dense_set(&mut own.view_last_use, vi, global_lu);
     }
@@ -994,9 +1009,9 @@ mod tests {
             BindingId::from_index(3),
         );
         let (va, vb, vc) = (
-            TirRef::from_raw(10),
-            TirRef::from_raw(11),
-            TirRef::from_raw(12),
+            ValueId::from_raw(10),
+            ValueId::from_raw(11),
+            ValueId::from_raw(12),
         );
 
         bindings.insert_all(a, HashSet::from([Some(va)]));
@@ -1021,8 +1036,8 @@ mod tests {
         );
         // Merge the inner write set the way the merge sites do.
         for (k, v) in inner_writes {
-            if let Some(values) = v {
-                bindings.insert_all(k, values);
+            if let Some(regions) = v {
+                bindings.insert_all(k, regions);
             }
         }
         bindings.insert_all(b, HashSet::from([None]));

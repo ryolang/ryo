@@ -1116,7 +1116,7 @@ impl<M: Module> Codegen<M> {
             // triple (8/16/24), per PROMO_SLOT_SIZE.
             let mut promo_slots: HashMap<TirRef, StackSlot> = HashMap::new();
             for pf in &func_sidecar.promotion_frees {
-                promo_slots.entry(pf.base).or_insert_with(|| {
+                promo_slots.entry(pf.base.source()).or_insert_with(|| {
                     builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         PROMO_SLOT_SIZE,
@@ -1251,12 +1251,12 @@ impl<M: Module> Codegen<M> {
             // input must yield identical emission.
             let mut zeroed: HashSet<TirRef> = HashSet::new();
             for pf in &func_sidecar.promotion_frees {
-                if !zeroed.insert(pf.base) {
+                if !zeroed.insert(pf.base.source()) {
                     continue;
                 }
                 let slot = *ctx
                     .promo_slots
-                    .get(&pf.base)
+                    .get(&pf.base.source())
                     .expect("every promotion-free base has a scratch slot");
                 let addr = builder.ins().stack_addr(ctx.int_type, slot, 0);
                 let zero = builder.ins().iconst(types::I64, 0);

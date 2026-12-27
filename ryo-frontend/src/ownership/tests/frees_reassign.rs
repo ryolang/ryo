@@ -27,14 +27,14 @@ fn main():
     let tir = &tirs[main];
     let sc = take_function_sidecar(&mut sidecar, tirs[main].decl);
     let flow = build_flow(tir, pool);
-    let reseats: Vec<TirRef> = sc
+    let reseats: Vec<ValueId> = sc
         .assign_binding
         .iter()
         .enumerate()
         .filter(|(slot, bound)| {
             bound.is_some() && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
         })
-        .map(|(slot, _)| TirRef::from_raw(slot as u32))
+        .map(|(slot, _)| ValueId::from_raw(slot as u32))
         .collect();
     assert_eq!(reseats.len(), 2, "fixture must contain both reseats");
     let binding = sc.assign_binding[reseats[0].index()].expect("reseat binding");
@@ -50,7 +50,7 @@ fn main():
             }
         })
         .collect();
-    let (complete, displacement, _, _) = binding_value_maps(tir, &sc, &order);
+    let (complete, displacement, _, _) = binding_value_maps(&FlowRegions::new(&flow), &sc, &order);
 
     #[cfg(debug_assertions)]
     assert_eq!(
@@ -121,12 +121,18 @@ fn run(flag: bool):
     }));
     assert!(sc.drops.iter().any(|drop| {
         drop.target == new_owner
-            && drop.position == ryo_core::flow::DropPosition::AfterStep { inst: reseat }
+            && drop.position
+                == ryo_core::flow::DropPosition::AfterStep {
+                    inst: ValueId::from_tir(reseat),
+                }
     }));
     assert!(
         !sc.drops.iter().any(|drop| {
             drop.target == pre_owner
-                && drop.position == ryo_core::flow::DropPosition::AfterStep { inst: if_stmt }
+                && drop.position
+                    == ryo_core::flow::DropPosition::AfterStep {
+                        inst: ValueId::from_tir(if_stmt),
+                    }
         }),
         "the untouched-path drop and the reseat-path cleanup cover every path; an exit free would release the reseated slot twice"
     );
@@ -205,7 +211,7 @@ fn main():
     // Displacement coverage exists.
     assert_eq!(
         sc.free_on_reassign[assign_ref.index()],
-        Some(pre_owner),
+        Some(ValueId::from_tir(pre_owner)),
         "reassign-Free must release the pre-reassign owner"
     );
     // The pre-reassign owner has NO scheduled Free: its only release
@@ -314,8 +320,8 @@ fn sibling_scope_bindings_do_not_share_reassign_sets() {
     }
     assert_eq!(values.len(), 2, "two sibling bindings of x");
     for v in values {
-        let freed =
-            sc.drops.iter().any(|fp| fp.target == v) || sc.free_on_reassign.contains(&Some(v));
+        let freed = sc.drops.iter().any(|fp| fp.target == v)
+            || sc.free_on_reassign.contains(&Some(ValueId::from_tir(v)));
         assert!(
             freed,
             "sibling binding value {v:?} must be freed: {:?}",

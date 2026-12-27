@@ -83,9 +83,10 @@ fn break_loop_before_concat_loop_schedule_shape() {
         .expect("\"x\" const");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
-        !sc.drops
-            .iter()
-            .any(|d| d.position.anchor_inst() == Some(break_stmt) && d.target == concat),
+        !sc.drops.iter().any(
+            |d| d.position.anchor_inst() == Some(ValueId::from_tir(break_stmt))
+                && d.target == concat
+        ),
         "no free of the post-loop concat anchored at the earlier break; schedule = {:?}",
         sc.drops
     );
@@ -166,9 +167,10 @@ fn break_gate_uses_cfg_dominance_not_textual_order() {
         .expect("break in loop");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     assert!(
-        !sc.drops
-            .iter()
-            .any(|d| d.position.anchor_inst() == Some(break_stmt) && d.target == producer),
+        !sc.drops.iter().any(
+            |d| d.position.anchor_inst() == Some(ValueId::from_tir(break_stmt))
+                && d.target == producer
+        ),
         "a non-dominating earlier producer must not be break-anchored; schedule = {:?}",
         sc.drops
     );
@@ -247,7 +249,8 @@ fn break_defensive_emit_match_result_resolves_to_join() {
         !sidecar
             .drops
             .iter()
-            .any(|d| d.target == m && d.position.anchor_inst() == Some(inner_break)),
+            .any(|d| d.target == m
+                && d.position.anchor_inst() == Some(ValueId::from_tir(inner_break))),
         "no free of the match result at the arm's nested-loop break — \
          the join (where the result is produced) does not dominate it; \
          schedule = {:?}",

@@ -49,10 +49,10 @@ impl FunctionSidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flow::ValueId;
     use crate::flow::{BlockId, DropOp, DropPosition, PlaceId};
     use crate::source::SourceId;
     use crate::span::Span;
-    use crate::tir::TirRef;
     use crate::types::StringId;
 
     #[test]
@@ -60,7 +60,7 @@ mod tests {
         let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
         sidecar.drops.push(DropOp {
             position: DropPosition::PreTerminator { block: BlockId(0) },
-            target: TirRef::from_raw(1),
+            target: ValueId::from_raw(1),
             binding: Some(PlaceId(0)),
             span: Span::EMPTY,
         });
@@ -75,7 +75,7 @@ mod tests {
         let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
         sidecar.drops.push(DropOp {
             position: DropPosition::BlockStart { block: BlockId(0) },
-            target: TirRef::from_raw(1),
+            target: ValueId::from_raw(1),
             binding: None,
             span: Span::in_source(SourceId::from_raw_parts(1, 0), 0, 1),
         });

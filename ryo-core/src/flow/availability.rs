@@ -370,12 +370,7 @@ fn productions(flow: &Flow, dominators: &Dominators) -> Result<Vec<Option<Produc
         }
     }
     for (if_inst, arms) in &flow.branch_arms {
-        complete_at(
-            &mut productions,
-            dominators,
-            ValueId::from_tir(*if_inst),
-            arms.join,
-        )?;
+        complete_at(&mut productions, dominators, *if_inst, arms.join)?;
     }
     for (index, reachable) in dominators.reachable.iter().enumerate() {
         if !reachable {
@@ -946,7 +941,7 @@ fn require_match_tokens(
     match_inst: ValueId,
     places: &[super::PlaceId],
 ) -> Result<(), String> {
-    let view = flow.values.match_view(match_inst)?;
+    let view = flow.values.try_match_view(match_inst)?;
     let scrutinee_ty = value_type(flow, view.scrutinee)?;
     require_match_binding_layouts(flow, pool, &view, scrutinee_ty)?;
     let mut tokens = places.iter();
@@ -1055,7 +1050,6 @@ fn require_destructure_tokens(
 
 fn require_owner_tokens(flow: &Flow, pool: &InternPool) -> Result<(), String> {
     for (owner, places) in flow.token_places_iter() {
-        let owner = ValueId::from_tir(owner);
         match flow.values.get(owner).map(|inst| inst.tag) {
             Some(crate::tir::TirTag::Match) => {
                 require_match_tokens(flow, pool, owner, places)?;
@@ -1069,8 +1063,8 @@ fn require_owner_tokens(flow: &Flow, pool: &InternPool) -> Result<(), String> {
     Ok(())
 }
 
-fn if_conditions(flow: &Flow, if_inst: TirRef) -> Result<Vec<ValueId>, String> {
-    let range = operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+fn if_conditions(flow: &Flow, if_inst: ValueId) -> Result<Vec<ValueId>, String> {
+    let range = operation_extra(flow, if_inst, crate::tir::TirTag::IfStmt)?;
     let words = flow.values.extra_words(range)?;
     let malformed = || format!("Flow IfStmt {if_inst:?} has a malformed payload");
     let count = |index| {
@@ -1159,8 +1153,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
     match *flow.term(block) {
         Terminator::Branch { cond, .. } => {
             if let Some(if_inst) = flow.branch_if(block) {
-                let range =
-                    operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+                let range = operation_extra(flow, if_inst, crate::tir::TirTag::IfStmt)?;
                 if flow.values.extra_value_at(range, 0) != Some(cond) {
                     return Err("Flow terminator condition does not match its IfStmt".into());
                 }
@@ -1172,7 +1165,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
             arms,
             ..
         } => {
-            let view = flow.values.match_view(match_inst)?;
+            let view = flow.values.try_match_view(match_inst)?;
             let arm_range = arms
                 .try_as_range()
                 .ok_or_else(|| "Flow switch arm range overflows".to_string())?;
@@ -1181,7 +1174,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
                 .get(arm_range)
                 .ok_or_else(|| "Flow switch arm range is out of bounds".to_string())?
                 .len();
-            if flow.term_payload(block) != Some(match_inst.source())
+            if flow.term_payload(block) != Some(match_inst)
                 || view.scrutinee != scrutinee
                 || view.len() != arm_count
             {
@@ -1214,7 +1207,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
         Terminator::Return { value } => {
             let valid = flow.term_payload(block).is_some_and(|payload| {
                 flow.values
-                    .get(ValueId::from_tir(payload))
+                    .get(payload)
                     .is_some_and(|inst| {
                         inst.tag == crate::tir::TirTag::Return
                             && matches!(inst.data, crate::tir::TirData::UnOp(expected) if expected == value)

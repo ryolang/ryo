@@ -223,7 +223,8 @@ fn outer() -> (A | B)!str:
         .drops
         .iter()
         .filter(|drop| {
-            drop.target == local_init && drop.position.anchor_inst() == Some(early_return)
+            drop.target == local_init
+                && drop.position.anchor_inst() == Some(ValueId::from_tir(early_return))
         })
         .collect();
     assert_eq!(

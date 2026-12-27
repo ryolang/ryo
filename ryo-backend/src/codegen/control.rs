@@ -241,6 +241,7 @@ impl<M: Module> Codegen<M> {
             match flow.term(b) {
                 FlowTerm::Branch { .. } => {
                     if let Some(if_inst) = flow.branch_if(b) {
+                        let if_inst = if_inst.source();
                         let arms = flow.branch_arm_blocks(if_inst);
                         prologue[arms.then_block.0 as usize] = BlockPrologue::IfThen { if_inst };
                         if_arm_owner[arms.then_block.0 as usize] = Some(if_inst);
@@ -1261,6 +1262,7 @@ impl<M: Module> Codegen<M> {
         // condition's steps and before the brif.
         Self::fire_at_terminator(builder, ctx, b)?;
         if let Some(if_inst) = ctx.flow.branch_if(b) {
+            let if_inst = if_inst.source();
             let tir = ctx.tir;
             let view = tir.if_stmt_view(if_inst);
             ctx.if_records.insert(
@@ -1407,7 +1409,7 @@ impl<M: Module> Codegen<M> {
             .flow
             .term_payload(b)
             .expect("break carries its instruction");
-        Self::fire_payload(builder, ctx, payload)?;
+        Self::fire_payload(builder, ctx, payload.source())?;
         Self::fire_at_terminator(builder, ctx, b)?;
         let tb = ctx.flow_blocks[target.0 as usize];
         builder.ins().jump(tb, &[]);
@@ -1430,7 +1432,7 @@ impl<M: Module> Codegen<M> {
             .flow
             .term_payload(b)
             .expect("continue carries its instruction");
-        Self::fire_payload(builder, ctx, payload)?;
+        Self::fire_payload(builder, ctx, payload.source())?;
         Self::fire_at_terminator(builder, ctx, b)?;
         if let FlowTerm::ForTest { loop_inst, .. } = ctx.flow.term(target) {
             let counter = match ctx
@@ -1499,13 +1501,13 @@ impl<M: Module> Codegen<M> {
             builder.ins().store(MemFlagsData::trusted(), ptr, sret, 0);
             builder.ins().store(MemFlagsData::trusted(), len, sret, 8);
             builder.ins().store(MemFlagsData::trusted(), cap, sret, 16);
-            Self::fire_payload(builder, ctx, r)?;
+            Self::fire_payload(builder, ctx, r.source())?;
             Self::fire_at_terminator(builder, ctx, b)?;
             Self::emit_return(builder, ctx, &[])?;
         } else if ctx.abi.result == super::ValueAbi::Struct {
-            Self::emit_struct_return(builder, ctx, r, value)?;
+            Self::emit_struct_return(builder, ctx, r.source(), value)?;
         } else if ctx.abi.result == super::ValueAbi::Enum {
-            Self::emit_enum_return(builder, ctx, r, value)?;
+            Self::emit_enum_return(builder, ctx, r.source(), value)?;
         } else {
             // A Return whose operand is a call is a tail context
             // regardless of position. An eligible self-call is emitted
@@ -1514,10 +1516,10 @@ impl<M: Module> Codegen<M> {
             // no inout write-back is due and no free is anchored on the
             // call or this Return.
             let tail_emitted = matches!(ctx.tir.inst(value).tag, TirTag::Call)
-                && Self::try_emit_tail_call(builder, ctx, value, Some(r), r)?;
+                && Self::try_emit_tail_call(builder, ctx, value, Some(r.source()), r.source())?;
             if !tail_emitted {
                 let val = Self::eval_inst(builder, ctx, value)?;
-                Self::fire_payload(builder, ctx, r)?;
+                Self::fire_payload(builder, ctx, r.source())?;
                 Self::fire_at_terminator(builder, ctx, b)?;
                 Self::emit_return(builder, ctx, &[val])?;
             }
@@ -1540,11 +1542,11 @@ impl<M: Module> Codegen<M> {
                 // the C ABI demands an int return value.
                 if ctx.is_main {
                     let zero = builder.ins().iconst(ctx.int_type, 0);
-                    Self::fire_payload(builder, ctx, r)?;
+                    Self::fire_payload(builder, ctx, r.source())?;
                     Self::fire_at_terminator(builder, ctx, b)?;
                     Self::emit_return(builder, ctx, &[zero])?;
                 } else {
-                    Self::fire_payload(builder, ctx, r)?;
+                    Self::fire_payload(builder, ctx, r.source())?;
                     Self::fire_at_terminator(builder, ctx, b)?;
                     Self::emit_return(builder, ctx, &[])?;
                 }

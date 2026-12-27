@@ -24,7 +24,7 @@ fn validator_accepts_straight_line_last_use() {
         "fixture must schedule at least one free"
     );
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -68,7 +68,7 @@ fn validator_accepts_if_else_borrows() {
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -94,7 +94,7 @@ fn validator_accepts_match_by_move_arm() {
         "fixture must schedule at least one arm drop"
     );
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -116,7 +116,7 @@ fn validator_accepts_loop_body_frees() {
     assert!(diags.is_empty(), "got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -209,10 +209,10 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let mut sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     // Any two distinct instructions naming one place.
-    let refs: Vec<ryo_core::tir::TirRef> = (1..tirs[0].instructions.len())
-        .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
+    let refs: Vec<ValueId> = (1..tirs[0].instructions.len())
+        .map(|i| ValueId::from_raw(u32::try_from(i).expect("index fits u32")))
         .collect();
     let mut pair = None;
     'outer: for (a, &r1) in refs.iter().enumerate() {
@@ -309,7 +309,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
         "fixture must contain the by-design double-anchor; got {anchors:?}"
     );
     let flow = build_flow(&tir, &pool);
-    let places = cv::TargetPlaces::build(&tir, &flow, &pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, &pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -428,7 +428,7 @@ fn naive_place_roots(
                 seat(&mut parent, home, tir.var_decl_view(*decl).initializer);
             }
             for (slot, bound) in sidecar.assign_binding.iter().enumerate() {
-                if *bound == Some(decl.source()) {
+                if *bound == Some(*decl) {
                     let assign = TirRef::from_raw(slot as u32);
                     if tir.inst(assign).tag == TirTag::Assign {
                         seat(&mut parent, home, tir.assign_view(assign).value);
@@ -500,13 +500,13 @@ fn main():
         if let Place::Local { decl, name, .. } = place
             && pool.str(*name) == "s"
         {
-            Some(decl.source())
+            Some(*decl)
         } else {
             None
         }
     });
     let s_decl = s_decl.expect("fixture's s binding");
-    let s_reseats: Vec<TirRef> = sc
+    let s_reseats: Vec<ValueId> = sc
         .assign_binding
         .iter()
         .enumerate()
@@ -514,12 +514,13 @@ fn main():
             **bound == Some(s_decl)
                 && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
         })
-        .map(|(slot, _)| TirRef::from_raw(slot as u32))
+        .map(|(slot, _)| ValueId::from_raw(slot as u32))
         .collect();
     assert_eq!(s_reseats.len(), 2, "fixture must contain both s reseats");
     assert!(sc.free_on_reassign[s_reseats[0].index()].is_none());
     assert!(sc.free_on_reassign[s_reseats[1].index()].is_some());
-    let (reassign_orders, displacement_orders, _, _) = binding_value_maps(tir, &sc, &order);
+    let (reassign_orders, displacement_orders, _, _) =
+        binding_value_maps(&FlowRegions::new(&flow), &sc, &order);
     assert_eq!(
         reassign_orders.get(&s_decl).map(Vec::as_slice),
         Some(s_reseats.as_slice()),
@@ -532,7 +533,7 @@ fn main():
     );
 
     let match_inst = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
+        .map(ValueId::from_raw)
         .find(|&r| tir.inst(r).tag == TirTag::Match)
         .expect("fixture's match");
     let expected_token = flow.places.iter().enumerate().find_map(|(index, place)| {
@@ -545,7 +546,7 @@ fn main():
         }
     });
     let expected_token = expected_token.expect("fixture's x token place");
-    let token_adoptions: Vec<(TirRef, Vec<ryo_core::flow::PlaceId>)> = flow
+    let token_adoptions: Vec<(ValueId, Vec<ryo_core::flow::PlaceId>)> = flow
         .token_places_iter()
         .map(|(inst, places)| (inst, places.to_vec()))
         .collect();
@@ -560,22 +561,19 @@ fn main():
         let Place::Local { decl, .. } = place else {
             continue;
         };
-        let expected: Vec<TirRef> = sc
+        let expected: Vec<ValueId> = sc
             .assign_binding
             .iter()
             .enumerate()
             .filter(|(slot, bound)| {
-                **bound == Some(decl.source())
+                **bound == Some(*decl)
                     && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
             })
-            .map(|(slot, _)| TirRef::from_raw(slot as u32))
+            .map(|(slot, _)| ValueId::from_raw(slot as u32))
             .collect();
         saw_repeated_reassignment |= expected.len() >= 2;
         assert_eq!(
-            reassign_orders
-                .get(&decl.source())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
+            reassign_orders.get(decl).map(Vec::as_slice).unwrap_or(&[]),
             expected,
             "shared assignments must match the sidecar scan for {decl:?}"
         );
@@ -585,7 +583,7 @@ fn main():
         "fixture must exercise repeated reassignment"
     );
 
-    let indexed = cv::place_roots(tir, &flow, &own, &sc, &reassign_orders);
+    let indexed = cv::place_roots(&FlowRegions::new(&flow), &flow, &own, &sc, &reassign_orders);
     assert_eq!(indexed, naive_place_roots(tir, &flow, &own, &sc));
 }
 
@@ -593,7 +591,7 @@ fn reassign_orders_for(
     tir: &ryo_core::tir::Tir,
     flow: &Flow,
     sc: &FunctionSidecar,
-) -> std::collections::HashMap<TirRef, Vec<TirRef>> {
+) -> std::collections::HashMap<ValueId, Vec<ValueId>> {
     let order: Vec<u32> = (0..tir.instructions.len() as u32)
         .map(|i| {
             if i == 0 {
@@ -603,7 +601,7 @@ fn reassign_orders_for(
             }
         })
         .collect();
-    binding_value_maps(tir, sc, &order).0
+    binding_value_maps(&FlowRegions::new(flow), sc, &order).0
 }
 
 fn run_path_checks(
@@ -618,18 +616,19 @@ fn run_path_checks(
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
         .expect("the fixture's tir");
+    let regions = FlowRegions::new(flow);
     let reassign_orders = reassign_orders_for(tir, flow, sc);
-    let places = cv::TargetPlaces::build(tir, flow, pool);
+    let places = cv::TargetPlaces::build(&regions, flow, pool);
     let idx = cv::StepIndex::build(flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-    let events = cv::collect_events(tir, &places, flow, &fire_points, sc, own, pool);
-    let table = cv::generation_table(tir, flow, pool, &idx, sc);
+    let events = cv::collect_events(&regions, &places, flow, &fire_points, sc, own, pool);
+    let table = cv::generation_table(&regions, flow, pool, &idx, sc);
     let mut summary = cv::ValidationSummary {
         required_checks_ran: true,
         ..Default::default()
     };
     cv::validate_no_path_double_destruction(
-        tir,
+        &regions,
         flow,
         own,
         sc,
@@ -639,7 +638,7 @@ fn run_path_checks(
         &mut summary,
     );
     cv::validate_path_coverage(
-        tir,
+        &regions,
         flow,
         pool,
         own,
@@ -650,7 +649,7 @@ fn run_path_checks(
         &mut summary,
     );
     let ctx = cv::Ctx {
-        tir,
+        regions: &regions,
         flow,
         own,
         sidecar: sc,
@@ -760,10 +759,18 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .iter()
         .find(|t| pool.str(t.name) == "identity")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
+    let mut events = cv::collect_events(
+        &FlowRegions::new(&flow),
+        &places,
+        &flow,
+        &fire_points,
+        &sc,
+        &own,
+        pool,
+    );
     let transfer = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
@@ -781,11 +788,11 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .get_mut(&place)
         .expect("transfer place exists")
         .push(release);
-    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
+    let table = cv::generation_table(&FlowRegions::new(&flow), &flow, pool, &index, &sc);
     let mut summary = cv::ValidationSummary::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cv::validate_no_path_double_destruction(
-            tir,
+            &FlowRegions::new(&flow),
             &flow,
             &own,
             &sc,
@@ -813,18 +820,32 @@ fn path_double_destruction_checks_same_block_reentry() {
         .iter()
         .find(|t| pool.str(t.name) == "main")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
+    let mut events = cv::collect_events(
+        &FlowRegions::new(&flow),
+        &places,
+        &flow,
+        &fire_points,
+        &sc,
+        &own,
+        pool,
+    );
     let template = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::Destroy)
         .map(|(place, event)| (place, *event))
         .expect("the allocated string has a scheduled release");
-    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
-    let roots = cv::place_roots(tir, &flow, &own, &sc, &reassign_orders_for(tir, &flow, &sc));
+    let table = cv::generation_table(&FlowRegions::new(&flow), &flow, pool, &index, &sc);
+    let roots = cv::place_roots(
+        &FlowRegions::new(&flow),
+        &flow,
+        &own,
+        &sc,
+        &reassign_orders_for(tir, &flow, &sc),
+    );
     let reachable = cv::reachable_blocks(&flow);
     let (place, template) = template;
     let root = roots[place.0 as usize];
@@ -879,7 +900,7 @@ fn path_double_destruction_checks_same_block_reentry() {
     let mut summary = cv::ValidationSummary::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cv::validate_no_path_double_destruction(
-            tir,
+            &FlowRegions::new(&flow),
             &flow,
             &own,
             &sc,
@@ -1112,7 +1133,7 @@ fn unresolved_cleanup_position_is_reported_as_invalid() {
     };
 
     let summary = cv::validate_cleanup(
-        &tirs[0],
+        &FlowRegions::new(&flow),
         &flow,
         pool,
         &own,
@@ -1367,15 +1388,16 @@ fn run_view_protection_only(
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
         .expect("the fixture's tir");
-    let places = cv::TargetPlaces::build(tir, flow, pool);
+    let regions = FlowRegions::new(flow);
+    let places = cv::TargetPlaces::build(&regions, flow, pool);
     let idx = cv::StepIndex::build(flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-    let events = cv::collect_events(tir, &places, flow, &fire_points, sc, own, pool);
-    let table = cv::generation_table(tir, flow, pool, &idx, sc);
+    let events = cv::collect_events(&regions, &places, flow, &fire_points, sc, own, pool);
+    let table = cv::generation_table(&regions, flow, pool, &idx, sc);
     let reassign_orders = reassign_orders_for(tir, flow, sc);
     let mut summary = cv::ValidationSummary::default();
     let ctx = cv::Ctx {
-        tir,
+        regions: &regions,
         flow,
         own,
         sidecar: sc,
@@ -1688,7 +1710,7 @@ fn skipped_validation_does_not_prove_completeness() {
     let flow = build_flow(&tirs[0], pool);
     let own = cv::take_test_ownership(tirs[0].name).expect("ownership recorded");
     let summary = cv::validate_cleanup(
-        &tirs[0],
+        &FlowRegions::new(&flow),
         &flow,
         pool,
         &own,

@@ -94,7 +94,7 @@ fn merge_branches_leaves_monotone_fields_untouched() {
         // A dummy owner (place ids are opaque to the merge).
         .push((
             Owner(ryo_core::flow::PlaceId(0)),
-            TirRef::from_raw(1),
+            ValueId::from_raw(1),
             HazardKind::Move,
         ));
     let hazard_len = entry.owner_hazards.len();

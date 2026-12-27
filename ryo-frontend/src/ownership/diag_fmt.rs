@@ -1,8 +1,10 @@
 //! Diagnostic name formatting — split from `mod.rs`; see module docs there.
 
+use super::FlowRegions;
 use super::{Owner, Ownership, struct_base_name};
 use ryo_core::flow::Flow;
-use ryo_core::tir::{ExtraList, Tir, TirData, TirRef};
+use ryo_core::flow::ValueId;
+use ryo_core::tir::{ExtraList, TirData};
 use ryo_core::types::{InternPool, StringId};
 
 /// Render a binding name for inclusion in a diagnostic message.
@@ -19,9 +21,9 @@ pub(crate) fn format_binding(name: Option<StringId>, pool: &InternPool) -> Strin
 /// Used at consume sites to thread the source binding name into
 /// E0020/E0021/E0022 messages. Returns `None` for fresh producers
 /// (StrConst, StrConcat, Call), where there's no source binding.
-pub(crate) fn consumed_binding_name(tir: &Tir, r: TirRef) -> Option<StringId> {
-    match tir.inst(r).data {
-        TirData::Var(n) => Some(tir.binding_name(n)),
+pub(crate) fn consumed_binding_name(regions: &FlowRegions, r: ValueId) -> Option<StringId> {
+    match regions.inst(r).data {
+        TirData::Var(n) => Some(regions.binding_name(n)),
         _ => None,
     }
 }
@@ -49,16 +51,16 @@ pub(crate) fn owner_name_for_diag(owner: Owner, flow: &Flow, pool: &InternPool) 
 /// reads always carry the name.
 pub(crate) fn rule7_owner_name(
     own: &Ownership,
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
-    args: &ExtraList<'_, TirRef>,
+    args: &ExtraList<'_, ValueId>,
     owner: Owner,
 ) -> String {
     for arg in args {
-        let name = match tir.inst(arg).data {
-            TirData::Var(name) => Some(tir.binding_name(name)),
-            TirData::FieldAccess { .. } => struct_base_name(tir, arg),
+        let name = match regions.inst(arg).data {
+            TirData::Var(name) => Some(regions.binding_name(name)),
+            TirData::FieldAccess { .. } => struct_base_name(regions, arg),
             _ => None,
         };
         if let Some(name) = name

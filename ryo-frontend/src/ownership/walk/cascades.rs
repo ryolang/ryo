@@ -4,9 +4,10 @@
 //! merge, arm-conditional Frees, join-time projection prune), the
 //! arm-reseat collector, the operand use-safety checks
 //! (`check_operands_moved`), and the small binding helpers the VarDecl
-//! /Assign steps seat values through (`rebind_to_init`,
+//! /Assign steps seat regions through (`rebind_to_init`,
 //! `inout_escape_owner`).
 
+use super::super::FlowRegions;
 use super::super::{
     BranchState, Owner, OwnerState, Ownership, RegionStop, ReseatDrop, UNTRACKED_PLACE,
     check_use_moved, collect_region, drain_dying_views, flow_owner_place, needs_tracking,
@@ -14,50 +15,51 @@ use super::super::{
 };
 use super::Walk;
 use ryo_core::diag::DiagSink;
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::InternPool;
 use std::collections::{HashMap, HashSet};
 /// The `check_use_moved` half of the old `recurse_operands`: operand
 /// steps already ran (block iteration order), so only the parent's
 /// use-safety checks remain. Mirrors the old recursion's shapes.
 pub(super) fn check_operands_moved(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     own: &Ownership,
     sink: &mut DiagSink,
-    r: TirRef,
+    r: ValueId,
 ) {
-    let inst = *tir.inst(r);
+    let inst = *regions.inst(r);
     match inst.data {
         TirData::UnOp(o) => {
-            if needs_tracking(tir.inst(o).ty, pool) {
-                check_use_moved(tir, pool, own, sink, o, tir.span(o));
+            if needs_tracking(regions.inst(o).ty, pool) {
+                check_use_moved(regions, pool, own, sink, o, regions.span(o));
             }
         }
         TirData::BinOp { lhs, rhs } => {
             for op in [lhs, rhs] {
-                if needs_tracking(tir.inst(op).ty, pool) {
-                    check_use_moved(tir, pool, own, sink, op, tir.span(op));
+                if needs_tracking(regions.inst(op).ty, pool) {
+                    check_use_moved(regions, pool, own, sink, op, regions.span(op));
                 }
             }
         }
         TirData::Slice { base, start, end } => {
             // M8.4: slicing is a non-consuming read of the base.
-            if needs_tracking(tir.inst(base).ty, pool) {
-                check_use_moved(tir, pool, own, sink, base, tir.span(base));
+            if needs_tracking(regions.inst(base).ty, pool) {
+                check_use_moved(regions, pool, own, sink, base, regions.span(base));
             }
             for bound in [start, end].into_iter().flatten() {
-                if needs_tracking(tir.inst(bound).ty, pool) {
-                    check_use_moved(tir, pool, own, sink, bound, tir.span(bound));
+                if needs_tracking(regions.inst(bound).ty, pool) {
+                    check_use_moved(regions, pool, own, sink, bound, regions.span(bound));
                 }
             }
         }
         TirData::FieldAccess { object, .. } => {
             // M9: a field access reads its object (non-consuming).
-            if needs_tracking(tir.inst(object).ty, pool) {
-                check_use_moved(tir, pool, own, sink, object, tir.span(object));
+            if needs_tracking(regions.inst(object).ty, pool) {
+                check_use_moved(regions, pool, own, sink, object, regions.span(object));
             }
         }
         TirData::Extra(_)
@@ -86,11 +88,11 @@ pub(super) fn analyze_if_cascade(
     sink: &mut DiagSink,
     sidecar: &mut FunctionSidecar,
     fb: BlockId,
-    if_inst: TirRef,
+    if_inst: ValueId,
     epoch: u32,
 ) -> Result<Option<BlockId>, super::super::OwnershipError> {
-    let tir = w.tir;
-    let view = tir.if_stmt_view(if_inst);
+    let regions = w.regions;
+    let view = regions.if_stmt_view(if_inst);
     let arms = w.flow.branch_arm_blocks(if_inst);
     let join = arms.join;
     // P4 lift (final spec §3.2): a projection whose last use is the
@@ -145,7 +147,7 @@ pub(super) fn analyze_if_cascade(
     let snap = own.snapshot_branch();
     let mut branch_results: Vec<BranchState> = Vec::with_capacity(arm_entries.len());
     let mut falls_through: Vec<bool> = Vec::with_capacity(arm_entries.len());
-    let mut arm_lasts: Vec<Option<TirRef>> = Vec::with_capacity(arm_entries.len());
+    let mut arm_lasts: Vec<Option<ValueId>> = Vec::with_capacity(arm_entries.len());
 
     // Then arm (index 0).
     let (state, falls, last) = walk_if_arm(
@@ -230,16 +232,16 @@ pub(super) fn analyze_if_cascade(
     // pseudo-arm deliberately schedules nothing (the post-merge
     // last-use pass covers owners still Valid at the join).
     {
-        let is_tracked = |_own: &Ownership, owner: Owner| match owner.inst_tirref(w.flow) {
+        let is_tracked = |_own: &Ownership, owner: Owner| match owner.inst_value(w.flow) {
             Some(_) => true,
             None => match w.flow.place(owner.0) {
                 ryo_core::flow::Place::Param { index, .. } => {
-                    needs_tracking(w.tir.params[*index as usize].ty, w.pool)
+                    needs_tracking(w.regions.params()[*index as usize].ty, w.pool)
                 }
                 _ => false,
             },
         };
-        let span_of = |_: &Ownership, owner: Owner| owner.span(w.flow, w.tir);
+        let span_of = |_: &Ownership, owner: Owner| owner.span(w.flow, w.regions);
         let mut all_keys: HashSet<Owner> = branch_results
             .iter()
             .flat_map(|s| s.states.keys().copied())
@@ -265,7 +267,7 @@ pub(super) fn analyze_if_cascade(
                 {
                     sidecar.drops.push(DropOp {
                         position: DropPosition::AfterStep { inst: after },
-                        target: owner.tirref(w.flow),
+                        target: owner.value(w.flow),
                         binding: None,
                         span: span_of(own, owner),
                     });
@@ -282,7 +284,7 @@ pub(super) fn analyze_if_cascade(
             // A replacement before a return still displaces the original
             // owner. Only the unchanged arms that reach the join need an
             // exit drop here.
-            let reseats = collect_arm_reseats(w.tir, w.pool, w.flow, region);
+            let reseats = collect_arm_reseats(w.regions, w.pool, w.flow, region);
             let exits: Vec<_> = region
                 .iter()
                 .copied()
@@ -291,7 +293,7 @@ pub(super) fn analyze_if_cascade(
             arm_states.push((exits, state, reseats));
         }
         for (home, owner_pre) in &snap.current_owner {
-            // Only tracked (Move-typed) locals need drops; Copy values
+            // Only tracked (Move-typed) locals need drops; Copy regions
             // have no buffer, and params are covered by the exit-time
             // param free. The home's own type decides (params'
             // home places are their own).
@@ -349,7 +351,7 @@ pub(super) fn analyze_if_cascade(
 
 /// Collect replacements by storage place, including writes in nested arms.
 fn collect_arm_reseats(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     flow: &Flow,
     region: &[BlockId],
@@ -360,13 +362,11 @@ fn collect_arm_reseats(
             let Some(write) = step.facts.write else {
                 continue;
             };
-            if write.kind != WriteKind::Replace
-                || tir.inst(step.inst.source()).tag != TirTag::Assign
-            {
+            if write.kind != WriteKind::Replace || regions.inst(step.inst).tag != TirTag::Assign {
                 continue;
             }
-            let value = tir.assign_view(step.inst.source()).value;
-            let inst = tir.inst(value);
+            let value = regions.assign_view(step.inst).value;
+            let inst = regions.inst(value);
             if !needs_tracking(inst.ty, pool)
                 || (inst.tag == TirTag::Var
                     && flow
@@ -391,7 +391,7 @@ fn collect_arm_reseats(
 /// right home slot. After a consume, the source owner is `Moved`; the
 /// re-validated seat gives subsequent reads a `Valid` owner instead of
 /// tripping over the just-moved value.
-pub(crate) fn rebind_to_init(own: &mut Ownership, home: PlaceId, init: TirRef) -> Owner {
+pub(crate) fn rebind_to_init(own: &mut Ownership, home: PlaceId, init: ValueId) -> Owner {
     // The seat is the initializer EXPRESSION's own place: fresh for
     // every rebind (a `Var` init seats the read's place — a slot
     // distinct from the source binding's seated owner, so the source's

@@ -97,13 +97,15 @@
 //! All checks are debug-only, failing loudly (panic) on a PROVEN INVALID
 //! verdict.
 
+use super::FlowRegions;
 use super::{Ownership, flow_owner_place};
+use ryo_core::flow::ValueId;
 pub(crate) use ryo_core::flow::fire_points::FirePoint as Point;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropPosition, Flow, Place, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
 pub(crate) use ryo_core::ownership::ValidationSummary;
-use ryo_core::tir::{Tir, TirRef, TirTag};
+use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
 use std::collections::{HashMap, HashSet};
 
@@ -121,11 +123,11 @@ pub(crate) use views::validate_view_protection;
 /// need and never reach sideways (each depends only on this module's
 /// shared model).
 pub(crate) struct Ctx<'a> {
-    pub(crate) tir: &'a Tir,
+    pub(crate) regions: &'a FlowRegions<'a>,
     pub(crate) flow: &'a Flow,
     pub(crate) own: &'a Ownership,
     pub(crate) sidecar: &'a FunctionSidecar,
-    pub(crate) reassign_orders: &'a HashMap<TirRef, Vec<TirRef>>,
+    pub(crate) reassign_orders: &'a HashMap<ValueId, Vec<ValueId>>,
     pub(crate) fire_points: &'a FirePoints<'a>,
     pub(crate) events: &'a HashMap<PlaceId, Vec<Event>>,
     pub(crate) table: &'a GenerationTable,
@@ -140,15 +142,15 @@ pub(crate) struct Ctx<'a> {
 /// for clean bodies; an errored body's best-effort schedule never reaches
 /// codegen, so the flaggers skip it (documented in the header).
 pub(crate) fn validate_cleanup(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     own: &Ownership,
     sidecar: &FunctionSidecar,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
     body_clean: bool,
 ) -> ValidationSummary {
-    let places = TargetPlaces::build(tir, flow, pool);
+    let places = TargetPlaces::build(regions, flow, pool);
     // The shared firing-point resolver: single authority for position
     // interpretation, consumed by position validation and the event
     // model alike.
@@ -160,14 +162,14 @@ pub(crate) fn validate_cleanup(
     }
     validate_no_duplicate_destruction(&places, flow, sidecar);
     let idx = StepIndex::build(flow);
-    let events = collect_events(tir, &places, flow, &fire_points, sidecar, own, pool);
-    let table = generation_table(tir, flow, pool, &idx, sidecar);
+    let events = collect_events(regions, &places, flow, &fire_points, sidecar, own, pool);
+    let table = generation_table(regions, flow, pool, &idx, sidecar);
     #[cfg(test)]
-    record_test_ownership(tir.name, own.clone());
+    record_test_ownership(regions.name(), own.clone());
     if body_clean && !summary.invalid {
         summary.required_checks_ran = true;
         let ctx = Ctx {
-            tir,
+            regions,
             flow,
             own,
             sidecar,
@@ -177,7 +179,7 @@ pub(crate) fn validate_cleanup(
             table: &table,
         };
         validate_no_path_double_destruction(
-            tir,
+            regions,
             flow,
             own,
             sidecar,
@@ -187,7 +189,7 @@ pub(crate) fn validate_cleanup(
             &mut summary,
         );
         validate_path_coverage(
-            tir,
+            regions,
             flow,
             pool,
             own,
@@ -205,7 +207,7 @@ pub(crate) fn validate_cleanup(
         if !summary.proof_complete() && std::env::var_os("RYO_CLEANUP_SUMMARY").is_some() {
             eprintln!(
                 "[cleanup-summary] {}: positions {}+{}; pairs examined={} not_proved={};                  obligations={} not_proved={} unreachable={}; events unreachable={};                  views {}+{} unreachable={}; displacements={}; promo pairings={} not_proved={}",
-                pool.str(tir.name),
+                pool.str(regions.name()),
                 summary.positions,
                 summary.positions_not_proved,
                 summary.pairs_examined,
@@ -236,7 +238,7 @@ pub(crate) fn validate_cleanup(
 /// Every stepped instruction → (block, ordinal). Built once per body:
 /// generation writes resolve through it.
 pub(crate) struct StepIndex {
-    map: HashMap<TirRef, (BlockId, u32)>,
+    map: HashMap<ValueId, (BlockId, u32)>,
 }
 
 impl StepIndex {
@@ -245,7 +247,7 @@ impl StepIndex {
         for b in flow.forward_order() {
             for (i, s) in flow.block_steps(b).iter().enumerate() {
                 debug_assert!(
-                    map.insert(s.inst.source(), (b, i as u32)).is_none(),
+                    map.insert(s.inst, (b, i as u32)).is_none(),
                     "one step per instruction"
                 );
             }
@@ -253,7 +255,7 @@ impl StepIndex {
         StepIndex { map }
     }
 
-    pub(crate) fn get(&self, inst: TirRef) -> Option<(BlockId, u32)> {
+    pub(crate) fn get(&self, inst: ValueId) -> Option<(BlockId, u32)> {
         self.map.get(&inst).copied()
     }
 }
@@ -361,7 +363,7 @@ pub(crate) struct GenerationTable {
 }
 
 pub(crate) fn generation_table(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     idx: &StepIndex,
@@ -370,7 +372,7 @@ pub(crate) fn generation_table(
     // Token adoptions: place → the arm-start points that establish it.
     let mut token_arms: HashMap<PlaceId, Vec<Point>> = HashMap::new();
     for (owner_inst, places) in flow.token_places_iter() {
-        match tir.inst(owner_inst).tag {
+        match regions.inst(owner_inst).tag {
             TirTag::Match => {
                 let sw_block = flow.term_block_of(owner_inst).expect("match is a switch");
                 let Terminator::Switch { arms, .. } = flow.term(sw_block) else {
@@ -379,7 +381,7 @@ pub(crate) fn generation_table(
                 let arm_blocks: Vec<BlockId> =
                     arms.as_range().map(|i| BlockId(flow.extra[i])).collect();
                 let mut nth = 0usize;
-                for (arm, &arm_block) in tir.match_view(owner_inst).arms().zip(&arm_blocks) {
+                for (arm, &arm_block) in regions.match_view(owner_inst).arms().zip(&arm_blocks) {
                     let n_moves = arm.bindings().filter(|b| !pool.is_copy(b.ty)).count();
                     for _ in 0..n_moves {
                         if let Some(&p) = places.get(nth) {
@@ -441,11 +443,11 @@ pub(crate) fn generation_table(
                 // mirrors the read owner (a by-value arm read, an
                 // identity rewrite); the obligation rides the owner's
                 // own group, so no self-establishment here.
-                let producer_tag = tir.inst(*producer).tag;
+                let producer_tag = regions.inst(*producer).tag;
                 if !matches!(
                     producer_tag,
                     TirTag::Var | TirTag::StrConst | TirTag::BytesConst
-                ) && let Some((b, ord)) = idx.get(producer.source())
+                ) && let Some((b, ord)) = idx.get(*producer)
                 {
                     // Static strings and bytes have no allocation to
                     // release, so they create no storage obligation.
@@ -468,8 +470,8 @@ pub(crate) fn generation_table(
     // or a consumed-concat slot (the old buffer moves into the in-place
     // result). A Replace whose old content needed no release (untracked
     // or already discharged) cuts nothing.
-    let mut add_cut = |target: TirRef, slot: usize| {
-        let Some((b, ord)) = idx.get(TirRef::from_raw(slot as u32)) else {
+    let mut add_cut = |target: ValueId, slot: usize| {
+        let Some((b, ord)) = idx.get(ValueId::from_raw(slot as u32)) else {
             return;
         };
         let owner_place = match flow.temp_of(target) {
@@ -557,11 +559,11 @@ pub(crate) fn reachable_blocks(flow: &Flow) -> HashSet<BlockId> {
 /// obligation group. (Generations are still separated by writes; the
 /// union merges identities, not generations.)
 pub(crate) fn place_roots(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     own: &Ownership,
     sidecar: &FunctionSidecar,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
 ) -> Vec<u32> {
     let n = flow.places.len();
     let mut parent: Vec<u32> = (0..n as u32).collect();
@@ -581,7 +583,7 @@ pub(crate) fn place_roots(
     // Union the home with each init/reassign value's place so the
     // checks see one obligation group per binding slot; the per-gen
     // separation comes from the cut table.
-    let seat = |parent: &mut Vec<u32>, home: PlaceId, value: TirRef| {
+    let seat = |parent: &mut Vec<u32>, home: PlaceId, value: ValueId| {
         let seated = flow
             .temp_of(value)
             .or_else(|| flow.match_result(value))
@@ -593,7 +595,7 @@ pub(crate) fn place_roots(
             }
         }
     };
-    let mut lineage_decls: HashSet<TirRef> = HashSet::new();
+    let mut lineage_decls: HashSet<ValueId> = HashSet::new();
     // Inout params: the write-back transfers whatever value was last
     // seated, so reassign values join the param's union (the home is
     // the caller's slot, not a Local place).
@@ -612,36 +614,32 @@ pub(crate) fn place_roots(
         else {
             continue;
         };
-        let assign = TirRef::from_raw(slot as u32);
-        if tir.inst(assign).tag == TirTag::Assign {
+        let assign = ValueId::from_raw(slot as u32);
+        if regions.inst(assign).tag == TirTag::Assign {
             seat(
                 &mut parent,
                 PlaceId(param_place as u32),
-                tir.assign_view(assign).value,
+                regions.assign_view(assign).value,
             );
         }
     }
     for place in flow.places.iter() {
         if let Place::Local { decl, .. } = place {
-            if !lineage_decls.insert(decl.source()) {
+            if !lineage_decls.insert(*decl) {
                 continue;
             }
-            let Some(home) = flow.local_of_decl(decl.source()) else {
+            let Some(home) = flow.local_of_decl(decl) else {
                 continue;
             };
             // The declaring VarDecl's initializer seats into the home.
-            if tir.inst(decl.source()).tag == TirTag::VarDecl {
-                seat(
-                    &mut parent,
-                    home,
-                    tir.var_decl_view(decl.source()).initializer,
-                );
+            if regions.inst(*decl).tag == TirTag::VarDecl {
+                seat(&mut parent, home, regions.var_decl_view(*decl).initializer);
             }
             // Every Assign the walk stamped with this binding seats its
             // value.
-            for &assign in reassign_orders.get(&decl.source()).into_iter().flatten() {
-                if tir.inst(assign).tag == TirTag::Assign {
-                    seat(&mut parent, home, tir.assign_view(assign).value);
+            for &assign in reassign_orders.get(decl).into_iter().flatten() {
+                if regions.inst(assign).tag == TirTag::Assign {
+                    seat(&mut parent, home, regions.assign_view(assign).value);
                 }
             }
         }
@@ -709,19 +707,19 @@ fn block_on_cycle(flow: &Flow, block: BlockId) -> bool {
 /// step facts. Built once per validation (the token reverse map is the
 /// only piece not directly queryable).
 pub(crate) struct TargetPlaces {
-    tokens: HashMap<TirRef, PlaceId>,
+    tokens: HashMap<ValueId, PlaceId>,
 }
 
 impl TargetPlaces {
-    pub(crate) fn build(tir: &Tir, flow: &Flow, pool: &InternPool) -> Self {
+    pub(crate) fn build(regions: &FlowRegions, flow: &Flow, pool: &InternPool) -> Self {
         let mut tokens = HashMap::new();
         for (owner_inst, places) in flow.token_places_iter() {
             // The token refs come from the producing instruction's wire —
             // a match's by-move refs, a destructure's bound-owner refs
             // (same construction as `analyze_function`'s inst_place map).
-            let refs = match tir.inst(owner_inst).tag {
-                TirTag::Match => tir.match_by_move_owner_refs(owner_inst, pool),
-                TirTag::Destructure => tir.destructure_bound_owner_refs(owner_inst),
+            let refs = match regions.inst(owner_inst).tag {
+                TirTag::Match => regions.match_by_move_owner_refs(owner_inst, pool),
+                TirTag::Destructure => regions.destructure_bound_owner_refs(owner_inst),
                 other => unreachable!("token places only for matches/destructures: {other:?}"),
             };
             debug_assert_eq!(refs.len(), places.len(), "token/place mismatch");
@@ -732,7 +730,7 @@ impl TargetPlaces {
         TargetPlaces { tokens }
     }
 
-    pub(crate) fn place(&self, flow: &Flow, target: TirRef) -> Option<PlaceId> {
+    pub(crate) fn place(&self, flow: &Flow, target: ValueId) -> Option<PlaceId> {
         if let Some(idx) = target.as_param_index() {
             return flow.places.iter().enumerate().find_map(|(i, p)| {
                 matches!(p, Place::Param { index, .. } if *index == idx)
@@ -792,7 +790,7 @@ pub(crate) fn validate_positions(
     // included) — the membership the old ConditionalDeadDrop table
     // enforced against its `if_stmt`.
     let mut allowed_dead: Vec<BlockId> = Vec::new();
-    let mut arm_scrutinees: Vec<(BlockId, TirRef)> = Vec::new();
+    let mut arm_scrutinees: Vec<(BlockId, ValueId)> = Vec::new();
     for b in flow.forward_order() {
         match flow.term(b) {
             Terminator::Branch { .. } => {
@@ -807,7 +805,7 @@ pub(crate) fn validate_positions(
                 scrutinee, arms, ..
             } => {
                 for i in arms.as_range() {
-                    arm_scrutinees.push((BlockId(flow.extra[i]), scrutinee.source()));
+                    arm_scrutinees.push((BlockId(flow.extra[i]), *scrutinee));
                 }
             }
             _ => {}
@@ -846,8 +844,8 @@ fn position_key(pos: DropPosition) -> (u8, u32, u32) {
 /// no-op. Validator tests inject that duplicate explicitly; production
 /// scheduling avoids the redundant same-return pair. So the soundness
 /// contract is about PLACE ALIASING, not target identity: two drops
-/// naming DIFFERENT target TirRefs that resolve to the SAME place at the
-/// SAME position both emit (codegen's dedup keys on the raw TirRef) — a
+/// naming DIFFERENT target ValueIds that resolve to the SAME place at the
+/// SAME position both emit (codegen's dedup keys on the raw ValueId) — a
 /// double-free. Same target + same position is a tolerated duplicate;
 /// same place at DIFFERENT positions is legal conditional destruction.
 pub(crate) fn validate_no_duplicate_destruction(
@@ -855,7 +853,7 @@ pub(crate) fn validate_no_duplicate_destruction(
     flow: &Flow,
     sidecar: &FunctionSidecar,
 ) {
-    let mut keys: Vec<(PlaceId, (u8, u32, u32), TirRef)> = sidecar
+    let mut keys: Vec<(PlaceId, (u8, u32, u32), ValueId)> = sidecar
         .drops
         .iter()
         .map(|fp| {
@@ -900,17 +898,17 @@ pub(crate) fn validate_no_duplicate_destruction(
 /// for the category list.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_no_path_double_destruction(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     own: &Ownership,
     sidecar: &FunctionSidecar,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
     events: &HashMap<PlaceId, Vec<Event>>,
     table: &GenerationTable,
     summary: &mut ValidationSummary,
 ) {
     let reachable = reachable_blocks(flow);
-    let roots = place_roots(tir, flow, own, sidecar, reassign_orders);
+    let roots = place_roots(regions, flow, own, sidecar, reassign_orders);
     let index = StepIndex::build(flow);
     let by_root = group_path_events(events, &roots);
     let reseat_cuts = reseat_cuts(flow, &index, &roots);
@@ -925,7 +923,7 @@ pub(crate) fn validate_no_path_double_destruction(
             *root,
             allocation.is_some(),
         );
-        check_path_event_group(tir, flow, &reachable, *root, evs, &root_cuts, summary);
+        check_path_event_group(regions, flow, &reachable, *root, evs, &root_cuts, summary);
     }
 }
 
@@ -934,8 +932,8 @@ pub(crate) fn validate_no_path_double_destruction(
 fn group_path_events(
     events: &HashMap<PlaceId, Vec<Event>>,
     roots: &[u32],
-) -> HashMap<(u32, Option<TirRef>), Vec<Event>> {
-    let mut by_root: HashMap<(u32, Option<TirRef>), Vec<Event>> = HashMap::new();
+) -> HashMap<(u32, Option<ValueId>), Vec<Event>> {
+    let mut by_root: HashMap<(u32, Option<ValueId>), Vec<Event>> = HashMap::new();
     for (place, evs) in events {
         for event in evs {
             let allocation = (event.kind == EventKind::PromoRelease).then_some(event.target);
@@ -957,7 +955,7 @@ fn reseat_cuts(flow: &Flow, index: &StepIndex, roots: &[u32]) -> HashMap<u32, Ve
                 write.kind,
                 WriteKind::Replace | WriteKind::FieldReplace { .. }
             )
-            && let Some(point) = index.get(step.inst.source())
+            && let Some(point) = index.get(step.inst)
         {
             cuts.entry(roots[write.place.0 as usize])
                 .or_default()
@@ -1013,7 +1011,7 @@ fn index_events_by_point(events: &[Event]) -> HashMap<Point, Vec<usize>> {
 
 /// Check reachability between events within one storage-generation group.
 fn check_path_event_group(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     reachable: &HashSet<BlockId>,
     root: u32,
@@ -1077,12 +1075,12 @@ fn check_path_event_group(
                         e1.pos,
                         e1.kind,
                         e1.target,
-                        tag_of(tir, e1.target),
+                        tag_of(regions, e1.target),
                         e2.point,
                         e2.pos,
                         e2.kind,
                         e2.target,
-                        tag_of(tir, e2.target),
+                        tag_of(regions, e2.target),
                         path.iter()
                             .map(|p| (p.block, p.ordinal))
                             .collect::<Vec<_>>()
@@ -1209,18 +1207,18 @@ fn push_successors(
 /// PROVED instead of silently valid.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_path_coverage(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     own: &Ownership,
     sidecar: &FunctionSidecar,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
     events: &HashMap<PlaceId, Vec<Event>>,
     table: &GenerationTable,
     summary: &mut ValidationSummary,
 ) {
     let reachable = reachable_blocks(flow);
-    let roots = place_roots(tir, flow, own, sidecar, reassign_orders);
+    let roots = place_roots(regions, flow, own, sidecar, reassign_orders);
     // Group by place-union root (one buffer, one obligation group): a
     // root's events/writes merge across the member places.
     let mut members: HashMap<u32, Vec<PlaceId>> = HashMap::new();
@@ -1243,7 +1241,7 @@ pub(crate) fn validate_path_coverage(
         // params are covered: move params are freed by the callee, inout
         // params leave through the write-back transfer events).
         if let Place::Param { index, .. } = flow.place(owner.0)
-            && tir.params[*index as usize].mode != ryo_core::tir::ParamMode::Move
+            && regions.params()[*index as usize].mode != ryo_core::tir::ParamMode::Move
         {
             continue;
         }

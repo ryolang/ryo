@@ -28,7 +28,7 @@ pub(crate) fn validate_displacement(ctx: &Ctx<'_>, summary: &mut ValidationSumma
             .get(site.index())
             .copied()
             .flatten()
-            == Some(owner.tirref(ctx.flow));
+            == Some(owner.value(ctx.flow));
         let consumed = ctx
             .sidecar
             .consumed_concat_lhs

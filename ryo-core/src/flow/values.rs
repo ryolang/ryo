@@ -2,8 +2,11 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
 use crate::artifact::StampHasher;
+use crate::declaration::DeclId;
 use crate::extra::ExtraValue;
-use crate::tir::{CallView, Span, Tir, TirData, TirRef, TypedInst};
+use crate::tir::{BindingTable, CallView, Span, Tir, TirData, TirParam, TirRef, TypedInst};
+use crate::types::StringId;
+use std::collections::HashSet;
 
 /// Body-local computed value identity, distinct from its source `TirRef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -12,6 +15,10 @@ pub struct ValueId(NonZeroU32);
 impl ValueId {
     pub fn from_tir(value: TirRef) -> Self {
         Self(NonZeroU32::new(value.raw()).expect("ValueId must be non-zero"))
+    }
+
+    pub fn from_raw(raw: u32) -> Self {
+        Self(NonZeroU32::new(raw).expect("ValueId must be non-zero"))
     }
 
     pub fn raw(self) -> u32 {
@@ -36,6 +43,24 @@ impl ValueId {
 
     pub fn as_param_index(self) -> Option<u32> {
         self.is_param().then(|| u32::MAX - self.raw())
+    }
+}
+
+impl From<TirRef> for ValueId {
+    fn from(value: TirRef) -> Self {
+        Self::from_tir(value)
+    }
+}
+
+impl From<&TirRef> for ValueId {
+    fn from(value: &TirRef) -> Self {
+        Self::from_tir(*value)
+    }
+}
+
+impl From<&ValueId> for ValueId {
+    fn from(value: &ValueId) -> Self {
+        *value
     }
 }
 
@@ -81,6 +106,12 @@ impl ExtraValue for ValueId {
 #[derive(Debug, Clone)]
 pub struct ValueTable {
     source_stamp: u64,
+    decl: DeclId,
+    name: StringId,
+    params: Vec<TirParam>,
+    bindings: BindingTable,
+    contains_match: bool,
+    direct_catch_matches: HashSet<ValueId>,
     pub(super) instructions: Vec<TypedInst<ValueId>>,
     extra: Vec<u32>,
     spans: Vec<Span>,
@@ -99,6 +130,16 @@ impl ValueTable {
             .collect();
         Self {
             source_stamp: tir.representation_stamp(),
+            decl: tir.decl,
+            name: tir.name,
+            params: tir.params.clone(),
+            bindings: tir.bindings().clone(),
+            contains_match: tir.contains_match,
+            direct_catch_matches: tir
+                .direct_catch_matches
+                .iter()
+                .map(|value| ValueId::from_tir(*value))
+                .collect(),
             instructions,
             extra: tir.extra.clone(),
             spans: tir.spans.clone(),
@@ -144,6 +185,49 @@ impl ValueTable {
         hash.finish()
     }
 
+    pub fn len(&self) -> usize {
+        self.instructions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.instructions.len() <= 1
+    }
+
+    pub fn decl(&self) -> DeclId {
+        self.decl
+    }
+
+    pub fn name(&self) -> StringId {
+        self.name
+    }
+
+    pub fn params(&self) -> &[TirParam] {
+        &self.params
+    }
+
+    pub fn binding_name(&self, id: crate::tir::BindingId) -> StringId {
+        self.bindings
+            .get(id)
+            .expect("Flow variable operation must reference a registered binding")
+            .name
+    }
+
+    pub fn is_direct_catch_match(&self, id: ValueId) -> bool {
+        self.direct_catch_matches.contains(&id)
+    }
+
+    pub fn direct_catch_matches(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.direct_catch_matches.iter().copied()
+    }
+
+    pub fn contains_match(&self) -> bool {
+        self.contains_match
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, TypedInst<ValueId>> {
+        self.instructions.iter()
+    }
+
     pub fn inst(&self, id: ValueId) -> &TypedInst<ValueId> {
         &self.instructions[id.index()]
     }
@@ -164,7 +248,7 @@ impl ValueTable {
         crate::tir::call_extra::decode_value(&self.extra[range.as_range()])
     }
 
-    pub(super) fn try_call_view(&self, id: ValueId) -> Result<CallView<'_, ValueId>, String> {
+    pub fn try_call_view(&self, id: ValueId) -> Result<CallView<'_, ValueId>, String> {
         let inst = self
             .get(id)
             .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
@@ -184,7 +268,11 @@ impl ValueTable {
             .ok_or_else(|| format!("Flow call {id:?} has malformed call payload"))
     }
 
-    pub(super) fn match_view(
+    pub fn match_view(&self, id: ValueId) -> crate::tir::MatchView<'_, ValueId> {
+        self.try_match_view(id).expect("valid Flow match payload")
+    }
+
+    pub fn try_match_view(
         &self,
         id: ValueId,
     ) -> Result<crate::tir::MatchView<'_, ValueId>, String> {
@@ -317,7 +405,108 @@ impl ValueTable {
         crate::tir::enum_lit_extra::decode(&self.extra[range.as_range()])
     }
 
-    pub(super) fn get(&self, id: ValueId) -> Option<&TypedInst<ValueId>> {
+    fn payload(&self, id: ValueId) -> &[u32] {
+        let range = match self.inst(id).data {
+            TirData::Extra(range) => range,
+            _ => unreachable!("operation must carry TirData::Extra"),
+        };
+        self.extra_words(range).expect("valid Flow payload")
+    }
+
+    pub fn var_decl_view(&self, id: ValueId) -> crate::tir::VarDeclView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::VarDecl);
+        crate::tir::var_decl_extra::decode_value(self.payload(id))
+    }
+
+    pub fn assign_view(&self, id: ValueId) -> crate::tir::AssignView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::Assign);
+        crate::tir::assign_extra::decode_value(self.payload(id))
+    }
+
+    pub fn compound_assign_view(&self, id: ValueId) -> crate::tir::CompoundAssignView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::CompoundAssign);
+        crate::tir::compound_assign_extra::decode_value(self.payload(id))
+    }
+
+    pub fn field_assign_view(&self, id: ValueId) -> crate::tir::FieldAssignView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::FieldAssign);
+        crate::tir::field_assign_extra::decode_value(self.payload(id))
+    }
+
+    pub fn compound_field_assign_view(
+        &self,
+        id: ValueId,
+    ) -> crate::tir::CompoundFieldAssignView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::CompoundFieldAssign);
+        crate::tir::compound_field_assign_extra::decode_value(self.payload(id))
+    }
+
+    pub fn if_stmt_view(&self, id: ValueId) -> crate::tir::TirIfStmtView<'_, ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::IfStmt);
+        crate::tir::if_stmt_extra::decode_value(self.payload(id))
+    }
+
+    pub fn while_loop_view(&self, id: ValueId) -> crate::tir::WhileLoopView<'_, ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::WhileLoop);
+        crate::tir::while_loop_extra::decode_value(self.payload(id))
+    }
+
+    pub fn for_range_view(&self, id: ValueId) -> crate::tir::ForRangeView<'_, ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::ForRange);
+        crate::tir::for_range_extra::decode_value(self.payload(id))
+    }
+
+    pub fn struct_lit_view(&self, id: ValueId) -> crate::tir::StructLitView<'_, ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::StructLit);
+        crate::tir::struct_lit_extra::decode_value(self.payload(id))
+    }
+
+    pub fn destructure_view(&self, id: ValueId) -> crate::tir::DestructureView<ValueId> {
+        debug_assert_eq!(self.inst(id).tag, crate::tir::TirTag::Destructure);
+        crate::tir::destructure_extra::decode_value(self.payload(id))
+    }
+
+    pub fn match_by_move_owner_refs(
+        &self,
+        id: ValueId,
+        pool: &crate::types::InternPool,
+    ) -> Vec<ValueId> {
+        let count = self
+            .match_view(id)
+            .arms()
+            .flat_map(|arm| arm.bindings())
+            .filter(|binding| !pool.is_copy(binding.ty))
+            .count();
+        self.preceding_values(id, count)
+    }
+
+    pub fn destructure_bound_owner_refs(&self, id: ValueId) -> Vec<ValueId> {
+        let count = self
+            .destructure_view(id)
+            .fields
+            .iter()
+            .filter(|field| field.bind.is_some())
+            .count();
+        self.preceding_values(id, count)
+    }
+
+    fn preceding_values(&self, id: ValueId, count: usize) -> Vec<ValueId> {
+        let start = id
+            .index()
+            .checked_sub(count)
+            .expect("owner tokens precede their operation");
+        (start..id.index())
+            .map(|index| {
+                let value = ValueId::from_tir(TirRef::from_raw(
+                    u32::try_from(index).expect("Flow value index fits u32"),
+                ));
+                debug_assert_eq!(self.inst(value).tag, crate::tir::TirTag::FieldAccess);
+                value
+            })
+            .collect()
+    }
+
+    pub fn get(&self, id: ValueId) -> Option<&TypedInst<ValueId>> {
         (!id.is_param())
             .then(|| self.instructions.get(id.index()))
             .flatten()
@@ -359,7 +548,52 @@ impl ValueTable {
         Some(crate::tir::BindingId::from_index(raw as usize))
     }
 
-    pub(super) fn walk_operands(
+    pub fn walk_child_operands(
+        &self,
+        id: ValueId,
+        f: &mut impl FnMut(ValueId) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.walk_operands(id, f)?;
+        let inst = self
+            .get(id)
+            .ok_or_else(|| format!("Flow value {id:?} has no operation"))?;
+        if matches!(
+            inst.tag,
+            crate::tir::TirTag::BoolAnd | crate::tir::TirTag::BoolOr
+        ) && let TirData::BinOp { lhs, rhs } = inst.data
+        {
+            f(lhs)?;
+            f(rhs)?;
+        }
+        match inst.tag {
+            crate::tir::TirTag::Match => {
+                let view = self.match_view(id);
+                f(view.scrutinee)?;
+                for arm in view.arms() {
+                    if let crate::tir::MatchBodyView::Expr(body) = arm.body {
+                        f(body)?;
+                    }
+                }
+            }
+            crate::tir::TirTag::IfStmt => {
+                let view = self.if_stmt_view(id);
+                f(view.cond)?;
+                for arm in &view.elif_branches {
+                    f(arm.cond)?;
+                }
+            }
+            crate::tir::TirTag::WhileLoop => f(self.while_loop_view(id).cond)?,
+            crate::tir::TirTag::ForRange => {
+                let view = self.for_range_view(id);
+                f(view.start)?;
+                f(view.end)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn walk_operands(
         &self,
         id: ValueId,
         f: &mut impl FnMut(ValueId) -> Result<(), String>,

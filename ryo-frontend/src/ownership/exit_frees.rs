@@ -7,14 +7,15 @@
 //! Free pass has populated the `drops` schedule and these passes can
 //! dedup against it.
 
+use super::FlowRegions;
 use super::{
-    DeadStoreAnalysis, Owner, Ownership, TirStmtList, ancestor_branches_of, anchored_drops,
-    drop_anchor,
+    DeadStoreAnalysis, Owner, Ownership, ancestor_branches_of, anchored_drops, drop_anchor,
 };
+use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{Tir, TirRef, TirTag};
+use ryo_core::tir::TirTag;
 use std::collections::{HashMap, HashSet};
 /// Return epilogue: destroy locals still live at an early return.
 /// Runs LAST so every other Free pass has populated the `drops`
@@ -25,26 +26,24 @@ use std::collections::{HashMap, HashSet};
 /// every `return_`, so anchoring at the return statement itself fires
 /// exactly on that exit path.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
-    tir: &Tir,
+pub(crate) fn schedule_return_epilogue_frees(
+    regions: &FlowRegions,
     flow: &Flow,
     own: &Ownership,
     dead_stores: &DeadStoreAnalysis,
     sidecar: &mut FunctionSidecar,
-    body_stmts: &S,
     order: &[u32],
-    decl_of_init: &HashMap<TirRef, TirRef>,
-    assign_value_of: &HashMap<TirRef, TirRef>,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
 ) {
-    let mut epilogue_emitted: HashSet<(TirRef, TirRef)> = HashSet::new();
+    let mut epilogue_emitted: HashSet<(ValueId, ValueId)> = HashSet::new();
     let fire_points = FirePoints::new(flow);
     for (return_stmt, owners) in &own.return_epilogue {
         let path = ReturnPath::new(
-            tir,
+            regions,
             flow,
             own,
-            body_stmts,
             *return_stmt,
             decl_of_init,
             assign_value_of,
@@ -56,7 +55,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
         // covers the rest — but only if the scan can observe it.
         let mut staged: Vec<DropOp> = Vec::new();
         for owner in owners {
-            let r = owner.tirref(flow);
+            let r = owner.value(flow);
             if !r.is_param()
                 && dead_stores.is_pending(owner)
                 && !dead_stores.reads_on_revisit(owner)
@@ -89,7 +88,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
             // the Return block, as for a match arm; a drop in the Return
             // block cannot sweep after the terminator.
             let covered = return_has_direct_covering_drop(
-                tir,
+                regions,
                 flow,
                 sidecar,
                 &fire_points,
@@ -112,7 +111,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
             // same-named shadow's reassigns target a different binding
             // and must not suppress this owner's cleanup.
             let superseded = return_owner_was_superseded(
-                tir,
+                regions,
                 own,
                 &path,
                 order,
@@ -124,7 +123,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
                 continue;
             }
             // Binding-covering: codegen's binding-path redirect lowers
-            // a Free for ANY of a binding's values to "free the home
+            // a Free for ANY of a binding's regions to "free the home
             // slot's CURRENT content". Two frees that redirect to the
             // same slot — e.g. a loop-exit Free targeting the in-loop
             // reseated value and this epilogue Free targeting the
@@ -145,7 +144,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
                         && reassign_orders.get(&binding).is_some_and(|v| {
                             !v.is_empty()
                                 && v.iter()
-                                    .all(|&rr| anchored_after(tir, order, drop_anchor(fp), rr))
+                                    .all(|&rr| anchored_after(regions, order, drop_anchor(fp), rr))
                         })
                 };
                 // Staged epilogue Frees (anchored at THIS return) skip
@@ -159,7 +158,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
                     path.on_path.contains(&drop_anchor(fp))
                         && !path.ancestors.contains(&drop_anchor(fp))
                         && drop_fires_on_return_path(
-                            tir,
+                            regions,
                             flow,
                             &fire_points,
                             &path,
@@ -176,7 +175,7 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
                 position: DropPosition::AfterStep { inst: *return_stmt },
                 target: r,
                 binding: None,
-                span: tir.span(*return_stmt),
+                span: regions.span(*return_stmt),
             });
         }
         sidecar.drops.append(&mut staged);
@@ -185,36 +184,40 @@ pub(crate) fn schedule_return_epilogue_frees<S: TirStmtList + ?Sized>(
 
 /// Facts used to decide whether an existing Free covers one return path.
 struct ReturnPath<'a> {
-    on_path: HashSet<TirRef>,
-    ancestors: HashSet<TirRef>,
-    consumed_bindings: HashSet<TirRef>,
+    on_path: HashSet<ValueId>,
+    ancestors: HashSet<ValueId>,
+    consumed_bindings: HashSet<ValueId>,
     return_block: Option<BlockId>,
-    decl_of_init: &'a HashMap<TirRef, TirRef>,
-    assign_value_of: &'a HashMap<TirRef, TirRef>,
+    decl_of_init: &'a HashMap<ValueId, ValueId>,
+    assign_value_of: &'a HashMap<ValueId, ValueId>,
 }
 
 impl<'a> ReturnPath<'a> {
-    fn new<S: TirStmtList + ?Sized>(
-        tir: &Tir,
+    fn new(
+        regions: &FlowRegions,
         flow: &Flow,
         own: &Ownership,
-        body_stmts: &S,
-        return_stmt: TirRef,
-        decl_of_init: &'a HashMap<TirRef, TirRef>,
-        assign_value_of: &'a HashMap<TirRef, TirRef>,
+        return_stmt: ValueId,
+        decl_of_init: &'a HashMap<ValueId, ValueId>,
+        assign_value_of: &'a HashMap<ValueId, ValueId>,
     ) -> Self {
-        let mut on_path = HashSet::new();
-        let _ = tir.collect_jump_path_iter(body_stmts.iter_refs(), return_stmt, &mut on_path);
-        // Collect the return expression too: value-match arms execute
-        // before control reaches the return block.
-        tir.collect_reachable(return_stmt, &mut on_path);
-        let ancestors = ancestor_branches_of(tir, return_stmt).into_iter().collect();
-        let binding_of = |t: TirRef| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
+        let mut on_path = regions.path_to(return_stmt);
+        // Include value-match arms that execute before the Return terminator.
+        regions.collect(return_stmt, &mut on_path);
+        for ancestor in regions.ancestors(return_stmt) {
+            if regions.inst(ancestor).tag == TirTag::Match {
+                regions.collect(ancestor, &mut on_path);
+            }
+        }
+        let ancestors = ancestor_branches_of(regions, return_stmt)
+            .into_iter()
+            .collect();
+        let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
         let consumed_bindings = own
             .owner_hazards
             .iter()
             .filter(|&&(_, site, _)| site == return_stmt)
-            .filter_map(|&(owner, _, _)| binding_of(owner.tirref(flow)))
+            .filter_map(|&(owner, _, _)| binding_of(owner.value(flow)))
             .collect();
         Self {
             on_path,
@@ -226,7 +229,7 @@ impl<'a> ReturnPath<'a> {
         }
     }
 
-    fn binding_of(&self, value: TirRef) -> Option<TirRef> {
+    fn binding_of(&self, value: ValueId) -> Option<ValueId> {
         self.decl_of_init
             .get(&value)
             .or(self.assign_value_of.get(&value))
@@ -265,21 +268,21 @@ fn drop_precedes_return(
 }
 
 fn drop_fires_on_return_path(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     fire_points: &FirePoints,
     path: &ReturnPath<'_>,
-    return_stmt: TirRef,
+    return_stmt: ValueId,
     drop: &DropOp,
 ) -> bool {
     let anchor = drop_anchor(drop);
     if matches!(
-        tir.inst(anchor).tag,
+        regions.inst(anchor).tag,
         TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue
     ) {
         return false;
     }
-    if !tir.contains_reachable(return_stmt, anchor) {
+    if !regions.contains(return_stmt, anchor) {
         return true;
     }
     path.return_block
@@ -287,18 +290,18 @@ fn drop_fires_on_return_path(
 }
 
 fn return_has_direct_covering_drop(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     sidecar: &FunctionSidecar,
     fire_points: &FirePoints,
     path: &ReturnPath<'_>,
-    return_stmt: TirRef,
-    owner: TirRef,
+    return_stmt: ValueId,
+    owner: ValueId,
 ) -> bool {
     anchored_drops(sidecar).any(|drop| {
         let anchor = drop_anchor(drop);
         let match_payload_drop = !owner.is_param()
-            && tir.inst(owner).tag == TirTag::FieldAccess
+            && regions.inst(owner).tag == TirTag::FieldAccess
             && path.return_block.is_some_and(|return_block| {
                 drop_precedes_return(flow, fire_points, drop, return_block)
             });
@@ -306,24 +309,24 @@ fn return_has_direct_covering_drop(
             && (path.on_path.contains(&anchor) || match_payload_drop)
             && !path.ancestors.contains(&anchor)
             && (anchor == return_stmt
-                || drop_fires_on_return_path(tir, flow, fire_points, path, return_stmt, drop))
+                || drop_fires_on_return_path(regions, flow, fire_points, path, return_stmt, drop))
     })
 }
 
 fn return_owner_was_superseded(
-    tir: &Tir,
+    regions: &FlowRegions,
     own: &Ownership,
     path: &ReturnPath<'_>,
     order: &[u32],
-    return_stmt: TirRef,
-    owner: TirRef,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    return_stmt: ValueId,
+    owner: ValueId,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
 ) -> bool {
-    let return_loops: Vec<TirRef> = own
+    let return_loops: Vec<ValueId> = own
         .loop_nesting
         .ancestors_innermost_first(return_stmt)
         .collect();
-    let certainly_executed = |assign: TirRef| {
+    let certainly_executed = |assign: ValueId| {
         path.on_path.contains(&assign)
             && !own
                 .loop_nesting
@@ -335,7 +338,7 @@ fn return_owner_was_superseded(
             assigns.iter().any(|&assign| {
                 order[assign.index()] < order[return_stmt.index()]
                     && certainly_executed(assign)
-                    && tir.assign_view(assign).value != owner
+                    && regions.assign_view(assign).value != owner
             })
         })
     })
@@ -344,14 +347,14 @@ fn return_owner_was_superseded(
 /// Reassign points per BINDING, displacement-only reassign points, plus
 /// owner-value → binding maps (see the helpers for what the suppressions
 /// below use them). A binding is identified by its declaring `VarDecl`'s
-/// `TirRef` (or a param's virtual ref) — never by name: one name can
+/// `ValueId` (or a param's virtual ref) — never by name: one name can
 /// denote several bindings (`mut` shadow, sibling scopes), and name-keyed
 /// grouping let a shadow's reassigns suppress the outer binding's cleanup.
 type BindingValueMaps = (
-    HashMap<TirRef, Vec<TirRef>>,
-    HashMap<TirRef, Vec<TirRef>>,
-    HashMap<TirRef, TirRef>,
-    HashMap<TirRef, TirRef>,
+    HashMap<ValueId, Vec<ValueId>>,
+    HashMap<ValueId, Vec<ValueId>>,
+    HashMap<ValueId, ValueId>,
+    HashMap<ValueId, ValueId>,
 );
 
 /// Maps built by [`binding_value_maps`]: all reassign points per binding
@@ -371,19 +374,19 @@ type BindingValueMaps = (
 /// suppressed the outer owner's only Free and leaked the outer buffer
 /// on every path where the outer reassign did not run.
 pub(crate) fn binding_value_maps(
-    tir: &Tir,
+    regions: &FlowRegions,
     sidecar: &FunctionSidecar,
     order: &[u32],
 ) -> BindingValueMaps {
     #[cfg(debug_assertions)]
-    let mut reassign_orders: HashMap<TirRef, Vec<TirRef>> = HashMap::new();
+    let mut reassign_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     #[cfg(not(debug_assertions))]
-    let reassign_orders: HashMap<TirRef, Vec<TirRef>> = HashMap::new();
-    let mut displacement_orders: HashMap<TirRef, Vec<TirRef>> = HashMap::new();
+    let reassign_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut displacement_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     for (slot, bound) in sidecar.assign_binding.iter().enumerate() {
         let Some(binding) = *bound else { continue };
-        let r = TirRef::from_raw(slot as u32);
-        if tir.inst(r).tag != TirTag::Assign {
+        let r = ValueId::from_raw(slot as u32);
+        if regions.inst(r).tag != TirTag::Assign {
             continue;
         }
         #[cfg(debug_assertions)]
@@ -394,20 +397,20 @@ pub(crate) fn binding_value_maps(
     }
     // VarDecl init value → the declaring instruction (that VarDecl IS
     // the binding's identity).
-    let mut decl_of_init: HashMap<TirRef, TirRef> = HashMap::new();
+    let mut decl_of_init: HashMap<ValueId, ValueId> = HashMap::new();
     // Assign value → the binding the Assign targeted (recorded by the
-    // walk), same purpose for reseated values.
-    let mut assign_value_of: HashMap<TirRef, TirRef> = HashMap::new();
-    for (r, inst) in tir.instructions.iter().enumerate().skip(1) {
+    // walk), same purpose for reseated regions.
+    let mut assign_value_of: HashMap<ValueId, ValueId> = HashMap::new();
+    for (r, inst) in regions.iter().enumerate().skip(1) {
         if inst.tag == TirTag::VarDecl {
-            let rr = TirRef::from_raw(r as u32);
-            let view = tir.var_decl_view(rr);
+            let rr = ValueId::from_raw(r as u32);
+            let view = regions.var_decl_view(rr);
             decl_of_init.entry(view.initializer).or_insert(rr);
         } else if inst.tag == TirTag::Assign {
             let Some(binding) = sidecar.assign_binding[r] else {
                 continue;
             };
-            let view = tir.assign_view(TirRef::from_raw(r as u32));
+            let view = regions.assign_view(ValueId::from_raw(r as u32));
             assign_value_of.entry(view.value).or_insert(binding);
         }
     }
@@ -424,16 +427,16 @@ pub(crate) fn binding_value_maps(
 /// place and the replacement owner. This keeps cleanup for a shadow
 /// independent of cleanup for the outer binding.
 pub(crate) fn convert_honored_reseat_drops(
-    tir: &Tir,
+    regions: &FlowRegions,
     own: &Ownership,
     dead_stores: &DeadStoreAnalysis,
     flow: &Flow,
     sidecar: &mut FunctionSidecar,
-    decl_of_init: &HashMap<TirRef, TirRef>,
-    assign_value_of: &HashMap<TirRef, TirRef>,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
 ) {
-    let binding_of_owner = |o: &Owner| -> Option<TirRef> {
-        match o.inst_tirref(flow) {
+    let binding_of_owner = |o: &Owner| -> Option<ValueId> {
+        match o.inst_value(flow) {
             Some(r) => decl_of_init.get(&r).or(assign_value_of.get(&r)).copied(),
             None => None,
         }
@@ -458,11 +461,11 @@ pub(crate) fn convert_honored_reseat_drops(
     // drops before they jump to the join. Reseated arms consume or displace
     // the old value and clean up the new value independently. Remove all merge-anchored
     // old-value frees in one stable pass before appending their replacements.
-    let superseded_merge_drops: HashSet<(TirRef, TirRef)> = honored
+    let superseded_merge_drops: HashSet<(ValueId, ValueId)> = honored
         .iter()
         .map(|&idx| {
             let drop = &own.reseat_drops[idx];
-            (drop.pre_owner.tirref(flow), drop.if_stmt)
+            (drop.pre_owner.value(flow), drop.if_stmt)
         })
         .collect();
     sidecar.drops.retain(|existing| {
@@ -470,10 +473,10 @@ pub(crate) fn convert_honored_reseat_drops(
     });
     for idx in honored {
         let drop = &own.reseat_drops[idx];
-        let target = drop.pre_owner.tirref(flow);
-        let span = match drop.pre_owner.inst_tirref(flow) {
-            Some(r) => tir.span(r),
-            None => tir.span(drop.if_stmt),
+        let target = drop.pre_owner.value(flow);
+        let span = match drop.pre_owner.inst_value(flow) {
+            Some(r) => regions.span(r),
+            None => regions.span(drop.if_stmt),
         };
         for &block in &drop.unchanged_exits {
             sidecar.drops.push(DropOp {
@@ -487,11 +490,11 @@ pub(crate) fn convert_honored_reseat_drops(
 }
 
 fn suppress_exit_frees_covered_later(
-    tir: &Tir,
+    regions: &FlowRegions,
     order: &[u32],
     sidecar: &FunctionSidecar,
-    candidates: &[(usize, TirRef, TirRef)],
-    binding_of: &impl Fn(TirRef) -> Option<TirRef>,
+    candidates: &[(usize, ValueId, ValueId)],
+    binding_of: &impl Fn(ValueId) -> Option<ValueId>,
     drop: &mut HashSet<usize>,
 ) {
     // An exit Free covered by a same-binding Free anchored strictly
@@ -504,12 +507,12 @@ fn suppress_exit_frees_covered_later(
             j != i
                 && !drop.contains(&j)
                 && !matches!(
-                    tir.inst(drop_anchor(fp2)).tag,
+                    regions.inst(drop_anchor(fp2)).tag,
                     TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue
                 )
                 && binding_of(fp2.target) == Some(binding)
-                && !tir.contains_reachable(after, drop_anchor(fp2))
-                && anchored_after(tir, order, drop_anchor(fp2), after)
+                && !regions.contains(after, drop_anchor(fp2))
+                && anchored_after(regions, order, drop_anchor(fp2), after)
         });
         if covered {
             drop.insert(i);
@@ -518,31 +521,31 @@ fn suppress_exit_frees_covered_later(
 }
 
 fn retarget_displaced_exit_frees(
-    tir: &Tir,
+    regions: &FlowRegions,
     order: &[u32],
     sidecar: &mut FunctionSidecar,
-    decl_of_init: &HashMap<TirRef, TirRef>,
-    assign_value_of: &HashMap<TirRef, TirRef>,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
     drop: &mut HashSet<usize>,
 ) {
     // Pass 1b: an exit Free whose target was already released by a
     // reassign displacement before the exit must target the binding's
     // last write instead. This makes codegen release the slot's current
     // content without freeing the displaced buffer twice.
-    let binding_of = |t: TirRef| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
-    let last_write_target = |binding: TirRef| -> Option<TirRef> {
+    let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
+    let last_write_target = |binding: ValueId| -> Option<ValueId> {
         if let Some(assigns) = reassign_orders.get(&binding)
             && let Some(&slot) = assigns.last()
         {
-            return Some(tir.assign_view(slot).value);
+            return Some(regions.assign_view(slot).value);
         }
-        if tir.inst(binding).tag == TirTag::VarDecl {
-            return Some(tir.var_decl_view(binding).initializer);
+        if regions.inst(binding).tag == TirTag::VarDecl {
+            return Some(regions.var_decl_view(binding).initializer);
         }
         None
     };
-    let displaced_targets: HashSet<TirRef> =
+    let displaced_targets: HashSet<ValueId> =
         sidecar.free_on_reassign.iter().flatten().copied().collect();
     for i in 0..sidecar.drops.len() {
         if drop.contains(&i) {
@@ -554,7 +557,7 @@ fn retarget_displaced_exit_frees(
             continue;
         };
         // This scan also covers last-use Frees re-anchored to a branch.
-        if tir.inst(anchor).tag != TirTag::IfStmt {
+        if regions.inst(anchor).tag != TirTag::IfStmt {
             continue;
         }
         let Some(binding) = binding_of(fp.target) else {
@@ -593,9 +596,9 @@ fn retarget_displaced_exit_frees(
             .filter(|fp2| fp2.target == last_write)
             .all(|fp2| {
                 drop_anchor(fp2) == after
-                    || (tir.contains_reachable(after, drop_anchor(fp2))
+                    || (regions.contains(after, drop_anchor(fp2))
                         && matches!(
-                            tir.inst(drop_anchor(fp2)).tag,
+                            regions.inst(drop_anchor(fp2)).tag,
                             TirTag::Return | TirTag::ReturnVoid
                         ))
             });
@@ -607,17 +610,17 @@ fn retarget_displaced_exit_frees(
 
 /// Branch-exit Free redundancy suppression. When a `mut` binding
 /// declared before a branch is reseated inside one or more arms and the
-/// reseated values are read only inside those arms, `last_use_anchor`
+/// reseated regions are read only inside those arms, `last_use_anchor`
 /// re-anchors every such value's last-use Free to the branch exit, and
 /// codegen lowers each through the binding's home-slot redirect ("free
 /// whatever the slot currently holds"). But the slot holds exactly ONE
 /// buffer per path at the exit, so:
 ///
-/// * N reseated values across N arms mint N exit Frees that all release
+/// * N reseated regions across N arms mint N exit Frees that all release
 ///   the same slot — N-1 of them are pure double-frees, and the ones
 ///   whose target is not the binding's last write fail codegen's
 ///   stale-target redirect filter and fall back to cached arm-local
-///   values that do not dominate the merge block (Cranelift verifier
+///   regions that do not dominate the merge block (Cranelift verifier
 ///   error: "uses value from non-dominating inst").
 /// * A read of the binding AFTER the branch gives the merge-seated
 ///   pre-branch owner its own last-use Free, anchored after that read —
@@ -642,45 +645,45 @@ fn retarget_displaced_exit_frees(
 /// passes and before the loop-exit / return-epilogue dedups so those
 /// passes see the final schedule.
 pub(crate) fn suppress_redundant_exit_frees(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     sidecar: &mut FunctionSidecar,
     order: &[u32],
-    decl_of_init: &HashMap<TirRef, TirRef>,
-    assign_value_of: &HashMap<TirRef, TirRef>,
-    reassign_orders: &HashMap<TirRef, Vec<TirRef>>,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
 ) {
-    let binding_of = |t: TirRef| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
+    let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
     let _ = flow;
-    let is_exit_anchor = |after: TirRef, target: TirRef| {
+    let is_exit_anchor = |after: ValueId, target: ValueId| {
         matches!(
-            tir.inst(after).tag,
+            regions.inst(after).tag,
             TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange
-        ) && tir.contains_reachable(after, target)
+        ) && regions.contains(after, target)
     };
     // The binding's program-order-last write: the last reseating
     // Assign's value, or the declaring VarDecl's initializer.
-    let last_write_target = |binding: TirRef| -> Option<TirRef> {
+    let last_write_target = |binding: ValueId| -> Option<ValueId> {
         if let Some(assigns) = reassign_orders.get(&binding)
             && let Some(&slot) = assigns.last()
         {
-            return Some(tir.assign_view(slot).value);
+            return Some(regions.assign_view(slot).value);
         }
-        if tir.inst(binding).tag == TirTag::VarDecl {
-            return Some(tir.var_decl_view(binding).initializer);
+        if regions.inst(binding).tag == TirTag::VarDecl {
+            return Some(regions.var_decl_view(binding).initializer);
         }
         None
     };
 
-    // Exit-anchored Frees of named binding values, in schedule order.
-    let candidates: Vec<(usize, TirRef, TirRef)> = anchored_drops(sidecar)
+    // Exit-anchored Frees of named binding regions, in schedule order.
+    let candidates: Vec<(usize, ValueId, ValueId)> = anchored_drops(sidecar)
         .enumerate()
         .filter(|(_, fp)| is_exit_anchor(drop_anchor(fp), fp.target))
         .filter_map(|(i, fp)| binding_of(fp.target).map(|b| (i, drop_anchor(fp), b)))
         .collect();
 
     let mut drop: HashSet<usize> = HashSet::new();
-    suppress_exit_frees_covered_later(tir, order, sidecar, &candidates, &binding_of, &mut drop);
+    suppress_exit_frees_covered_later(regions, order, sidecar, &candidates, &binding_of, &mut drop);
     // Pass 1b: an exit Free whose target was ALREADY released by
     // a reassign displacement before the exit must not keep targeting
     // that owner. Codegen's binding-path redirect filter
@@ -704,7 +707,7 @@ pub(crate) fn suppress_redundant_exit_frees(
     // Any other anchor could fire before the exit on a reaching path
     // and make the redirect a double free — leave the schedule as-is.
     retarget_displaced_exit_frees(
-        tir,
+        regions,
         order,
         sidecar,
         decl_of_init,
@@ -718,21 +721,21 @@ pub(crate) fn suppress_redundant_exit_frees(
 fn deduplicate_exit_free_groups(
     order: &[u32],
     sidecar: &mut FunctionSidecar,
-    candidates: &[(usize, TirRef, TirRef)],
-    last_write_target: &impl Fn(TirRef) -> Option<TirRef>,
+    candidates: &[(usize, ValueId, ValueId)],
+    last_write_target: &impl Fn(ValueId) -> Option<ValueId>,
     drop: &mut HashSet<usize>,
 ) {
     // Pass 2: same (binding, exit) anchor — keep one Free, preferring
     // the Free whose target is the binding's last write (codegen's
     // redirect filter then passes unconditionally), then the
     // latest-ranked target, then the latest schedule index.
-    let mut groups: HashMap<(TirRef, TirRef), Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<(ValueId, ValueId), Vec<usize>> = HashMap::new();
     for &(i, after, binding) in candidates {
         if !drop.contains(&i) {
             groups.entry((binding, after)).or_default().push(i);
         }
     }
-    let mut group_keys: Vec<(TirRef, TirRef)> = groups.keys().copied().collect();
+    let mut group_keys: Vec<(ValueId, ValueId)> = groups.keys().copied().collect();
     group_keys.sort_by_key(|&(binding, after)| (binding.raw(), after.raw()));
     for key in group_keys {
         let members = groups[&key].clone();
@@ -777,10 +780,15 @@ fn deduplicate_exit_free_groups(
 /// statement whose body CONTAINS `point` (containers rank before
 /// their bodies in the document rank, so the rank test alone
 /// under-orders them).
-pub(crate) fn anchored_after(tir: &Tir, order: &[u32], anchor: TirRef, point: TirRef) -> bool {
+pub(crate) fn anchored_after(
+    regions: &FlowRegions,
+    order: &[u32],
+    anchor: ValueId,
+    point: ValueId,
+) -> bool {
     order[anchor.index()] > order[point.index()]
         || matches!(
-            tir.inst(anchor).tag,
+            regions.inst(anchor).tag,
             TirTag::WhileLoop | TirTag::ForRange | TirTag::IfStmt
-        ) && tir.contains_reachable(anchor, point)
+        ) && regions.contains(anchor, point)
 }

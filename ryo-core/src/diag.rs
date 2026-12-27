@@ -29,7 +29,7 @@ pub const MAX_DIAGS: usize = 100;
 ///
 /// Construction is deliberately verbose; helpers like `Diag::error`
 /// exist for the common path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diag {
     pub span: Span,
     pub severity: Severity,
@@ -433,7 +433,7 @@ pub enum DiagCode {
     InternalError,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagNote {
     pub span: Option<Span>,
     pub message: String,

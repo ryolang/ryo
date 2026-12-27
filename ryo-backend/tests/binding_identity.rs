@@ -3,7 +3,7 @@ use ryo_core::compilation::CompilationContext;
 use ryo_core::diag::{DiagSink, Severity};
 use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
-use ryo_core::flow::{DropPosition, Flow};
+use ryo_core::flow::{DropPosition, Flow, ValueId};
 use ryo_core::ownership::OwnershipSidecar;
 use ryo_core::tir::{Tir, TirRef, TirTag};
 use ryo_core::types::InternPool;
@@ -255,7 +255,7 @@ fn require_inner_loop_exit_cleanup(
     let cleanup = sidecar
         .function(tirs[main].decl)
         .expect("main cleanup artifact");
-    let plan = CleanupPlan::resolve(tir, flow, cleanup, pool)?;
+    let plan = CleanupPlan::resolve(flow, cleanup, pool)?;
     let value_name = pool.intern_str("value");
     let declarations: Vec<_> = tir
         .instructions
@@ -321,7 +321,8 @@ fn require_inner_loop_exit_cleanup(
         .drops
         .iter()
         .position(|drop| {
-            drop.target == outer_initializer && drop.position.anchor_inst() != Some(loop_inst)
+            drop.target == outer_initializer
+                && drop.position.anchor_inst() != Some(ValueId::from_tir(loop_inst))
         })
         .ok_or_else(|| "outer binding has no later cleanup".to_string())?;
     if outer_drop == inner_drop {
@@ -435,7 +436,9 @@ fn outer_cleanup_assertion_rejects_release_before_final_read() {
             .iter_mut()
             .find(|drop| drop.target == outer_initializer)
             .expect("outer release")
-            .position = DropPosition::BeforeStep { inst: final_read };
+            .position = DropPosition::BeforeStep {
+            inst: ValueId::from_tir(final_read),
+        };
         let error = require_inner_loop_exit_cleanup(&tirs, &flows, pool, &cleanup)
             .expect_err("predicate accepted a release before the final outer read");
         assert!(error.contains("after final outer read"), "{error}");
@@ -661,7 +664,7 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
         let cleanup = cleanup
             .function_mut(tirs[run].decl)
             .expect("run cleanup artifact");
-        let plan = CleanupPlan::resolve(tir, flow, cleanup, pool).expect("cleanup plan");
+        let plan = CleanupPlan::resolve(flow, cleanup, pool).expect("cleanup plan");
         let home = flow
             .steps
             .iter()
@@ -684,7 +687,7 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .find(|drop| matches!(drop.position, DropPosition::PreTerminator { .. }))
             .expect("branch exit drop");
         edge.binding = Some(flag);
-        let error = CleanupPlan::resolve(tir, flow, cleanup, pool)
+        let error = CleanupPlan::resolve(flow, cleanup, pool)
             .err()
             .expect("a drop may not point to a different binding");
         assert!(error.contains("does not belong"), "{error}");

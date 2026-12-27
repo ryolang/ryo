@@ -1144,7 +1144,7 @@ fn producer_arm_transfer_leaves_single_result_free() {
     assert!(
         sc.drops
             .iter()
-            .all(|fp| fp.position.anchor_inst() != Some(m)),
+            .all(|fp| fp.position.anchor_inst() != Some(ValueId::from_tir(m))),
         "no Free may be anchored on the match inst after the transfer; got {:?}",
         sc.drops
     );
@@ -1271,14 +1271,14 @@ fn main():
     let receiver = tir.call_view(call).args.at(0);
     let own = crate::ownership::cleanup_validation::take_test_ownership(tir.name)
         .expect("ownership recorded");
-    let owner = own.underlying_owner(receiver);
+    let owner = own.underlying_owner(ValueId::from_tir(receiver));
     assert_eq!(
         own.states.get(&owner),
         Some(&OwnerState::Valid),
         "the shared error must retain its original allocation"
     );
     let flow = build_flow(tir, pool);
-    let target = owner.tirref(&flow);
+    let target = owner.value(&flow);
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert!(
         sc.drops.iter().any(|drop| drop.target == target),

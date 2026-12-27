@@ -14,6 +14,7 @@
 //! and are processed later with the merged state, exactly where the old
 //! recursive statement walk resumed after an arm/loop body.
 
+use super::FlowRegions;
 use super::{
     BorrowedAction, HazardKind, Owner, OwnerState, Ownership, PromoCandidate, analyze_destructure,
     analyze_enum_lit, analyze_loop, analyze_match_switch, check_field_target_projected,
@@ -24,9 +25,10 @@ use super::{
 };
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{BindingId, ChildKind, ParamMode, Span, Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{BindingId, ParamMode, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 use std::collections::{HashMap, HashSet};
 
@@ -152,7 +154,7 @@ fn region_successors(flow: &Flow, b: BlockId) -> Vec<BlockId> {
 /// post-walk passes consume (last-use reads recorded during the walk,
 /// loop body regions, document-order ranks).
 pub(crate) struct Walk<'a> {
-    pub(crate) tir: &'a Tir,
+    pub(crate) regions: &'a FlowRegions<'a>,
     pub(crate) flow: &'a Flow,
     pub(crate) pool: &'a InternPool,
     pub(crate) dead_stores: &'a super::DeadStoreAnalysis,
@@ -174,25 +176,25 @@ pub(crate) struct Walk<'a> {
     /// The last instruction processed within the current region (steps
     /// and terminator payloads) — the Flow IR replacement for "the
     /// arm's last statement".
-    pub(crate) last_inst: Option<TirRef>,
+    pub(crate) last_inst: Option<ValueId>,
     /// Every block in first-visit (document) order.
     pub(crate) block_order: Vec<BlockId>,
     /// Per-loop body regions, for the post-walk loop-carried scan.
-    pub(crate) loop_regions: Vec<(TirRef, Vec<BlockId>)>,
+    pub(crate) loop_regions: Vec<(ValueId, Vec<BlockId>)>,
     /// Mutable needs-drop homes assigned in the active loop bodies.
     /// Their owner identity is the runtime home slot across iterations.
     pub(crate) active_loop_carried_homes: Vec<HashSet<PlaceId>>,
     pub(crate) loop_height_cap_override: Option<super::LoopHeightCapOverride>,
     /// Owner-keyed last-use reads, recorded at `Var` steps (replaces the
     /// old post-walk `collect_last_uses` scan).
-    pub(crate) last_use: HashMap<TirRef, TirRef>,
+    pub(crate) last_use: HashMap<ValueId, ValueId>,
     /// Binding name → latest read (same recording rules as `last_use`).
-    pub(crate) last_read_by_name: HashMap<StringId, TirRef>,
+    pub(crate) last_read_by_name: HashMap<StringId, ValueId>,
     /// Scratch for `collect_region`.
     pub(crate) region_scratch: Vec<bool>,
     /// The enclosing-statement inst per stepped instruction
     /// (promo-candidate anchors; replaces `Ownership::current_stmt`).
-    stmt_of: Vec<Option<TirRef>>,
+    stmt_of: Vec<Option<ValueId>>,
     /// Step insts that stand alone as a statement (not an operand of any
     /// stepped inst or terminator payload) — statement boundaries where
     /// dying projections drain.
@@ -201,13 +203,13 @@ pub(crate) struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     pub(crate) fn new(
-        tir: &'a Tir,
+        regions: &'a FlowRegions<'a>,
         flow: &'a Flow,
         pool: &'a InternPool,
         dead_stores: &'a super::DeadStoreAnalysis,
         loop_height_cap_override: Option<super::LoopHeightCapOverride>,
     ) -> Self {
-        let len = tir.instructions.len();
+        let len = regions.len();
         // Statement roots (drain gates) and `stmt_of` (promo anchors)
         // matter only when the body can create views or promotion
         // candidates: any view-typed step, or a borrowed `str`/`bytes`
@@ -215,13 +217,13 @@ impl<'a> Walk<'a> {
         // param's buffer is callee-owned). Bodies without either skip
         // the operand-marking precompute entirely (it walks every
         // operand edge — the old recursion's cost — for nothing).
-        let has_views = tir.params.iter().any(|p| {
+        let has_views = regions.params().iter().any(|p| {
             p.mode == ParamMode::Borrow
                 && matches!(pool.kind(p.ty), TypeKind::Str | TypeKind::Bytes)
         }) || flow
             .steps
             .iter()
-            .any(|step| pool.is_view(tir.inst(step.inst.source()).ty));
+            .any(|step| pool.is_view(regions.inst(step.inst).ty));
         let (is_root, stmt_of) = if has_views {
             // Statement roots: stepped insts that no stepped inst or
             // terminator payload consumes as an operand. Operand
@@ -231,24 +233,26 @@ impl<'a> Walk<'a> {
             let mut is_operand = vec![false; len];
             for b in flow.forward_order() {
                 for step in flow.block_steps(b) {
-                    tir.walk_operands(step.inst.source(), &mut |_p, child, kind| {
-                        if kind == ChildKind::Operand {
+                    regions
+                        .walk_child_operands(step.inst, &mut |child| {
                             is_operand[child.index()] = true;
-                        }
-                    });
+                            Ok(())
+                        })
+                        .expect("verified Flow operands");
                 }
                 if let Some(p) = flow.term_payload(b) {
-                    tir.walk_operands(p, &mut |_p, child, kind| {
-                        if kind == ChildKind::Operand {
+                    regions
+                        .walk_child_operands(p, &mut |child| {
                             is_operand[child.index()] = true;
-                        }
-                    });
+                            Ok(())
+                        })
+                        .expect("verified Flow operands");
                 }
             }
             let mut is_root = vec![false; len];
             for b in flow.forward_order() {
                 for step in flow.block_steps(b) {
-                    is_root[step.inst.source().index()] = !is_operand[step.inst.source().index()];
+                    is_root[step.inst.index()] = !is_operand[step.inst.index()];
                 }
             }
             let mut stmt_of = vec![None; len];
@@ -258,7 +262,7 @@ impl<'a> Walk<'a> {
             (vec![false; len], vec![None; len])
         };
         Walk {
-            tir,
+            regions,
             flow,
             pool,
             dead_stores,
@@ -285,20 +289,20 @@ impl<'a> Walk<'a> {
 /// operand steps (conditions, scrutinees, bounds, return operands,
 /// diverging-call args) — the first root/payload reachable through the
 /// continuation chain.
-fn compute_stmt_of(flow: &Flow, is_root: &[bool], stmt_of: &mut [Option<TirRef>]) {
+fn compute_stmt_of(flow: &Flow, is_root: &[bool], stmt_of: &mut [Option<ValueId>]) {
     for b in flow.forward_order() {
         let steps = flow.block_steps(b);
-        let mut next_root: Option<TirRef> = None;
-        let mut resolved: Vec<Option<TirRef>> = vec![None; steps.len()];
+        let mut next_root: Option<ValueId> = None;
+        let mut resolved: Vec<Option<ValueId>> = vec![None; steps.len()];
         for i in (0..steps.len()).rev() {
             resolved[i] = next_root;
-            if is_root[steps[i].inst.source().index()] {
-                next_root = Some(steps[i].inst.source());
+            if is_root[steps[i].inst.index()] {
+                next_root = Some(steps[i].inst);
             }
         }
         let tail = trailing_stmt(flow, is_root, b);
         for (i, step) in steps.iter().enumerate() {
-            stmt_of[step.inst.source().index()] = resolved[i].or(tail);
+            stmt_of[step.inst.index()] = resolved[i].or(tail);
         }
     }
 }
@@ -309,14 +313,14 @@ fn compute_stmt_of(flow: &Flow, is_root: &[bool], stmt_of: &mut [Option<TirRef>]
 /// root/payload found by following the continuation chain (a
 /// `BoolAnd`/`BoolOr` lhs resolves to the statement boundary in the
 /// join block).
-fn trailing_stmt(flow: &Flow, is_root: &[bool], b: BlockId) -> Option<TirRef> {
+fn trailing_stmt(flow: &Flow, is_root: &[bool], b: BlockId) -> Option<ValueId> {
     match *flow.term(b) {
         Terminator::WhileTest { loop_inst, .. } | Terminator::ForTest { loop_inst, .. } => {
-            Some(loop_inst.source())
+            Some(loop_inst)
         }
         Terminator::Backedge { to, .. } => match *flow.term(to) {
             Terminator::WhileTest { loop_inst, .. } | Terminator::ForTest { loop_inst, .. } => {
-                Some(loop_inst.source())
+                Some(loop_inst)
             }
             _ => None,
         },
@@ -337,8 +341,8 @@ fn trailing_stmt(flow: &Flow, is_root: &[bool], b: BlockId) -> Option<TirRef> {
                     return Some(p);
                 }
                 for step in flow.block_steps(c) {
-                    if is_root[step.inst.source().index()] {
-                        return Some(step.inst.source());
+                    if is_root[step.inst.index()] {
+                        return Some(step.inst);
                     }
                 }
                 stack.extend(region_successors(flow, c));
@@ -359,12 +363,12 @@ impl<'a> Walk<'a> {
     /// before children, dead code at its source position). Order-aware
     /// recordings compare with this instead of visit order: dead
     /// continuation blocks are walked late but emitted in place.
-    pub(crate) fn order(&self, r: TirRef) -> u32 {
+    pub(crate) fn order(&self, r: ValueId) -> u32 {
         self.flow.order_of(r).unwrap_or(0)
     }
 
     /// The `StepFacts` of the step that evaluates `inst`.
-    pub(crate) fn step_facts(&self, inst: TirRef) -> ryo_core::flow::StepFacts {
+    pub(crate) fn step_facts(&self, inst: ValueId) -> ryo_core::flow::StepFacts {
         self.flow.step_of(inst).expect("stepped inst").facts
     }
 
@@ -505,7 +509,7 @@ impl<'a> Walk<'a> {
                 None => [Some(then_), Some(else_)],
             },
             Terminator::Switch { match_inst, .. } => [
-                analyze_match_switch(self, own, sink, sidecar, b, match_inst.source(), epoch)?,
+                analyze_match_switch(self, own, sink, sidecar, b, match_inst, epoch)?,
                 None,
             ],
             Terminator::While { .. } | Terminator::For { .. } => {
@@ -518,7 +522,7 @@ impl<'a> Walk<'a> {
                 // epilogue snapshot.
                 if let Some(payload) = self.flow.term_payload(b) {
                     self.analyze_return(own, sink, payload);
-                    record_return_epilogue(self.tir, self.flow, own, payload);
+                    record_return_epilogue(self.regions, self.flow, own, payload);
                 }
                 [None, None]
             }
@@ -529,7 +533,7 @@ impl<'a> Walk<'a> {
                 // epilogue own that path, exactly as when the old walk
                 // saw no explicit return statement.
                 if let Some(payload) = self.flow.term_payload(b) {
-                    record_return_epilogue(self.tir, self.flow, own, payload);
+                    record_return_epilogue(self.regions, self.flow, own, payload);
                 }
                 [None, None]
             }
@@ -570,8 +574,8 @@ impl<'a> Walk<'a> {
         step: Step,
         dead: bool,
     ) {
-        let r = step.inst.source();
-        let inst = *self.tir.inst(r);
+        let r = step.inst;
+        let inst = *self.regions.inst(r);
         match inst.tag {
             TirTag::VarDecl => self.analyze_var_decl(own, sink, sidecar, r, dead),
             TirTag::Assign => self.analyze_assign(own, sink, sidecar, r),
@@ -580,9 +584,9 @@ impl<'a> Walk<'a> {
                 // today; enforce the invariant so a future sema
                 // relaxation trips a debug build. The RHS reads were
                 // recorded by the RHS operand steps.
-                let view = self.tir.compound_assign_view(r);
+                let view = self.regions.compound_assign_view(r);
                 debug_assert!(
-                    !needs_tracking(self.tir.inst(view.value).ty, self.pool),
+                    !needs_tracking(self.regions.inst(view.value).ty, self.pool),
                     "compound-assign on Move-typed value reached ownership pass; \
                      sema should have rejected",
                 );
@@ -596,8 +600,15 @@ impl<'a> Walk<'a> {
                 self.seed_temp(own, r);
                 if let TirData::BinOp { lhs, rhs } = inst.data {
                     for op in [lhs, rhs] {
-                        if needs_tracking(self.tir.inst(op).ty, self.pool) {
-                            check_use_moved(self.tir, self.pool, own, sink, op, self.tir.span(op));
+                        if needs_tracking(self.regions.inst(op).ty, self.pool) {
+                            check_use_moved(
+                                self.regions,
+                                self.pool,
+                                own,
+                                sink,
+                                op,
+                                self.regions.span(op),
+                            );
                         }
                     }
                 }
@@ -605,36 +616,36 @@ impl<'a> Walk<'a> {
             TirTag::DebugRepr | TirTag::ErrorMessage => {
                 self.seed_temp(own, r);
                 if let TirData::UnOp(operand) = inst.data
-                    && needs_tracking(self.tir.inst(operand).ty, self.pool)
+                    && needs_tracking(self.regions.inst(operand).ty, self.pool)
                 {
                     check_use_moved(
-                        self.tir,
+                        self.regions,
                         self.pool,
                         own,
                         sink,
                         operand,
-                        self.tir.span(operand),
+                        self.regions.span(operand),
                     );
                 }
             }
             TirTag::StructLit => {
                 self.seed_temp(own, r);
-                consume_struct_lit_fields(self.tir, self.flow, self.pool, own, sink, r);
+                consume_struct_lit_fields(self.regions, self.flow, self.pool, own, sink, r);
             }
             TirTag::EnumLit => analyze_enum_lit(self, own, sink, r),
             TirTag::ErrorUnionCoerce => {
                 self.seed_temp(own, r);
                 if let TirData::UnOp(operand) = inst.data
-                    && needs_tracking(self.tir.inst(operand).ty, self.pool)
+                    && needs_tracking(self.regions.inst(operand).ty, self.pool)
                 {
                     let borrow_arg = self.borrow_only_union_coercion(r, operand);
-                    let span = self.tir.span(operand);
+                    let span = self.regions.span(operand);
                     if borrow_arg {
-                        check_use_moved(self.tir, self.pool, own, sink, operand, span);
+                        check_use_moved(self.regions, self.pool, own, sink, operand, span);
                     } else {
-                        let consumed_name = consumed_binding_name(self.tir, operand);
+                        let consumed_name = consumed_binding_name(self.regions, operand);
                         check_source_projected(
-                            self.tir,
+                            self.regions,
                             self.flow,
                             self.pool,
                             own,
@@ -645,7 +656,7 @@ impl<'a> Walk<'a> {
                             consumed_name,
                         );
                         consume_for_assignment(
-                            self.tir,
+                            self.regions,
                             self.pool,
                             own,
                             sink,
@@ -660,13 +671,13 @@ impl<'a> Walk<'a> {
             TirTag::Call => self.analyze_call(own, sink, r),
             TirTag::Var => self.analyze_var_read(own, r, dead),
             TirTag::Slice => {
-                check_operands_moved(self.tir, self.pool, own, sink, r);
+                check_operands_moved(self.regions, self.pool, own, sink, r);
                 if let TirData::Slice { base, .. } = inst.data {
                     self.record_promo_candidate(own, r, base);
                 }
             }
             TirTag::ToView => {
-                check_operands_moved(self.tir, self.pool, own, sink, r);
+                check_operands_moved(self.regions, self.pool, own, sink, r);
                 if let TirData::UnOp(operand) = inst.data {
                     self.record_promo_candidate(own, r, operand);
                 }
@@ -689,7 +700,7 @@ impl<'a> Walk<'a> {
                     inst.tag
                 )
             }
-            _ => check_operands_moved(self.tir, self.pool, own, sink, r),
+            _ => check_operands_moved(self.regions, self.pool, own, sink, r),
         }
         self.last_inst = Some(r);
         if self.is_root[r.index()] {
@@ -700,8 +711,8 @@ impl<'a> Walk<'a> {
     /// Fresh owned producer (concat result, call result, literal, …):
     /// enters the lattice as `Valid`; the temp's Flow place is its
     /// owner identity.
-    fn seed_temp(&mut self, own: &mut Ownership, r: TirRef) {
-        if needs_tracking(self.tir.inst(r).ty, self.pool) {
+    fn seed_temp(&mut self, own: &mut Ownership, r: ValueId) {
+        if needs_tracking(self.regions.inst(r).ty, self.pool) {
             let owner = own.owner_of_inst(r);
             own.states.insert(owner, OwnerState::Valid);
             own.temp_owners.insert(owner);
@@ -717,20 +728,20 @@ impl<'a> Walk<'a> {
         own: &mut Ownership,
         sink: &mut DiagSink,
         _sidecar: &mut FunctionSidecar,
-        r: TirRef,
+        r: ValueId,
         dead: bool,
     ) {
-        let view = self.tir.var_decl_view(r);
+        let view = self.regions.var_decl_view(r);
         let init = view.initializer;
-        let init_ty = self.tir.inst(init).ty;
+        let init_ty = self.regions.inst(init).ty;
         // The declaration's write fact names the binding's home place.
         let home = self.step_facts(r).write.expect("VarDecl writes").place;
         if needs_tracking(init_ty, self.pool) {
-            let span = self.tir.span(r);
-            let consumed_name = consumed_binding_name(self.tir, init);
+            let span = self.regions.span(r);
+            let consumed_name = consumed_binding_name(self.regions, init);
             // P2 freeze (final spec §3.2): the consume moves the owner.
             check_source_projected(
-                self.tir,
+                self.regions,
                 self.flow,
                 self.pool,
                 own,
@@ -740,7 +751,16 @@ impl<'a> Walk<'a> {
                 "move",
                 consumed_name,
             );
-            consume_for_assignment(self.tir, self.pool, own, sink, init, span, consumed_name, r);
+            consume_for_assignment(
+                self.regions,
+                self.pool,
+                own,
+                sink,
+                init,
+                span,
+                consumed_name,
+                r,
+            );
             rebind_to_init(own, home, init);
         } else if self.pool.is_view(init_ty) {
             // P3 (final spec §3.2): binding a slice registers a
@@ -749,7 +769,7 @@ impl<'a> Walk<'a> {
             // than projecting again — the read fact resolves the alias.
             let view_owner = own.underlying_owner(init);
             own.current_owner.insert(home, view_owner);
-            register_projection(own, self.tir, self.flow, self.pool, init, view_owner);
+            register_projection(own, self.regions, self.flow, self.pool, init, view_owner);
         } else {
             own.current_owner.insert(home, Owner(home));
         }
@@ -778,9 +798,9 @@ impl<'a> Walk<'a> {
         own: &mut Ownership,
         sink: &mut DiagSink,
         sidecar: &mut FunctionSidecar,
-        r: TirRef,
+        r: ValueId,
     ) {
-        let view = self.tir.assign_view(r);
+        let view = self.regions.assign_view(r);
         // Stamp the Assign with the lexical binding its name resolved to
         // BEFORE any early return: the free-scheduling passes group
         // reassignments by this identity so a same-named shadow's
@@ -790,11 +810,11 @@ impl<'a> Walk<'a> {
         // declaring inst (a `Local`'s VarDecl, a param's virtual ref).
         let home = self.step_facts(r).write.expect("Assign writes").place;
         sidecar.assign_binding[r.index()] = match self.flow.place(home) {
-            ryo_core::flow::Place::Local { decl, .. } => Some(decl.source()),
-            ryo_core::flow::Place::Param { index, .. } => Some(TirRef::param(*index as usize)),
+            ryo_core::flow::Place::Local { decl, .. } => Some(*decl),
+            ryo_core::flow::Place::Param { index, .. } => Some(ValueId::param(*index as usize)),
             _ => None,
         };
-        let value_ty = self.tir.inst(view.value).ty;
+        let value_ty = self.regions.inst(view.value).ty;
         if needs_tracking(value_ty, self.pool) {
             // Capture the old owner before consume_for_assignment /
             // rebind overwrite current_owner[name]. Only emit the Free
@@ -828,30 +848,30 @@ impl<'a> Walk<'a> {
                     // P2 freeze (final spec §3.2): reassignment mutates
                     // the owner — illegal while a slice of it is live.
                     check_source_projected(
-                        self.tir,
+                        self.regions,
                         self.flow,
                         self.pool,
                         own,
                         sink,
                         old_owner,
-                        self.tir.span(r),
+                        self.regions.span(r),
                         "mutate",
-                        Some(self.tir.binding_name(view.id)),
+                        Some(self.regions.binding_name(view.id)),
                     );
                     // `tirref` (not `inst_tirref`): an inout param's old
                     // owner is a `Param`, resolved here to its virtual
                     // ref — codegen caches that ref's repr at the
                     // prologue.
-                    sidecar.free_on_reassign[r.index()] = Some(old_owner.tirref(self.flow));
+                    sidecar.free_on_reassign[r.index()] = Some(old_owner.value(self.flow));
                     // Consuming concat: `s = s + suffix` where the lhs
                     // Var resolves to the dying owner and the rhs is a
                     // different owner.
                     let old_valid = matches!(own.states.get(&old_owner), Some(OwnerState::Valid));
-                    let value_inst = self.tir.inst(view.value);
+                    let value_inst = self.regions.inst(view.value);
                     if old_valid
                         && matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
                         && let TirData::BinOp { lhs, rhs } = value_inst.data
-                        && matches!(self.tir.inst(lhs).data, TirData::Var(_))
+                        && matches!(self.regions.inst(lhs).data, TirData::Var(_))
                         && own.underlying_owner(lhs) == old_owner
                         && own.underlying_owner(rhs) != old_owner
                     {
@@ -862,11 +882,11 @@ impl<'a> Walk<'a> {
                     own.owner_hazards.push((old_owner, r, HazardKind::Mutate));
                 }
             }
-            let span = self.tir.span(r);
-            let consumed_name = consumed_binding_name(self.tir, view.value);
+            let span = self.regions.span(r);
+            let consumed_name = consumed_binding_name(self.regions, view.value);
             // P2 freeze (final spec §3.2): the consume moves the owner.
             check_source_projected(
-                self.tir,
+                self.regions,
                 self.flow,
                 self.pool,
                 own,
@@ -877,7 +897,7 @@ impl<'a> Walk<'a> {
                 consumed_name,
             );
             consume_for_assignment(
-                self.tir,
+                self.regions,
                 self.pool,
                 own,
                 sink,
@@ -902,7 +922,14 @@ impl<'a> Walk<'a> {
             // binding still aliases the old view.
             let old_owner = own.current_owner.get(&home).copied();
             let view_owner = own.underlying_owner(view.value);
-            register_projection(own, self.tir, self.flow, self.pool, view.value, view_owner);
+            register_projection(
+                own,
+                self.regions,
+                self.flow,
+                self.pool,
+                view.value,
+                view_owner,
+            );
             own.current_owner.insert(home, view_owner);
             if let Some(old) = old_owner
                 && old != view_owner
@@ -925,29 +952,29 @@ impl<'a> Walk<'a> {
         own: &mut Ownership,
         sink: &mut DiagSink,
         sidecar: &mut FunctionSidecar,
-        r: TirRef,
+        r: ValueId,
         compound: bool,
     ) {
-        let inst = *self.tir.inst(r);
+        let inst = *self.regions.inst(r);
         let (target, value) = if compound {
-            let v = self.tir.compound_field_assign_view(r);
+            let v = self.regions.compound_field_assign_view(r);
             (v.target, v.value)
         } else {
-            let v = self.tir.field_assign_view(r);
+            let v = self.regions.field_assign_view(r);
             (v.target, v.value)
         };
         if needs_tracking(inst.ty, self.pool) {
             sidecar.field_free_on_reassign[r.index()] = Some(target);
             if !compound {
-                let span = self.tir.span(r);
+                let span = self.regions.span(r);
                 // P2 freeze on the TARGET side: the reassign frees the
                 // old buffer of the assigned field only, so the check
                 // matches the target's field path against each live
                 // projection's.
-                if let Some(root) = struct_root(own, self.tir, target) {
-                    let target_path = field_path_of(self.tir, target).unwrap_or_default();
+                if let Some(root) = struct_root(own, self.regions, target) {
+                    let target_path = field_path_of(self.regions, target).unwrap_or_default();
                     check_field_target_projected(
-                        self.tir,
+                        self.regions,
                         self.flow,
                         self.pool,
                         own,
@@ -955,13 +982,13 @@ impl<'a> Walk<'a> {
                         root,
                         &target_path,
                         span,
-                        struct_base_name(self.tir, target),
+                        struct_base_name(self.regions, target),
                     );
                 }
-                let consumed_name = consumed_binding_name(self.tir, value);
+                let consumed_name = consumed_binding_name(self.regions, value);
                 // P2 freeze (final spec §3.2): the consume moves the owner.
                 check_source_projected(
-                    self.tir,
+                    self.regions,
                     self.flow,
                     self.pool,
                     own,
@@ -972,7 +999,7 @@ impl<'a> Walk<'a> {
                     consumed_name,
                 );
                 consume_for_assignment(
-                    self.tir,
+                    self.regions,
                     self.pool,
                     own,
                     sink,
@@ -988,19 +1015,19 @@ impl<'a> Walk<'a> {
     /// Move-typed `Return` is a consumer: the returned value flows out
     /// of the function and the caller takes ownership. The operand
     /// steps already ran; E1 rejects returning views, then the consume.
-    fn analyze_return(&mut self, own: &mut Ownership, sink: &mut DiagSink, r: TirRef) {
-        let inst = *self.tir.inst(r);
+    fn analyze_return(&mut self, own: &mut Ownership, sink: &mut DiagSink, r: ValueId) {
+        let inst = *self.regions.inst(r);
         let operand = match inst.data {
             TirData::UnOp(o) => o,
             _ => unreachable!("Return must carry TirData::UnOp"),
         };
-        let ty = self.tir.inst(operand).ty;
+        let ty = self.regions.inst(operand).ty;
         if self.pool.is_view(ty) {
             // E1 (final spec §3.3): slices cannot be returned from
             // functions. Backstop to sema's signature-level rejection.
             sink.emit(
                 Diag::error(
-                    self.tir.span(r),
+                    self.regions.span(r),
                     DiagCode::ViewEscape,
                     "cannot return a slice from a function",
                 )
@@ -1011,11 +1038,11 @@ impl<'a> Walk<'a> {
         if !needs_tracking(ty, self.pool) {
             return;
         }
-        let span = self.tir.span(r);
-        let consumed_name = consumed_binding_name(self.tir, operand);
+        let span = self.regions.span(r);
+        let consumed_name = consumed_binding_name(self.regions, operand);
         // P2 freeze (final spec §3.2): returning moves the value out.
         check_source_projected(
-            self.tir,
+            self.regions,
             self.flow,
             self.pool,
             own,
@@ -1026,7 +1053,7 @@ impl<'a> Walk<'a> {
             consumed_name,
         );
         consume_underlying(
-            self.tir,
+            self.regions,
             self.pool,
             own,
             sink,
@@ -1042,15 +1069,15 @@ impl<'a> Walk<'a> {
     /// inout partition (Rule 7, E0031/E0032, E4 view borrows), then
     /// commit the moves. Arg operand steps already ran (phase 1 of the
     /// old walk is inherent in the block iteration).
-    fn analyze_call(&mut self, own: &mut Ownership, sink: &mut DiagSink, r: TirRef) {
-        let inst = *self.tir.inst(r);
+    fn analyze_call(&mut self, own: &mut Ownership, sink: &mut DiagSink, r: ValueId) {
+        let inst = *self.regions.inst(r);
         // A str-returning call (e.g. `int_to_str`) is a producer.
         if needs_tracking(inst.ty, self.pool) {
             let owner = own.owner_of_inst(r);
             own.states.insert(owner, OwnerState::Valid);
             own.temp_owners.insert(owner);
         }
-        let view = self.tir.call_view(r);
+        let view = self.regions.call_view(r);
 
         // Phase 2 — use-safety check + borrow/move/inout partition.
         let mut borrowed: Vec<Owner> = Vec::new();
@@ -1063,7 +1090,7 @@ impl<'a> Walk<'a> {
         let mut inout_uses: Vec<(Owner, Span)> = Vec::new();
         for (i, arg) in view.args.iter().enumerate() {
             if is_borrowed_scalar_param(view.name, self.pool, i)
-                && matches!(self.tir.inst(arg).tag, TirTag::StrConst)
+                && matches!(self.regions.inst(arg).tag, TirTag::StrConst)
             {
                 // Undo the lattice seeding from the StrConst step: the
                 // borrowed-scalar ABI never owns its argument.
@@ -1072,29 +1099,36 @@ impl<'a> Walk<'a> {
                 own.states.remove(&arg_owner);
             }
             let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
-            let arg_ty = self.tir.inst(arg).ty;
+            let arg_ty = self.regions.inst(arg).ty;
             if mode == ParamMode::Inout {
                 // Rule 7 (M8.3): resolve an aliasing identity even for
                 // Copy scalars, which never enter the lattice — the
                 // arg's read fact names the binding home place.
                 let owner = own.underlying_owner(arg);
-                check_use_moved(self.tir, self.pool, own, sink, arg, self.tir.span(arg));
+                check_use_moved(
+                    self.regions,
+                    self.pool,
+                    own,
+                    sink,
+                    arg,
+                    self.regions.span(arg),
+                );
                 if needs_tracking(arg_ty, self.pool) {
                     // P2 freeze (final spec §3.2): `inout` passing
                     // mutates the owner.
                     check_source_projected(
-                        self.tir,
+                        self.regions,
                         self.flow,
                         self.pool,
                         own,
                         sink,
                         owner,
-                        self.tir.span(arg),
+                        self.regions.span(arg),
                         "mutate",
-                        consumed_binding_name(self.tir, arg),
+                        consumed_binding_name(self.regions, arg),
                     );
                 }
-                inout_uses.push((owner, self.tir.span(arg)));
+                inout_uses.push((owner, self.regions.span(arg)));
                 // W0003 case-B support: an `inout` pass mutates the
                 // owner — a defensive-copy hazard on it.
                 own.owner_hazards.push((owner, r, HazardKind::InoutPass));
@@ -1106,7 +1140,9 @@ impl<'a> Walk<'a> {
                     // duration (E4). `projection_root` looks through
                     // ToView conversions (the implicit str → strview
                     // coercion) to the underlying owner.
-                    if let Some(root) = projection_root(own, self.tir, self.flow, self.pool, arg) {
+                    if let Some(root) =
+                        projection_root(own, self.regions, self.flow, self.pool, arg)
+                    {
                         push_unique(&mut view_borrowed, root);
                     }
                 } else if mode == ParamMode::Borrow {
@@ -1119,7 +1155,7 @@ impl<'a> Walk<'a> {
                     // call starts.
                     let mut stack = vec![arg];
                     while let Some(cur) = stack.pop() {
-                        let inst = self.tir.inst(cur);
+                        let inst = self.regions.inst(cur);
                         match inst.tag {
                             // The read fact names the binding home
                             // place (FieldAccess steps carry the
@@ -1130,15 +1166,21 @@ impl<'a> Walk<'a> {
                             TirTag::Call => continue,
                             _ => {}
                         }
-                        self.tir
-                            .walk_operands(cur, &mut |_, child, _| stack.push(child));
+                        self.regions
+                            .walk_child_operands(cur, &mut |child| {
+                                stack.push(child);
+                                Ok(())
+                            })
+                            .expect("verified Flow operands");
                     }
                 }
                 continue;
             }
             // M9: a needs-drop field read in a borrow-mode argument
             // borrows the ROOT struct owner for the call's duration.
-            if mode == ParamMode::Borrow && matches!(self.tir.inst(arg).tag, TirTag::FieldAccess) {
+            if mode == ParamMode::Borrow
+                && matches!(self.regions.inst(arg).tag, TirTag::FieldAccess)
+            {
                 push_unique(&mut borrowed, own.underlying_owner(arg));
                 continue;
             }
@@ -1146,14 +1188,14 @@ impl<'a> Walk<'a> {
             // borrow-mode arg READS the view's buffer at call time —
             // the view's ROOT owner is immutably borrowed for the outer
             // call's duration (E4).
-            if mode == ParamMode::Borrow && self.tir.inst(arg).tag == TirTag::Call {
-                let inner = self.tir.call_view(arg);
+            if mode == ParamMode::Borrow && self.regions.inst(arg).tag == TirTag::Call {
+                let inner = self.regions.call_view(arg);
                 let vb_params = view_borrow_params(inner.name, self.pool);
                 if !vb_params.is_empty() {
                     for &idx in vb_params {
                         if let Some(varg) = inner.args.get(idx)
                             && let Some(root) =
-                                projection_root(own, self.tir, self.flow, self.pool, varg)
+                                projection_root(own, self.regions, self.flow, self.pool, varg)
                         {
                             push_unique(&mut view_borrowed, root);
                         }
@@ -1165,7 +1207,14 @@ impl<'a> Walk<'a> {
             // borrows the view's ROOT owner for the call's duration.
             let owner = self.call_arg_owner(own, mode, arg);
             if mode == ParamMode::Borrow {
-                check_use_moved(self.tir, self.pool, own, sink, arg, self.tir.span(arg));
+                check_use_moved(
+                    self.regions,
+                    self.pool,
+                    own,
+                    sink,
+                    arg,
+                    self.regions.span(arg),
+                );
                 push_unique(&mut borrowed, owner);
             } else {
                 push_unique(&mut moved, owner);
@@ -1189,18 +1238,18 @@ impl<'a> Walk<'a> {
         // binding's CURRENT `FatLocals`).
     }
 
-    fn borrow_only_union_coercion(&self, r: TirRef, operand: TirRef) -> bool {
+    fn borrow_only_union_coercion(&self, r: ValueId, operand: ValueId) -> bool {
         if !self
             .pool
-            .compatible(self.tir.inst(r).ty, self.tir.inst(operand).ty)
+            .compatible(self.regions.inst(r).ty, self.regions.inst(operand).ty)
         {
             return false;
         }
         self.flow.parent_of(r).is_some_and(|parent| {
-            if self.tir.inst(parent).tag != TirTag::Call {
+            if self.regions.inst(parent).tag != TirTag::Call {
                 return false;
             }
-            let call = self.tir.call_view(parent);
+            let call = self.regions.call_view(parent);
             call.callee.is_some()
                 && call.args.iter().enumerate().any(|(index, arg)| {
                     arg == r && call.modes.get(index) == Some(ParamMode::Borrow)
@@ -1212,12 +1261,14 @@ impl<'a> Walk<'a> {
     /// checks. For a borrow-mode `ViewAsOwner` re-borrow, this is the
     /// projection's root owner when one exists. A borrow-mode union coercion
     /// uses its source operand's owner. Other arguments use their underlying owner.
-    fn call_arg_owner(&self, own: &Ownership, mode: ParamMode, arg: TirRef) -> Owner {
-        if mode == ParamMode::Borrow && self.tir.inst(arg).tag == TirTag::ViewAsOwner {
-            projection_root(own, self.tir, self.flow, self.pool, arg)
+    fn call_arg_owner(&self, own: &Ownership, mode: ParamMode, arg: ValueId) -> Owner {
+        if mode == ParamMode::Borrow && self.regions.inst(arg).tag == TirTag::ViewAsOwner {
+            projection_root(own, self.regions, self.flow, self.pool, arg)
                 .unwrap_or_else(|| own.underlying_owner(arg))
-        } else if mode == ParamMode::Borrow && self.tir.inst(arg).tag == TirTag::ErrorUnionCoerce {
-            let TirData::UnOp(operand) = self.tir.inst(arg).data else {
+        } else if mode == ParamMode::Borrow
+            && self.regions.inst(arg).tag == TirTag::ErrorUnionCoerce
+        {
+            let TirData::UnOp(operand) = self.regions.inst(arg).data else {
                 unreachable!("ErrorUnionCoerce must carry an operand")
             };
             if self.borrow_only_union_coercion(arg, operand) {
@@ -1235,8 +1286,8 @@ impl<'a> Walk<'a> {
         &self,
         own: &Ownership,
         sink: &mut DiagSink,
-        r: TirRef,
-        view: &ryo_core::tir::CallView<'_>,
+        r: ValueId,
+        view: &ryo_core::tir::CallView<'_, ValueId>,
         borrowed: &[Owner],
         moved: &[Owner],
         view_borrowed: &[Owner],
@@ -1248,7 +1299,8 @@ impl<'a> Walk<'a> {
             if inout_uses[..pos].iter().any(|(o, _)| o == owner) {
                 continue;
             }
-            let name = rule7_owner_name(own, self.tir, self.flow, self.pool, &view.args, *owner);
+            let name =
+                rule7_owner_name(own, self.regions, self.flow, self.pool, &view.args, *owner);
             // (1) The same owner is mutably borrowed more than once —
             // two notes at DISTINCT arg spans.
             let occurrences: Vec<Span> = inout_uses
@@ -1258,7 +1310,7 @@ impl<'a> Walk<'a> {
                 .collect();
             if occurrences.len() > 1 {
                 let mut diag = Diag::error(
-                    self.tir.span(r),
+                    self.regions.span(r),
                     DiagCode::MutableAliasingViolation,
                     format!(
                         "cannot borrow {} as mutable more than once in the same call",
@@ -1275,7 +1327,7 @@ impl<'a> Walk<'a> {
             if borrowed.contains(owner) || view_borrowed.contains(owner) {
                 sink.emit(
                     Diag::error(
-                        self.tir.span(r),
+                        self.regions.span(r),
                         DiagCode::MutableAliasingViolation,
                         format!(
                             "cannot borrow {} as immutable while it is mutably borrowed in the same call",
@@ -1289,7 +1341,7 @@ impl<'a> Walk<'a> {
             if moved.contains(owner) {
                 sink.emit(
                     Diag::error(
-                        self.tir.span(r),
+                        self.regions.span(r),
                         DiagCode::MutableAliasingViolation,
                         format!(
                             "cannot move {} while it is mutably borrowed in the same call",
@@ -1307,7 +1359,7 @@ impl<'a> Walk<'a> {
             let mut borrow_span = None;
             let mut move_span = None;
             for (i, arg) in view.args.iter().enumerate() {
-                if !needs_tracking(self.tir.inst(arg).ty, self.pool) {
+                if !needs_tracking(self.regions.inst(arg).ty, self.pool) {
                     continue;
                 }
                 let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
@@ -1321,14 +1373,14 @@ impl<'a> Walk<'a> {
                 let arg_owner = self.call_arg_owner(own, mode, arg);
                 if arg_owner == *owner {
                     match mode {
-                        ParamMode::Borrow => borrow_span = Some(self.tir.span(arg)),
-                        ParamMode::Move => move_span = Some(self.tir.span(arg)),
+                        ParamMode::Borrow => borrow_span = Some(self.regions.span(arg)),
+                        ParamMode::Move => move_span = Some(self.regions.span(arg)),
                         ParamMode::Inout => {}
                     }
                 }
             }
             let mut diag = Diag::error(
-                self.tir.span(r),
+                self.regions.span(r),
                 DiagCode::MoveWhileBorrowedInCall,
                 format!("cannot move {} while it is borrowed in the same call", name),
             );
@@ -1362,15 +1414,15 @@ impl<'a> Walk<'a> {
             }
             let name = owner_name_for_diag(owner, self.flow, self.pool);
             let mut diag = Diag::error(
-                self.tir.span(r),
+                self.regions.span(r),
                 DiagCode::SourceProjected,
                 format!("cannot move {name} while a slice of it is live"),
             );
             for arg in &view.args {
-                if self.pool.is_view(self.tir.inst(arg).ty)
-                    && projection_root(own, self.tir, self.flow, self.pool, arg) == Some(owner)
+                if self.pool.is_view(self.regions.inst(arg).ty)
+                    && projection_root(own, self.regions, self.flow, self.pool, arg) == Some(owner)
                 {
-                    diag = diag.with_note(Some(self.tir.span(arg)), "slice passed here");
+                    diag = diag.with_note(Some(self.regions.span(arg)), "slice passed here");
                     break;
                 }
             }
@@ -1382,21 +1434,21 @@ impl<'a> Walk<'a> {
         &self,
         own: &mut Ownership,
         sink: &mut DiagSink,
-        r: TirRef,
-        view: &ryo_core::tir::CallView<'_>,
+        r: ValueId,
+        view: &ryo_core::tir::CallView<'_, ValueId>,
         view_borrowed: &[Owner],
     ) {
         // Phase 3 — commit the moves.
         for (i, arg) in view.args.iter().enumerate() {
             let mode = view.modes.get(i).unwrap_or(ParamMode::Borrow);
-            let arg_ty = self.tir.inst(arg).ty;
+            let arg_ty = self.regions.inst(arg).ty;
             // E2 (final spec §3.3): slices cannot be passed to `move`
             // parameters. Backstop — sema rejects `move` on view-typed
             // parameters already.
             if mode == ParamMode::Move && self.pool.is_view(arg_ty) {
                 sink.emit(
                     Diag::error(
-                        self.tir.span(r),
+                        self.regions.span(r),
                         DiagCode::ViewEscape,
                         "cannot pass a slice to a `move` parameter",
                     )
@@ -1410,25 +1462,25 @@ impl<'a> Walk<'a> {
                 // partition above already reported this owner.
                 if !view_borrowed.contains(&owner) {
                     check_source_projected(
-                        self.tir,
+                        self.regions,
                         self.flow,
                         self.pool,
                         own,
                         sink,
                         owner,
-                        self.tir.span(r),
+                        self.regions.span(r),
                         "move",
-                        consumed_binding_name(self.tir, arg),
+                        consumed_binding_name(self.regions, arg),
                     );
                 }
-                let consumed_name = consumed_binding_name(self.tir, arg);
+                let consumed_name = consumed_binding_name(self.regions, arg);
                 consume_for_assignment(
-                    self.tir,
+                    self.regions,
                     self.pool,
                     own,
                     sink,
                     arg,
-                    self.tir.span(r),
+                    self.regions.span(r),
                     consumed_name,
                     r,
                 );
@@ -1441,10 +1493,10 @@ impl<'a> Walk<'a> {
     /// post-walk last-use passes (replacing `collect_last_uses`), and a
     /// view read at its projection's last use queues the projection's
     /// death.
-    fn analyze_var_read(&mut self, own: &mut Ownership, r: TirRef, dead: bool) {
-        let inst = *self.tir.inst(r);
+    fn analyze_var_read(&mut self, own: &mut Ownership, r: ValueId, dead: bool) {
+        let inst = *self.regions.inst(r);
         let name = match inst.data {
-            TirData::Var(n) => self.tir.binding_name(n),
+            TirData::Var(n) => self.regions.binding_name(n),
             _ => unreachable!("Var must carry TirData::Var"),
         };
         // Error-shaped TIR can leave a `Var` unresolved (no read
@@ -1467,7 +1519,7 @@ impl<'a> Walk<'a> {
             // A view-typed PARAM read owns no projection here (its
             // buffer belongs to the caller) — the dense view tables
             // are inst-indexed, so param owners skip the death check.
-            if let Some(vi) = owner.inst_tirref(self.flow)
+            if let Some(vi) = owner.inst_value(self.flow)
                 && Ownership::dense_get(&own.view_defer_loop, vi).is_none()
                 && Ownership::dense_get(&own.view_last_use, vi) == Some(r)
             {
@@ -1487,7 +1539,7 @@ impl<'a> Walk<'a> {
                 // plain insert.
                 self.last_read_by_name.insert(name, r);
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    self.last_use.insert(o.tirref(self.flow), r);
+                    self.last_use.insert(o.value(self.flow), r);
                 }
             } else {
                 // Dead continuation blocks walk after everything but
@@ -1503,7 +1555,7 @@ impl<'a> Walk<'a> {
                     self.last_read_by_name.insert(name, r);
                 }
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    let key = o.tirref(self.flow);
+                    let key = o.value(self.flow);
                     let later = match self.last_use.get(&key) {
                         Some(&cur) => self.order(cur) < order,
                         None => true,
@@ -1520,8 +1572,8 @@ impl<'a> Walk<'a> {
     /// param. Only owner-typed bases promote, and only borrowed params
     /// leak the promotion buffer. The enclosing statement comes from
     /// the precomputed `stmt_of` table.
-    fn record_promo_candidate(&mut self, own: &mut Ownership, view_inst: TirRef, base: TirRef) {
-        let base_inst = self.tir.inst(base);
+    fn record_promo_candidate(&mut self, own: &mut Ownership, view_inst: ValueId, base: ValueId) {
+        let base_inst = self.regions.inst(base);
         if !matches!(
             self.pool.kind(base_inst.ty),
             TypeKind::Str | TypeKind::Bytes
@@ -1536,7 +1588,7 @@ impl<'a> Walk<'a> {
         let ryo_core::flow::Place::Param { index, .. } = self.flow.place(base_place) else {
             return;
         };
-        if self.tir.params[*index as usize].mode != ParamMode::Borrow {
+        if self.regions.params()[*index as usize].mode != ParamMode::Borrow {
             return;
         }
         let Some(stmt) = self.stmt_of[view_inst.index()] else {

@@ -12,8 +12,8 @@ use super::{
     Ctx, Event, EventKind, Point, StepIndex, ValidationSummary, in_ordinal_table, place_roots,
     position_points, reachable_blocks,
 };
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Place, PlaceId};
-use ryo_core::tir::TirRef;
 use std::collections::{HashMap, HashSet};
 
 /// The view-protection check (the UAF direction, the strongest check).
@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSummary) {
     let flow = ctx.flow;
     let reachable = reachable_blocks(flow);
-    let roots = place_roots(ctx.tir, flow, ctx.own, ctx.sidecar, ctx.reassign_orders);
+    let roots = place_roots(ctx.regions, flow, ctx.own, ctx.sidecar, ctx.reassign_orders);
     let idx = StepIndex::build(flow);
     let mut member_of: HashMap<PlaceId, u32> = HashMap::new();
     let mut by_group: HashMap<u32, Vec<Event>> = HashMap::new();
@@ -48,7 +48,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
             _ => None,
         }
     };
-    let mut view_uses: Vec<(u32, Point, TirRef)> = Vec::new();
+    let mut view_uses: Vec<(u32, Point, ValueId)> = Vec::new();
     for pid in 0..flow.places.len() as u32 {
         let view = PlaceId(pid);
         let Some(mut base) = base_of(view) else {
@@ -88,7 +88,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
                 block: b,
                 ordinal: ord,
             },
-            producer.source(),
+            *producer,
         ));
     }
     for (root, evs) in &by_group {
@@ -135,7 +135,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         // re-allocates; the previous iteration's release cannot dangle
         // the next iteration's buffer). The group's promo bases are the
         // targets of its PromoRelease events.
-        let promo_bases: HashSet<TirRef> = evs
+        let promo_bases: HashSet<ValueId> = evs
             .iter()
             .filter(|e| e.kind == EventKind::PromoRelease)
             .map(|e| e.target)

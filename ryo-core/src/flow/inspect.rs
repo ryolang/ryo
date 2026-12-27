@@ -41,7 +41,7 @@ impl Flow {
             );
         }
         let points = FirePoints::new(self);
-        let plan = match super::cleanup::CleanupPlan::resolve(tir, self, cleanup, pool) {
+        let plan = match super::cleanup::CleanupPlan::resolve(self, cleanup, pool) {
             Ok(plan) => Some(plan),
             Err(error) => {
                 let _ = writeln!(

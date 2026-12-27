@@ -80,7 +80,7 @@ impl Ownership {
             "one fall-through flag per branch"
         );
         // Snapshot pre-branch (place → owner) bindings before we start
-        // touching `self.states`. After the per-TirRef merge below
+        // touching `self.states`. After the per-ValueId merge below
         // the binding-aware override (merge_binding_states) revisits
         // each pre-branch binding and recomputes its state through
         // whichever owner each branch ended on. Must be taken before
@@ -169,7 +169,7 @@ type MergeSide<'a> = (&'a HashMap<PlaceId, Owner>, &'a HashMap<Owner, OwnerState
 /// owner_pre) see the union of what each side did to its respective
 /// end-of-branch owner. Without this, post-merge reads of `name`
 /// resolve through the pre-branch owner whose state reflects only
-/// what happened to *that* TirRef, missing reseats inside a side.
+/// what happened to *that* ValueId, missing reseats inside a side.
 ///
 /// NOT monotone: when a loop body reseats a binding (consume-then-
 /// rebind), this merges the pre-reseat owner's entry state with the

@@ -156,15 +156,15 @@ pub mod call_extra {
 /// The resolved variable type lives in the `TypedInst.ty` slot.
 pub mod var_decl_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::{BindingId, TirRef};
 
     pub const FLAG_MUTABLE: u32 = 1 << 0;
 
-    pub struct VarDeclView {
+    pub struct VarDeclView<R = TirRef> {
         pub id: BindingId,
         pub mutable: bool,
-        pub initializer: TirRef,
+        pub initializer: R,
     }
 
     pub fn encode(extra: &mut Vec<u32>, id: BindingId, mutable: bool, init: TirRef) -> ExtraRange {
@@ -178,12 +178,16 @@ pub mod var_decl_extra {
         }
     }
 
-    pub fn decode(words: &[u32]) -> VarDeclView {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> VarDeclView<R> {
         VarDeclView {
             id: BindingId::from_index(words[0] as usize),
             mutable: words[1] & FLAG_MUTABLE != 0,
-            initializer: TirRef::from_raw(words[2]),
+            initializer: R::from_extra(words[2]),
         }
+    }
+
+    pub fn decode(words: &[u32]) -> VarDeclView {
+        decode_value(words)
     }
 }
 
@@ -195,12 +199,12 @@ pub mod var_decl_extra {
 /// ```
 pub mod assign_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::{BindingId, TirRef};
 
-    pub struct AssignView {
+    pub struct AssignView<R = TirRef> {
         pub id: BindingId,
-        pub value: TirRef,
+        pub value: R,
     }
 
     pub fn encode(extra: &mut Vec<u32>, id: BindingId, value: TirRef) -> ExtraRange {
@@ -213,11 +217,15 @@ pub mod assign_extra {
         }
     }
 
-    pub fn decode(words: &[u32]) -> AssignView {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> AssignView<R> {
         AssignView {
             id: BindingId::from_index(words[0] as usize),
-            value: TirRef::from_raw(words[1]),
+            value: R::from_extra(words[1]),
         }
+    }
+
+    pub fn decode(words: &[u32]) -> AssignView {
+        decode_value(words)
     }
 }
 
@@ -231,13 +239,13 @@ pub mod assign_extra {
 pub mod compound_assign_extra {
     use super::{extra_offset, len_u32};
     use crate::ast::CompoundOp;
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::{BindingId, TirRef};
 
-    pub struct CompoundAssignView {
+    pub struct CompoundAssignView<R = TirRef> {
         pub id: BindingId,
         pub op: CompoundOp,
-        pub value: TirRef,
+        pub value: R,
     }
 
     pub fn encode(
@@ -256,12 +264,16 @@ pub mod compound_assign_extra {
         }
     }
 
-    pub fn decode(words: &[u32]) -> CompoundAssignView {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> CompoundAssignView<R> {
         CompoundAssignView {
             id: BindingId::from_index(words[0] as usize),
             op: CompoundOp::from_raw(words[1]),
-            value: TirRef::from_raw(words[2]),
+            value: R::from_extra(words[2]),
         }
+    }
+
+    pub fn decode(words: &[u32]) -> CompoundAssignView {
+        decode_value(words)
     }
 }
 
@@ -277,9 +289,9 @@ pub mod while_loop_extra {
     use crate::extra::{ExtraList, ExtraRange, ExtraValue};
     use crate::tir::TirRef;
 
-    pub struct WhileLoopView<'a> {
-        pub cond: TirRef,
-        pub body: ExtraList<'a, TirRef>,
+    pub struct WhileLoopView<'a, R = TirRef> {
+        pub cond: R,
+        pub body: ExtraList<'a, R>,
     }
 
     /// Encode a `WhileLoop` payload into `extra`, returning its range.
@@ -294,12 +306,16 @@ pub mod while_loop_extra {
         }
     }
 
-    /// Decode a `WhileLoop` payload from its words.
-    pub fn decode<'a>(words: &'a [u32]) -> WhileLoopView<'a> {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> WhileLoopView<'_, R> {
         WhileLoopView {
-            cond: TirRef::from_raw(words[0]),
+            cond: R::from_extra(words[0]),
             body: ExtraList::new(&words[2..]),
         }
+    }
+
+    /// Decode a `WhileLoop` payload from its words.
+    pub fn decode<'a>(words: &'a [u32]) -> WhileLoopView<'a> {
+        decode_value(words)
     }
 }
 
@@ -317,11 +333,11 @@ pub mod for_range_extra {
     use crate::extra::{ExtraList, ExtraRange, ExtraValue};
     use crate::tir::{BindingId, TirRef};
 
-    pub struct ForRangeView<'a> {
+    pub struct ForRangeView<'a, R = TirRef> {
         pub id: BindingId,
-        pub start: TirRef,
-        pub end: TirRef,
-        pub body: ExtraList<'a, TirRef>,
+        pub start: R,
+        pub end: R,
+        pub body: ExtraList<'a, R>,
     }
 
     pub fn encode(
@@ -343,13 +359,17 @@ pub mod for_range_extra {
         }
     }
 
-    pub fn decode<'a>(words: &'a [u32]) -> ForRangeView<'a> {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> ForRangeView<'_, R> {
         ForRangeView {
             id: BindingId::from_index(words[0] as usize),
-            start: TirRef::from_raw(words[1]),
-            end: TirRef::from_raw(words[2]),
+            start: R::from_extra(words[1]),
+            end: R::from_extra(words[2]),
             body: ExtraList::new(&words[4..]),
         }
+    }
+
+    pub fn decode<'a>(words: &'a [u32]) -> ForRangeView<'a> {
+        decode_value(words)
     }
 }
 
@@ -364,25 +384,27 @@ pub mod for_range_extra {
 /// ```
 pub mod struct_lit_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::TirRef;
     use crate::types::TypeId;
+    use std::marker::PhantomData;
 
     /// Borrowed view of a [`crate::tir::TirTag::StructLit`] payload (M9). Fields are
     /// `(field_index, value)` pairs in canonical declaration order.
-    pub struct StructLitView<'a> {
+    pub struct StructLitView<'a, R = TirRef> {
         pub ty: TypeId,
         fields: &'a [u32],
+        marker: PhantomData<R>,
     }
 
-    impl StructLitView<'_> {
+    impl<R: ExtraValue> StructLitView<'_, R> {
         /// `(field_index, value)` pairs in canonical declaration order.
-        pub fn fields(&self) -> impl ExactSizeIterator<Item = (u32, TirRef)> + '_ {
+        pub fn fields(&self) -> impl ExactSizeIterator<Item = (u32, R)> + '_ {
             self.fields
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| (pair[0], TirRef::from_raw(pair[1])))
+                .map(|pair| (pair[0], R::from_extra(pair[1])))
         }
     }
 
@@ -407,7 +429,7 @@ pub mod struct_lit_extra {
         }
     }
 
-    pub fn try_decode(words: &[u32]) -> Option<StructLitView<'_>> {
+    pub fn try_decode_value<R: ExtraValue>(words: &[u32]) -> Option<StructLitView<'_, R>> {
         let (&ty, &count) = words.first().zip(words.get(1))?;
         let end = 2usize.checked_add((count as usize).checked_mul(2)?)?;
         if words.len() != end
@@ -427,12 +449,21 @@ pub mod struct_lit_extra {
         Some(StructLitView {
             ty: TypeId::from_raw(ty),
             fields: &words[2..end],
+            marker: PhantomData,
         })
     }
 
+    pub fn try_decode(words: &[u32]) -> Option<StructLitView<'_>> {
+        try_decode_value(words)
+    }
+
     /// Decode a `StructLit` payload from its words.
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> StructLitView<'_, R> {
+        try_decode_value(words).expect("malformed StructLit payload")
+    }
+
     pub fn decode(words: &[u32]) -> StructLitView<'_> {
-        try_decode(words).expect("malformed StructLit payload")
+        decode_value(words)
     }
 }
 
@@ -444,13 +475,13 @@ pub mod struct_lit_extra {
 /// ```
 pub mod field_assign_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::TirRef;
 
     /// Decoded view of a [`crate::tir::TirTag::FieldAssign`] payload (M9).
-    pub struct FieldAssignView {
-        pub target: TirRef,
-        pub value: TirRef,
+    pub struct FieldAssignView<R = TirRef> {
+        pub target: R,
+        pub value: R,
     }
 
     /// Encode a `FieldAssign` payload into `extra`, returning its range.
@@ -465,12 +496,16 @@ pub mod field_assign_extra {
         }
     }
 
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> FieldAssignView<R> {
+        FieldAssignView {
+            target: R::from_extra(words[0]),
+            value: R::from_extra(words[1]),
+        }
+    }
+
     /// Decode a `FieldAssign` payload from its words.
     pub fn decode(words: &[u32]) -> FieldAssignView {
-        FieldAssignView {
-            target: TirRef::from_raw(words[0]),
-            value: TirRef::from_raw(words[1]),
-        }
+        decode_value(words)
     }
 }
 
@@ -484,14 +519,14 @@ pub mod field_assign_extra {
 pub mod compound_field_assign_extra {
     use super::{extra_offset, len_u32};
     use crate::ast::CompoundOp;
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::TirRef;
 
     /// Decoded view of a [`crate::tir::TirTag::CompoundFieldAssign`] payload (M9).
-    pub struct CompoundFieldAssignView {
-        pub target: TirRef,
+    pub struct CompoundFieldAssignView<R = TirRef> {
+        pub target: R,
         pub op: CompoundOp,
-        pub value: TirRef,
+        pub value: R,
     }
 
     /// Encode a `CompoundFieldAssign` payload into `extra`, returning
@@ -512,13 +547,17 @@ pub mod compound_field_assign_extra {
         }
     }
 
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> CompoundFieldAssignView<R> {
+        CompoundFieldAssignView {
+            target: R::from_extra(words[0]),
+            op: CompoundOp::from_raw(words[1]),
+            value: R::from_extra(words[2]),
+        }
+    }
+
     /// Decode a `CompoundFieldAssign` payload from its words.
     pub fn decode(words: &[u32]) -> CompoundFieldAssignView {
-        CompoundFieldAssignView {
-            target: TirRef::from_raw(words[0]),
-            op: CompoundOp::from_raw(words[1]),
-            value: TirRef::from_raw(words[2]),
-        }
+        decode_value(words)
     }
 }
 
@@ -528,23 +567,25 @@ pub mod compound_field_assign_extra {
 /// else list when present.
 pub mod if_stmt_extra {
     use super::{extra_offset, len_u32};
-    use crate::extra::{ExtraList, ExtraRange};
+    use crate::extra::{ExtraList, ExtraRange, ExtraValue};
     use crate::tir::TirRef;
     use crate::tir::{read_ref_list_view, skip_ref_list};
+    use std::marker::PhantomData;
 
     #[derive(Clone, Copy)]
-    pub struct TirElifView<'a> {
-        pub cond: TirRef,
-        pub body: ExtraList<'a, TirRef>,
+    pub struct TirElifView<'a, R = TirRef> {
+        pub cond: R,
+        pub body: ExtraList<'a, R>,
     }
 
     #[derive(Clone, Copy)]
-    pub struct TirElifList<'a> {
+    pub struct TirElifList<'a, R = TirRef> {
         words: &'a [u32],
         count: usize,
+        marker: PhantomData<R>,
     }
 
-    impl<'a> TirElifList<'a> {
+    impl<'a, R: ExtraValue> TirElifList<'a, R> {
         pub fn len(&self) -> usize {
             self.count
         }
@@ -553,29 +594,31 @@ pub mod if_stmt_extra {
             self.count == 0
         }
 
-        pub fn iter(&self) -> TirElifIter<'a> {
+        pub fn iter(&self) -> TirElifIter<'a, R> {
             TirElifIter {
                 words: self.words,
                 pos: 0,
                 remaining: self.count,
+                marker: PhantomData,
             }
         }
     }
 
-    pub struct TirElifIter<'a> {
+    pub struct TirElifIter<'a, R = TirRef> {
         words: &'a [u32],
         pos: usize,
         remaining: usize,
+        marker: PhantomData<R>,
     }
 
-    impl<'a> Iterator for TirElifIter<'a> {
-        type Item = TirElifView<'a>;
+    impl<'a, R: ExtraValue> Iterator for TirElifIter<'a, R> {
+        type Item = TirElifView<'a, R>;
 
         fn next(&mut self) -> Option<Self::Item> {
             if self.remaining == 0 {
                 return None;
             }
-            let cond = TirRef::from_raw(self.words[self.pos]);
+            let cond = R::from_extra(self.words[self.pos]);
             self.pos += 1;
             let body = read_ref_list_view(self.words, &mut self.pos);
             self.remaining -= 1;
@@ -587,35 +630,36 @@ pub mod if_stmt_extra {
         }
     }
 
-    impl ExactSizeIterator for TirElifIter<'_> {}
+    impl<R: ExtraValue> ExactSizeIterator for TirElifIter<'_, R> {}
 
-    impl<'a> IntoIterator for TirElifList<'a> {
-        type Item = TirElifView<'a>;
-        type IntoIter = TirElifIter<'a>;
+    impl<'a, R: ExtraValue> IntoIterator for TirElifList<'a, R> {
+        type Item = TirElifView<'a, R>;
+        type IntoIter = TirElifIter<'a, R>;
 
         fn into_iter(self) -> Self::IntoIter {
             TirElifIter {
                 words: self.words,
                 pos: 0,
                 remaining: self.count,
+                marker: PhantomData,
             }
         }
     }
 
-    impl<'words> IntoIterator for &TirElifList<'words> {
-        type Item = TirElifView<'words>;
-        type IntoIter = TirElifIter<'words>;
+    impl<'words, R: ExtraValue> IntoIterator for &TirElifList<'words, R> {
+        type Item = TirElifView<'words, R>;
+        type IntoIter = TirElifIter<'words, R>;
 
         fn into_iter(self) -> Self::IntoIter {
             self.iter()
         }
     }
 
-    pub struct TirIfStmtView<'a> {
-        pub cond: TirRef,
-        pub then_stmts: ExtraList<'a, TirRef>,
-        pub elif_branches: TirElifList<'a>,
-        pub else_stmts: Option<ExtraList<'a, TirRef>>,
+    pub struct TirIfStmtView<'a, R = TirRef> {
+        pub cond: R,
+        pub then_stmts: ExtraList<'a, R>,
+        pub elif_branches: TirElifList<'a, R>,
+        pub else_stmts: Option<ExtraList<'a, R>>,
     }
 
     /// Encode an `IfStmt` payload into `extra`, returning its range.
@@ -657,9 +701,9 @@ pub mod if_stmt_extra {
     /// Decode an `IfStmt` payload from its words. The elif region is
     /// pre-scanned to locate the else marker; per-branch refs decode
     /// lazily through the borrowed lists.
-    pub fn decode(words: &[u32]) -> TirIfStmtView<'_> {
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> TirIfStmtView<'_, R> {
         let mut pos = 1;
-        let cond = TirRef::from_raw(words[0]);
+        let cond = R::from_extra(words[0]);
         let then_stmts = read_ref_list_view(words, &mut pos);
         let elif_count = words[pos] as usize;
         pos += 1;
@@ -671,6 +715,7 @@ pub mod if_stmt_extra {
         let elif_branches = TirElifList {
             words: &words[elif_start..pos],
             count: elif_count,
+            marker: PhantomData,
         };
         let has_else = words[pos] != 0;
         pos += 1;
@@ -681,6 +726,10 @@ pub mod if_stmt_extra {
             elif_branches,
             else_stmts,
         }
+    }
+
+    pub fn decode(words: &[u32]) -> TirIfStmtView<'_> {
+        decode_value(words)
     }
 
     fn push_ref_list(extra: &mut Vec<u32>, refs: &[TirRef]) {

@@ -1,8 +1,10 @@
 //! Materialization classification and redundant-copy diagnostics.
 
+use super::FlowRegions;
 use super::{DeadStoreAnalysis, Owner, OwnerState, Ownership, projection_root};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
-use ryo_core::tir::{Tir, TirData, TirRef, TirTag};
+use ryo_core::flow::ValueId;
+use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::{InternPool, StringId};
 use std::collections::{HashMap, HashSet};
 
@@ -33,18 +35,18 @@ impl SynthCalleeIds {
 /// with a single view-typed argument. The callee names are
 /// unshadowable (`__ryo_` is reserved), so a name match is unambiguous.
 pub(crate) fn is_materialize_call(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     ids: &SynthCalleeIds,
-    r: TirRef,
+    r: ValueId,
 ) -> bool {
-    if tir.inst(r).tag != TirTag::Call {
+    if regions.inst(r).tag != TirTag::Call {
         return false;
     }
-    let view = tir.call_view(r);
+    let view = regions.call_view(r);
     (ids.str_from_view == Some(view.name) || ids.bytes_from_view == Some(view.name))
         && view.args.len() == 1
-        && pool.is_view(tir.inst(view.args.at(0)).ty)
+        && pool.is_view(regions.inst(view.args.at(0)).ty)
 }
 
 /// True when `r` is a call to the `__ryo_str_to_bytes` bridge callee
@@ -52,77 +54,12 @@ pub(crate) fn is_materialize_call(
 /// The callee name is unshadowable (`__ryo_` is reserved), so a name
 /// match is unambiguous. `as_bytes()` lowers to a `ToView`, not a
 /// call, so it never matches here.
-pub(crate) fn is_to_bytes_call(tir: &Tir, ids: &SynthCalleeIds, r: TirRef) -> bool {
-    if tir.inst(r).tag != TirTag::Call {
+pub(crate) fn is_to_bytes_call(regions: &FlowRegions, ids: &SynthCalleeIds, r: ValueId) -> bool {
+    if regions.inst(r).tag != TirTag::Call {
         return false;
     }
-    let view = tir.call_view(r);
+    let view = regions.call_view(r);
     ids.str_to_bytes == Some(view.name) && view.args.len() == 1
-}
-
-/// Collect every bound call site — a `VarDecl`/`Assign` whose value
-/// satisfies `pred` — as `(decl_stmt, call)` pairs, recursing into
-/// nested control flow like [`collect_named_inits`]. Unbound results
-/// (call arguments, return operands) are never collected: argument
-/// positions are the sema-side warning shapes' jurisdiction.
-fn collect_bound_call_sites_iter(
-    tir: &Tir,
-    stmts: impl IntoIterator<Item = TirRef>,
-    pred: &dyn Fn(&Tir, TirRef) -> bool,
-    out: &mut Vec<(TirRef, TirRef)>,
-) {
-    for r in stmts {
-        match tir.inst(r).tag {
-            TirTag::VarDecl => {
-                let init = tir.var_decl_view(r).initializer;
-                if pred(tir, init) {
-                    out.push((r, init));
-                }
-            }
-            TirTag::Assign => {
-                let value = tir.assign_view(r).value;
-                if pred(tir, value) {
-                    out.push((r, value));
-                }
-            }
-            TirTag::IfStmt => {
-                let v = tir.if_stmt_view(r);
-                collect_bound_call_sites_iter(tir, v.then_stmts, pred, out);
-                for arm in &v.elif_branches {
-                    collect_bound_call_sites_iter(tir, arm.body, pred, out);
-                }
-                if let Some(else_stmts) = v.else_stmts {
-                    collect_bound_call_sites_iter(tir, else_stmts, pred, out);
-                }
-            }
-            TirTag::WhileLoop => {
-                collect_bound_call_sites_iter(tir, tir.while_loop_body_view(r), pred, out);
-            }
-            TirTag::ForRange => {
-                collect_bound_call_sites_iter(tir, tir.for_range_body_view(r), pred, out);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Collect every bound materialize site — a `VarDecl`/`Assign` whose
-/// value satisfies [`is_materialize_call`]. Unbound materialize results
-/// (call arguments, return operands) are case A's / the escape-fix's
-/// jurisdiction, not case B's.
-pub(crate) fn collect_materialize_sites(
-    tir: &Tir,
-    stmts: impl IntoIterator<Item = TirRef>,
-    pool: &InternPool,
-    ids: &SynthCalleeIds,
-    out: &mut Vec<(TirRef, TirRef)>,
-) {
-    collect_bound_call_sites_iter(
-        tir,
-        stmts,
-        &|t, r| is_materialize_call(t, pool, ids, r),
-        out,
-    );
 }
 
 /// W0003 case B (M8.4.1.2; generalized to bytes in M8.4.2): a bound
@@ -151,7 +88,7 @@ pub(crate) fn collect_materialize_sites(
 /// `analyze_function` and shared with the P5 deferral.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warn_redundant_materialize(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     pool: &InternPool,
     ids: &SynthCalleeIds,
@@ -160,12 +97,11 @@ pub(crate) fn warn_redundant_materialize(
     order: &[u32],
     sink: &mut DiagSink,
 ) {
-    let mut sites: Vec<(TirRef, TirRef)> = Vec::new();
-    collect_materialize_sites(tir, tir.body_stmts(), pool, ids, &mut sites);
+    let sites = regions.bound_sites(|value| is_materialize_call(regions, pool, ids, value));
     if sites.is_empty() {
         return;
     }
-    let rank = |r: TirRef| order.get(r.index()).copied().unwrap_or(0);
+    let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
     for (decl, call) in sites {
         let copy = own.owner_of_inst(call);
         // Escape check: the copy was consumed (returned, move-passed,
@@ -190,8 +126,8 @@ pub(crate) fn warn_redundant_materialize(
         // The view's root must be local and resolvable; a `strview`
         // parameter's buffer belongs to the caller, and the pass
         // cannot judge mutations it cannot see — no warning.
-        let view_arg = tir.call_view(call).args.at(0);
-        let Some(root) = projection_root(own, tir, flow, pool, view_arg) else {
+        let view_arg = regions.call_view(call).args.at(0);
+        let Some(root) = projection_root(own, regions, flow, pool, view_arg) else {
             continue;
         };
         // Defensive-copy exception: the root owner is moved, mutated,
@@ -213,13 +149,13 @@ pub(crate) fn warn_redundant_materialize(
         if defensive {
             continue;
         }
-        let type_name = if ids.bytes_from_view == Some(tir.call_view(call).name) {
+        let type_name = if ids.bytes_from_view == Some(regions.call_view(call).name) {
             "bytes"
         } else {
             "str"
         };
         sink.emit(Diag::warning(
-            tir.span(call),
+            regions.span(call),
             DiagCode::RedundantMaterialize,
             format!(
                 "`{type_name}(...)` copy never escapes and its source is never mutated — the view can be used directly, without the allocation"
@@ -251,29 +187,28 @@ pub(crate) fn warn_redundant_materialize(
 ///  - never-read results are W0001 dead-store's jurisdiction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warn_redundant_to_bytes(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     pool: &InternPool,
     ids: &SynthCalleeIds,
     own: &Ownership,
     dead_stores: &DeadStoreAnalysis,
     order: &[u32],
-    last_use: &HashMap<TirRef, TirRef>,
+    last_use: &HashMap<ValueId, ValueId>,
     sink: &mut DiagSink,
 ) {
     let _ = (pool,);
-    let mut sites: Vec<(TirRef, TirRef)> = Vec::new();
-    collect_bound_call_sites_iter(
-        tir,
-        tir.body_stmts(),
-        &|t, r| is_to_bytes_call(t, ids, r),
-        &mut sites,
-    );
-    let rank = |r: TirRef| order.get(r.index()).copied().unwrap_or(0);
+    let sites = regions.bound_sites(|value| is_to_bytes_call(regions, ids, value));
+    let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
     for (decl, call) in sites {
-        let Some(chain) =
-            copy_chain_clean(own, dead_stores, tir, flow, own.owner_of_inst(call), decl)
-        else {
+        let Some(chain) = copy_chain_clean(
+            own,
+            dead_stores,
+            regions,
+            flow,
+            own.owner_of_inst(call),
+            decl,
+        ) else {
             continue;
         };
         // Receiver-root hazard check: `to_bytes()` SNAPSHOTS the
@@ -300,8 +235,8 @@ pub(crate) fn warn_redundant_to_bytes(
         // lexical order against the last read. A receiver with no
         // local root (a view of caller storage) cannot be hazarded by
         // anything this function does.
-        let receiver = tir.call_view(call).args.at(0);
-        if let Some(root) = projection_root(own, tir, flow, pool, receiver) {
+        let receiver = regions.call_view(call).args.at(0);
+        if let Some(root) = projection_root(own, regions, flow, pool, receiver) {
             let copy_rank = rank(call);
             // Latest read of any chain link: the point where the
             // replacement view dies. Chain owners with no recorded read
@@ -310,7 +245,7 @@ pub(crate) fn warn_redundant_to_bytes(
             // degenerate shapes.
             let chain_last_use = chain
                 .iter()
-                .filter_map(|o| o.inst_tirref(flow))
+                .filter_map(|o| o.inst_value(flow))
                 .filter_map(|r| last_use.get(&r))
                 .map(|r| rank(*r))
                 .max()
@@ -323,17 +258,17 @@ pub(crate) fn warn_redundant_to_bytes(
                                 .ancestors_innermost_first(call)
                                 .any(|m| m == l)
                                 && chain_outlives_loop_iteration(
-                                    tir, own, &chain, decl, call, l, &rank,
+                                    regions, own, &chain, decl, call, l, &rank,
                                 )
                         })
-                        || loop_encloses_chain_read_not_copy(tir, own, &chain, call, site))
+                        || loop_encloses_chain_read_not_copy(regions, own, &chain, call, site))
             });
             if hazarded {
                 continue;
             }
         }
         sink.emit(Diag::warning(
-            tir.span(call),
+            regions.span(call),
             DiagCode::RedundantToBytes,
             "this `bytes` is never mutated and never escapes — use `as_bytes()` (zero-copy view) instead of `to_bytes()`".to_string(),
         ));
@@ -359,33 +294,33 @@ pub(crate) fn warn_redundant_to_bytes(
 /// in-iteration use, so the next iteration's earlier-lexical hazard is
 /// fine and the warning stands.
 fn chain_outlives_loop_iteration(
-    tir: &Tir,
+    regions: &FlowRegions,
     own: &Ownership,
     chain: &[Owner],
-    decl: TirRef,
-    call: TirRef,
-    loop_ref: TirRef,
-    rank: &dyn Fn(TirRef) -> u32,
+    decl: ValueId,
+    call: ValueId,
+    loop_ref: ValueId,
+    rank: &dyn Fn(ValueId) -> u32,
 ) -> bool {
-    let mut subtree: HashSet<TirRef> = HashSet::new();
-    tir.collect_reachable(loop_ref, &mut subtree);
+    let mut subtree: HashSet<ValueId> = HashSet::new();
+    regions.collect(loop_ref, &mut subtree);
     if !subtree.contains(&decl) {
         return true;
     }
-    let binding_id = match tir.inst(decl).tag {
-        TirTag::VarDecl => tir.var_decl_view(decl).id,
-        TirTag::Assign => tir.assign_view(decl).id,
+    let binding_id = match regions.inst(decl).tag {
+        TirTag::VarDecl => regions.var_decl_view(decl).id,
+        TirTag::Assign => regions.assign_view(decl).id,
         _ => return true,
     };
     let copy_rank = rank(call);
-    (1..tir.instructions.len()).any(|i| {
-        let r = TirRef::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
+    (1..regions.len()).any(|i| {
+        let r = ValueId::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
         if subtree.contains(&r) || rank(r) <= copy_rank {
             return false;
         }
         // A `Var` read of the binding's resolved ID, or any read the walk
         // anchored on a chain owner (covers move-chain targets).
-        match tir.inst(r).data {
+        match regions.inst(r).data {
             TirData::Var(id) => {
                 id == binding_id
                     || Ownership::dense_get(&own.owner_at_read, r)
@@ -406,11 +341,11 @@ fn chain_outlives_loop_iteration(
 /// suffices here: the read sits inside the loop while the owner lives
 /// outside it, so no loop merge re-seats it mid-chain.
 fn loop_encloses_chain_read_not_copy(
-    tir: &Tir,
+    regions: &FlowRegions,
     own: &Ownership,
     chain: &[Owner],
-    call: TirRef,
-    site: TirRef,
+    call: ValueId,
+    site: ValueId,
 ) -> bool {
     own.loop_nesting.ancestors_innermost_first(site).any(|l| {
         if own
@@ -420,12 +355,12 @@ fn loop_encloses_chain_read_not_copy(
         {
             return false;
         }
-        let mut subtree: HashSet<TirRef> = HashSet::new();
-        tir.collect_reachable(l, &mut subtree);
-        (1..tir.instructions.len()).any(|i| {
-            let r = TirRef::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
+        let mut subtree: HashSet<ValueId> = HashSet::new();
+        regions.collect(l, &mut subtree);
+        (1..regions.len()).any(|i| {
+            let r = ValueId::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
             subtree.contains(&r)
-                && matches!(tir.inst(r).data, TirData::Var(_))
+                && matches!(regions.inst(r).data, TirData::Var(_))
                 && Ownership::dense_get(&own.owner_at_read, r).is_some_and(|o| chain.contains(&o))
         })
     })
@@ -445,10 +380,10 @@ fn loop_encloses_chain_read_not_copy(
 fn copy_chain_clean(
     own: &Ownership,
     dead_stores: &DeadStoreAnalysis,
-    tir: &Tir,
+    regions: &FlowRegions,
     _flow: &ryo_core::flow::Flow,
     start: Owner,
-    decl: TirRef,
+    decl: ValueId,
 ) -> Option<Vec<Owner>> {
     let mut work = vec![(start, decl)];
     let mut seen: HashSet<Owner> = HashSet::new();
@@ -466,11 +401,11 @@ fn copy_chain_clean(
             if o != owner || site == binding_site {
                 continue;
             }
-            match tir.inst(site).tag {
+            match regions.inst(site).tag {
                 TirTag::VarDecl => {
                     work.push((
                         Owner(
-                            own.inst_place[tir.var_decl_view(site).initializer.index()]
+                            own.inst_place[regions.var_decl_view(site).initializer.index()]
                                 .expect("chain value owner place"),
                         ),
                         site,

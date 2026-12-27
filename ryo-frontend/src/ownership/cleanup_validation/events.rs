@@ -5,18 +5,20 @@
 //! scheduled destructions, displacement releases, and walk-recorded
 //! transfers into per-place event lists at resolved firing points.
 
+use super::super::FlowRegions;
 use super::super::{Ownership, flow_owner_place};
 use super::{TargetPlaces, position_points};
+use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint as Point, FirePoints};
 use ryo_core::flow::{DropPosition, Flow, Place, PlaceId, Terminator};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{Tir, TirRef, TirTag};
+use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
 use std::collections::HashMap;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Event {
     pub(crate) point: Point,
-    pub(crate) target: TirRef,
+    pub(crate) target: ValueId,
     pub(crate) kind: EventKind,
     pub(crate) pos: DropPosition,
     pub(crate) exact: bool,
@@ -24,7 +26,7 @@ pub(crate) struct Event {
     /// different fields of one aggregate (or a field and the whole)
     /// free DIFFERENT buffers — never a double-free pair. `None` = the
     /// whole-place identity.
-    pub(crate) field: Option<TirRef>,
+    pub(crate) field: Option<ValueId>,
 }
 
 /// The event taxonomy (see the module header). `Destroy`/`Displace`/
@@ -81,10 +83,10 @@ impl Event {
     }
 }
 
-/// The identity TirRef of a place (for synthetic events' targets).
-fn scrutinee_owner_ref(flow: &Flow, place: PlaceId) -> TirRef {
+/// The identity ValueId of a place (for synthetic events' targets).
+fn scrutinee_owner_ref(flow: &Flow, place: PlaceId) -> ValueId {
     match flow.place(place) {
-        Place::Param { index, .. } => TirRef::param(*index as usize),
+        Place::Param { index, .. } => ValueId::param(*index as usize),
         Place::Local { decl, .. }
         | Place::Token { inst: decl, .. }
         | Place::Temp { producer: decl, .. }
@@ -94,27 +96,27 @@ fn scrutinee_owner_ref(flow: &Flow, place: PlaceId) -> TirRef {
         | Place::LoopVar {
             loop_inst: decl, ..
         }
-        | Place::View { producer: decl, .. } => decl.source(),
+        | Place::View { producer: decl, .. } => *decl,
     }
 }
 
 /// The tag of a target for diagnostics — param sentinels have no
 /// instruction (their "tag" is their identity).
-pub(crate) fn tag_of(tir: &Tir, target: TirRef) -> String {
+pub(crate) fn tag_of(regions: &FlowRegions, target: ValueId) -> String {
     if target.is_param() {
         return format!("{target:?} (param)");
     }
-    format!("{:?}", tir.inst(target).tag)
+    format!("{:?}", regions.inst(target).tag)
 }
 
 /// The sub-identity of a field-targeted release: the target itself when
 /// it is a `FieldAccess` chain (one identity per field), else `None`
 /// (the whole place).
-pub(crate) fn field_key(tir: &Tir, target: TirRef) -> Option<TirRef> {
+pub(crate) fn field_key(regions: &FlowRegions, target: ValueId) -> Option<ValueId> {
     if target.is_param() {
         return None;
     }
-    matches!(tir.inst(target).tag, TirTag::FieldAccess).then_some(target)
+    matches!(regions.inst(target).tag, TirTag::FieldAccess).then_some(target)
 }
 
 /// All cleanup events per resolved place: scheduled destructions, the
@@ -127,7 +129,7 @@ pub(crate) fn field_key(tir: &Tir, target: TirRef) -> Option<TirRef> {
 /// Promotion frees stay resolution-only here (their pairing checks land
 /// with the promo identity work) — see the header.
 pub(crate) fn collect_events(
-    tir: &Tir,
+    regions: &FlowRegions,
     places: &TargetPlaces,
     flow: &Flow,
     fire_points: &FirePoints,
@@ -135,10 +137,10 @@ pub(crate) fn collect_events(
     own: &Ownership,
     pool: &InternPool,
 ) -> HashMap<PlaceId, Vec<Event>> {
-    let storage = ryo_core::flow::cleanup::CleanupPlan::resolve(tir, flow, sidecar, pool)
+    let storage = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, sidecar, pool)
         .expect("cleanup storage and positions resolve before event collection");
     let mut collector = EventCollector {
-        tir,
+        regions,
         places,
         flow,
         fire_points,
@@ -158,7 +160,7 @@ pub(crate) fn collect_events(
 /// the resolved places and deduplication rule here ensures every source
 /// uses the same event identity.
 struct EventCollector<'a> {
-    tir: &'a Tir,
+    regions: &'a FlowRegions<'a>,
     places: &'a TargetPlaces,
     flow: &'a Flow,
     fire_points: &'a FirePoints<'a>,
@@ -178,7 +180,7 @@ impl EventCollector<'_> {
         }
     }
 
-    fn resolved_place(&self, target: TirRef) -> Option<PlaceId> {
+    fn resolved_place(&self, target: ValueId) -> Option<PlaceId> {
         let place = self.places.place(self.flow, target)?;
         (place.0 != u32::MAX).then_some(place)
     }
@@ -188,7 +190,7 @@ impl EventCollector<'_> {
         sidecar: &FunctionSidecar,
         storage: &ryo_core::flow::cleanup::CleanupPlan,
     ) {
-        let tir = self.tir;
+        let regions = self.regions;
         let fire_points = self.fire_points;
         for (index, fp) in sidecar.drops.iter().enumerate() {
             let actual = match storage.releases[index] {
@@ -209,14 +211,14 @@ impl EventCollector<'_> {
                     Event {
                         point,
                         target: fp.target,
-                        kind: if storage.releases[index].is_static_noop(tir) {
+                        kind: if storage.releases[index].is_static_noop(regions) {
                             EventKind::StaticNoop
                         } else {
                             EventKind::Destroy
                         },
                         pos: fp.position,
                         exact,
-                        field: field_key(tir, fp.target),
+                        field: field_key(regions, fp.target),
                     },
                 );
             }
@@ -224,7 +226,7 @@ impl EventCollector<'_> {
     }
 
     fn collect_displacement_releases(&mut self, sidecar: &FunctionSidecar) {
-        let tir = self.tir;
+        let regions = self.regions;
         let fire_points = self.fire_points;
         // Displacement releases: the old content's free at a replacement
         // store. A consumed-concat Assign skips its `free_on_reassign` free
@@ -238,7 +240,7 @@ impl EventCollector<'_> {
             let Some(place) = self.resolved_place(target) else {
                 continue;
             };
-            let inst = TirRef::from_raw(slot as u32);
+            let inst = ValueId::from_raw(slot as u32);
             for (point, exact) in position_points(fire_points, DropPosition::BeforeStep { inst }) {
                 self.push(
                     place,
@@ -248,7 +250,7 @@ impl EventCollector<'_> {
                         kind: EventKind::Displace,
                         pos: DropPosition::BeforeStep { inst },
                         exact,
-                        field: field_key(tir, target),
+                        field: field_key(regions, target),
                     },
                 );
             }
@@ -258,7 +260,7 @@ impl EventCollector<'_> {
             let Some(place) = self.resolved_place(target) else {
                 continue;
             };
-            let inst = TirRef::from_raw(slot as u32);
+            let inst = ValueId::from_raw(slot as u32);
             for (point, exact) in position_points(fire_points, DropPosition::BeforeStep { inst }) {
                 self.push(
                     place,
@@ -268,7 +270,7 @@ impl EventCollector<'_> {
                         kind: EventKind::Displace,
                         pos: DropPosition::BeforeStep { inst },
                         exact,
-                        field: field_key(tir, target),
+                        field: field_key(regions, target),
                     },
                 );
             }
@@ -290,7 +292,7 @@ impl EventCollector<'_> {
             let Some(place) = self.resolved_place(target) else {
                 continue;
             };
-            let inst = TirRef::from_raw(slot as u32);
+            let inst = ValueId::from_raw(slot as u32);
             for (point, exact) in position_points(fire_points, DropPosition::BeforeStep { inst }) {
                 self.push(
                     place,
@@ -308,7 +310,7 @@ impl EventCollector<'_> {
     }
 
     fn collect_walk_transfers(&mut self, sidecar: &FunctionSidecar) {
-        let tir = self.tir;
+        let regions = self.regions;
         let flow = self.flow;
         let fire_points = self.fire_points;
         // Walk-recorded transfers. `Move` hazards discharge the owner's
@@ -327,7 +329,7 @@ impl EventCollector<'_> {
             // sites transfer at the return block's terminator point (after
             // the operand evaluation, before the exit). Call sites (move
             // args) transfer at the consuming statement's boundary.
-            let (kind, resolved): (EventKind, Vec<(Point, bool)>) = match tir.inst(site).tag {
+            let (kind, resolved): (EventKind, Vec<(Point, bool)>) = match regions.inst(site).tag {
                 TirTag::Return | TirTag::ReturnVoid => (
                     EventKind::TransferReturn,
                     position_points(fire_points, DropPosition::AfterStep { inst: site }),
@@ -395,7 +397,7 @@ impl EventCollector<'_> {
     }
 
     fn collect_adoptions(&mut self) {
-        let tir = self.tir;
+        let regions = self.regions;
         let flow = self.flow;
         let fire_points = self.fire_points;
         // Adoption: a by-move match's scrutinee content is consumed at the
@@ -410,7 +412,7 @@ impl EventCollector<'_> {
             if token_places.is_empty() {
                 continue;
             }
-            let (scrutinee_place, dispatch): (PlaceId, Vec<(Point, bool)>) = match tir
+            let (scrutinee_place, dispatch): (PlaceId, Vec<(Point, bool)>) = match regions
                 .inst(match_inst)
                 .tag
             {
@@ -436,7 +438,7 @@ impl EventCollector<'_> {
                     )
                 }
                 TirTag::Destructure => {
-                    let Some(sp) = flow_owner_place(flow, tir.destructure_view(match_inst).rhs)
+                    let Some(sp) = flow_owner_place(flow, regions.destructure_view(match_inst).rhs)
                     else {
                         continue;
                     };
@@ -467,7 +469,7 @@ impl EventCollector<'_> {
             // the scan stops at the first event). The synthetic sub-
             // identity keeps it from pairing with the whole-scrutinee
             // releases (different buffers).
-            if let TirTag::Match = tir.inst(match_inst).tag
+            if let TirTag::Match = regions.inst(match_inst).tag
                 && let Some(sw_block) = flow.term_block_of(match_inst)
                 && let Terminator::Switch {
                     join: Some(join), ..
@@ -518,7 +520,7 @@ impl EventCollector<'_> {
                     place,
                     Event {
                         point,
-                        target: TirRef::param(idx),
+                        target: ValueId::param(idx),
                         kind: EventKind::TransferInoutWriteback,
                         pos: DropPosition::PreTerminator { block: b },
                         exact: true,

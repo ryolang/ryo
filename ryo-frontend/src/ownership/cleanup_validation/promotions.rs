@@ -12,7 +12,7 @@ use super::{
     Coverage, Ctx, Event, EventKind, ValidationSummary, covered_from, must_fixup, position_points,
     reachable_blocks,
 };
-use ryo_core::tir::TirRef;
+use ryo_core::flow::ValueId;
 use std::collections::HashMap;
 
 /// Per base: every path from an allocation to an exit passes a release
@@ -26,7 +26,7 @@ pub(crate) fn validate_promo(ctx: &Ctx<'_>, summary: &mut ValidationSummary) {
     let flow = ctx.flow;
     let reachable = reachable_blocks(flow);
     // Releases per base.
-    let mut releases: HashMap<TirRef, Vec<Event>> = HashMap::new();
+    let mut releases: HashMap<ValueId, Vec<Event>> = HashMap::new();
     for pf in &ctx.sidecar.promotion_frees {
         for (point, exact) in position_points(ctx.fire_points, pf.position) {
             releases.entry(pf.base).or_default().push(Event {

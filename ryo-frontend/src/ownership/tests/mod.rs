@@ -7,6 +7,7 @@ mod concat;
 mod dead_stores;
 mod enums;
 mod error_path;
+mod flow_independence;
 mod frees;
 mod frees_anchors;
 mod frees_reassign;

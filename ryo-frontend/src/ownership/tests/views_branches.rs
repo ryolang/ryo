@@ -1356,15 +1356,20 @@ fn loop_rebinding_liveness_tracks_entry_and_back_edge_views() {
     let tir = tb.finish(&[s_decl, t_decl, v_decl, loop_stmt, exit_stmt]);
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
 
-    let liveness = collect_view_liveness(&tir, &flow, &pool, &LoopNesting::default());
+    let liveness = collect_view_liveness(
+        &FlowRegions::new(&flow),
+        &flow,
+        &pool,
+        &LoopNesting::default(),
+    );
     assert_eq!(
         liveness.last_use[entry_slice.index()],
-        Some(exit_read),
+        Some(ValueId::from_tir(exit_read)),
         "the zero-iteration path keeps the entry slice live through the exit read"
     );
     assert_eq!(
         liveness.last_use[rebound_slice.index()],
-        Some(exit_read),
+        Some(ValueId::from_tir(exit_read)),
         "the back-edge and post-loop paths attribute reads to the rebound slice"
     );
 }
@@ -1442,15 +1447,20 @@ fn loop_rebind_stays_scoped_to_its_arm() {
     let tir = tb.finish(&[s_decl, t_decl, v_decl, ifs]);
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
 
-    let liveness = collect_view_liveness(&tir, &flow, &pool, &LoopNesting::default());
+    let liveness = collect_view_liveness(
+        &FlowRegions::new(&flow),
+        &flow,
+        &pool,
+        &LoopNesting::default(),
+    );
     assert_eq!(
         liveness.last_use[entry_slice.index()],
-        Some(else_read),
+        Some(ValueId::from_tir(else_read)),
         "the zero-iteration path keeps the entry slice live through the else-arm read"
     );
     assert_eq!(
         liveness.last_use[rebound_slice.index()],
-        Some(in_loop_read),
+        Some(ValueId::from_tir(in_loop_read)),
         "the sibling-arm read must not be credited to the loop-rebound slice"
     );
 }
@@ -1671,13 +1681,18 @@ fn outer_view_read_is_not_credited_to_expired_inner_shadow() {
         .rev()
         .find_map(|(index, inst)| match inst.data {
             ryo_core::tir::TirData::Var(id) if id == outer_id => {
-                Some(TirRef::from_raw(index as u32))
+                Some(ValueId::from_raw(index as u32))
             }
             _ => None,
         })
         .expect("final outer view read");
     let flow = ryo_core::flow::Flow::build(tir, pool);
-    let liveness = collect_view_liveness(tir, &flow, pool, &LoopNesting::default());
+    let liveness = collect_view_liveness(
+        &FlowRegions::new(&flow),
+        &flow,
+        pool,
+        &LoopNesting::default(),
+    );
     assert_eq!(
         liveness.last_use[outer_slice.index()],
         Some(outer_read),

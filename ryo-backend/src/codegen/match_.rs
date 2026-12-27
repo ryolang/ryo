@@ -347,7 +347,7 @@ impl<M: Module> Codegen<M> {
     ) -> Result<(), String> {
         let scrut = ctx
             .match_records
-            .get(&payload.match_inst)
+            .get(&payload.match_inst.source())
             .and_then(|record| record.scrut)
             .ok_or_else(|| "payload release has no scrutinee storage".to_string())?;
         let ScrutineeHome::Slot(addr) = scrut else {
