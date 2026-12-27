@@ -1800,3 +1800,12 @@ fn dominance_handles_diverging_match_arm() {
         "0123456789012345678901234567890123456789\n0123456789012345678901234567890123456789\n",
     );
 }
+
+#[test]
+fn conditional_move_on_one_if_arm_preserves_false_path_cleanup_jit() {
+    assert_ryo_output(
+        "conditional_move_false_path.ryo",
+        "fn take(move value: str):\n\tprint(value)\n\nfn finish(consume: bool):\n\towned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif consume:\n\t\ttake(owned)\n\treturn\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n",
+        "42 original payload that needs heap storage",
+    );
+}

@@ -7,7 +7,7 @@ use super::{
 use crate::ownership::FunctionSidecar;
 use crate::tir::TirTag;
 use crate::types::{InternPool, TypeId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseStorage {
@@ -52,7 +52,7 @@ impl CleanupPlan {
     ) -> Result<Self, String> {
         // Callers enforce artifact association at their phase boundary. This
         // resolver also serves validators that deliberately corrupt raw schedules.
-        let mut homes = vec![None; flow.values().len()];
+        let mut homes = HashMap::new();
         let mut last = vec![None; flow.places.len()];
         for step in &flow.steps {
             let Some(write) = step.facts.write else {
@@ -60,18 +60,18 @@ impl CleanupPlan {
             };
             let value = match (flow.values().inst(step.inst).tag, write.kind) {
                 (TirTag::VarDecl, WriteKind::Init) => {
-                    homes[step.inst.index()] = Some(write.place);
+                    homes.insert(step.inst, write.place);
                     flow.values().var_decl_view(step.inst).initializer
                 }
                 (TirTag::Assign, WriteKind::Replace) => flow.values().assign_view(step.inst).value,
                 _ => continue,
             };
-            homes[value.index()] = Some(write.place);
+            homes.insert(value, write.place);
             last[write.place.0 as usize] = Some(value);
         }
         for (index, place) in flow.places.iter().enumerate() {
             if let super::Place::Token { inst, .. } = place {
-                homes[inst.index()] = Some(PlaceId(index as u32));
+                homes.insert(*inst, PlaceId(index as u32));
                 last[index] = Some(*inst);
             }
         }
@@ -147,7 +147,7 @@ impl CleanupPlan {
                     .position(|p| matches!(p, super::Place::Param { index: n, .. } if *n == index))
                     .map(|index| PlaceId(index as u32))
             } else {
-                homes.get(drop.target.index()).copied().flatten()
+                homes.get(&drop.target).copied()
             };
             if let Some(binding) = drop.binding {
                 if home != Some(binding) {
@@ -180,5 +180,132 @@ impl CleanupPlan {
             }
         }
         Ok(Self { releases, payloads })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::DropOp;
+    use crate::span::Span;
+    use crate::tir::{BindingId, ParamMode, TirBuilder, TirParam, TirRef};
+
+    fn int_parameter(pool: &mut InternPool) -> TirParam {
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            pool.int(),
+            ParamMode::Borrow,
+            Span::EMPTY,
+        )
+    }
+
+    #[test]
+    fn declaration_with_parameter_initializer_resolves_without_drops() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let int = pool.int();
+        let param = int_parameter(&mut pool);
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), int, false);
+        let one = builder.int_const(1, int, Span::EMPTY);
+        let decl = builder.var_decl(local, false, int, one, Span::EMPTY);
+        let replacement = builder.var_decl(local, false, int, TirRef::param(0), Span::EMPTY);
+        let tir = builder.finish(&[decl]);
+        let flow = Flow::build(&tir, &pool);
+        let transformed = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(decl),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect("a parameter initializer is availability-valid");
+        let cleanup = FunctionSidecar::new(main, tir.instructions.len());
+
+        let plan = CleanupPlan::resolve(&transformed, &cleanup, &pool)
+            .expect("parameter operands must not index the instruction arena");
+        assert!(plan.releases.is_empty());
+        assert!(plan.payloads.is_empty());
+    }
+
+    #[test]
+    fn assignment_with_parameter_value_preserves_last_write_storage() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let int = pool.int();
+        let param = int_parameter(&mut pool);
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), int, true);
+        let one = builder.int_const(1, int, Span::EMPTY);
+        let decl = builder.var_decl(local, true, int, one, Span::EMPTY);
+        let two = builder.int_const(2, int, Span::EMPTY);
+        let assign = builder.assign(local, int, two, Span::EMPTY);
+        let replacement = builder.assign(local, int, TirRef::param(0), Span::EMPTY);
+        let tir = builder.finish(&[decl, assign]);
+        let flow = Flow::build(&tir, &pool);
+        let home = flow.resolve(local).expect("local place");
+        let transformed = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(assign),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect("a parameter assignment is availability-valid");
+        let mut cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterStep {
+                inst: ValueId::from_tir(assign),
+            },
+            target: ValueId::from_tir(one),
+            binding: None,
+            span: Span::EMPTY,
+        });
+
+        let plan = CleanupPlan::resolve(&transformed, &cleanup, &pool)
+            .expect("parameter operands must not index the instruction arena");
+        assert_eq!(plan.releases, [ReleaseStorage::Binding(home)]);
+    }
+
+    #[test]
+    fn parameter_match_scrutinee_is_rejected_during_publication() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let field = pool.intern_str("text");
+        let pair = pool.anon_struct(&[(field, pool.str_())]);
+        let param = TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            pair,
+            ParamMode::Move,
+            Span::EMPTY,
+        );
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let text = builder.str_const(pool.intern_str("heap"), pool.str_(), Span::EMPTY);
+        let aggregate = builder.struct_lit(pair, &[(0, text)], Span::EMPTY);
+        let arm = crate::tir::TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: crate::tir::Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: crate::tir::TypedMatchBody::Stmts(&[]),
+        };
+        let matched = builder.match_expr(aggregate, pool.void(), &[arm], Span::EMPTY);
+        let replacement = builder.match_expr(TirRef::param(0), pool.void(), &[arm], Span::EMPTY);
+        let tir = builder.finish(&[matched]);
+        let flow = Flow::build(&tir, &pool);
+
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(matched),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("a parameter match scrutinee must fail checked publication");
+        assert_eq!(error, "malformed Match payload");
     }
 }

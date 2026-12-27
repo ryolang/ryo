@@ -227,10 +227,10 @@ pub(super) fn analyze_if_cascade(
 
     // Schedule arm-conditional Frees for owners that diverge across
     // arms (Valid in some, Moved in others): for each Valid arm, anchor
-    // a Free after that arm's last instruction — the anchor's block
-    // membership gates it to the arm's path. The else-less fallthrough
-    // pseudo-arm deliberately schedules nothing (the post-merge
-    // last-use pass covers owners still Valid at the join).
+    // a Free after its last instruction or at its empty exit — the
+    // anchor's block membership gates it to the arm's path. An else-less
+    // fallthrough needs the exit drop when another arm moves the owner:
+    // the merged state is Moved, so the post-merge last-use pass skips it.
     {
         let is_tracked = |_own: &Ownership, owner: Owner| match owner.inst_value(w.flow) {
             Some(_) => true,
@@ -262,16 +262,26 @@ pub(super) fn analyze_if_cascade(
                 if !falls_through[i] {
                     continue;
                 }
-                if matches!(s.states.get(&owner), Some(OwnerState::Valid))
-                    && let Some(after) = arm_lasts[i]
-                {
-                    sidecar.drops.push(DropOp {
-                        position: DropPosition::AfterStep { inst: after },
-                        target: owner.value(w.flow),
-                        binding: None,
-                        span: span_of(own, owner),
-                    });
+                if !matches!(s.states.get(&owner), Some(OwnerState::Valid)) {
+                    continue;
                 }
+                let position = match arm_lasts[i] {
+                    Some(after) => DropPosition::AfterStep { inst: after },
+                    None => {
+                        let Some(&exit) = arm_regions[i].iter().rev().find(|&&block| {
+                            matches!(w.flow.term(block), Terminator::Goto { target } if *target == join)
+                        }) else {
+                            continue;
+                        };
+                        DropPosition::PreTerminator { block: exit }
+                    }
+                };
+                sidecar.drops.push(DropOp {
+                    position,
+                    target: owner.value(w.flow),
+                    binding: None,
+                    span: span_of(own, owner),
+                });
             }
         }
     }

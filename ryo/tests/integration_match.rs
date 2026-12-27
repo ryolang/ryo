@@ -1242,3 +1242,23 @@ fn rejected_lowercase_payload_skips_statement_body_diagnostics() {
         "recovered arm must not add semantic diagnostics: {stderr}"
     );
 }
+
+const SIBLING_MATCH_RETURN: &str = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+#[test]
+fn sibling_match_assignment_preserves_return_cleanup_jit() {
+    assert_ryo_output(
+        "sibling_match_assignment_return.ryo",
+        SIBLING_MATCH_RETURN,
+        "7 replacement payload that needs heap storage",
+    );
+}
+
+#[test]
+fn sibling_match_assignment_preserves_return_cleanup_aot() {
+    assert_match_aot_output(
+        "sibling_match_assignment_return_aot.ryo",
+        SIBLING_MATCH_RETURN,
+        "7 replacement payload that needs heap storage",
+    );
+}

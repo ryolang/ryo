@@ -1,6 +1,7 @@
 use super::super::*;
 use super::common::*;
 use ryo_core::declaration::DeclId;
+use ryo_core::flow::DropPosition;
 
 #[test]
 fn branch_ids_unique_across_post_loop_if() {
@@ -515,6 +516,60 @@ fn main():
         tir.inst(owner_frees[0].position.anchor_inst().unwrap()).tag,
         ryo_core::tir::TirTag::Var,
         "owner Free anchors after the post-branch read"
+    );
+}
+
+#[test]
+fn false_arm_move_does_not_cover_join_return_cleanup() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(consume: bool):\n\towned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif consume:\n\t\ttake(owned)\n\treturn\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let finish_idx = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "finish")
+        .expect("finish's TIR");
+    let tir = &tirs[finish_idx];
+    let owned_name = pool.intern_str("owned");
+    let owned_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == owned_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("owned's initializer");
+    let if_stmt = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("if before the return");
+    let flow = build_flow(tir, pool);
+    let else_block = flow
+        .branch_arm_blocks(ValueId::from_tir(if_stmt))
+        .else_block;
+    let f = take_function_sidecar(&mut sidecar, tirs[finish_idx].decl);
+    assert_eq!(
+        f.drops
+            .iter()
+            .filter(|drop| {
+                drop.target == owned_init
+                    && matches!(
+                        drop.position,
+                        DropPosition::PreTerminator { block } if block == else_block
+                    )
+            })
+            .count(),
+        1,
+        "the not-taken path must release the original allocation before the joined return: {:?}",
+        f.drops
     );
 }
 

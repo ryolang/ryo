@@ -100,18 +100,21 @@ pub(crate) fn schedule_return_epilogue_frees(
                 continue;
             }
             // Superseded-by-reassign: the owner is a value of a binding
-            // that an on-path Assign BEFORE this return reseated away
-            // (to a DIFFERENT value), and that Assign is certain to have
-            // executed — it is not inside a loop the return sits
-            // outside of (a zero-iteration path skips the reassign, so
-            // the owner may still hold this value at the return). The
+            // that an Assign BEFORE this return reseated away (to a
+            // DIFFERENT value) on a path reaching the return. The Assign's
+            // displacement Free covers that path; conditional reseat and
+            // same-binding cleanup cover paths around it. A sibling-arm
+            // Assign cannot reach this return and must not suppress its
+            // epilogue. A reassign inside a loop the return sits outside of
+            // does not count: a zero-iteration path skips it, so the owner
+            // may still hold this value at the return. The
             // reassign's displacement Free (`free_on_reassign`) already
             // released this buffer at the store, so an epilogue Free
             // here would double-free it. Identity is by binding: a
             // same-named shadow's reassigns target a different binding
             // and must not suppress this owner's cleanup.
             let superseded = return_owner_was_superseded(
-                regions,
+                flow,
                 own,
                 &path,
                 order,
@@ -314,7 +317,7 @@ fn return_has_direct_covering_drop(
 }
 
 fn return_owner_was_superseded(
-    regions: &FlowRegions,
+    flow: &Flow,
     own: &Ownership,
     path: &ReturnPath<'_>,
     order: &[u32],
@@ -326,8 +329,15 @@ fn return_owner_was_superseded(
         .loop_nesting
         .ancestors_innermost_first(return_stmt)
         .collect();
-    let certainly_executed = |assign: ValueId| {
+    let can_reach_return = |assign: ValueId| {
+        let reaches_return = flow.step_block_of(assign).is_some_and(|assign_block| {
+            path.return_block.is_some_and(|return_block| {
+                assign_block == return_block
+                    || return_block_reachable(flow, assign_block, return_block)
+            })
+        });
         path.on_path.contains(&assign)
+            && reaches_return
             && !own
                 .loop_nesting
                 .ancestors_innermost_first(assign)
@@ -337,8 +347,8 @@ fn return_owner_was_superseded(
         reassign_orders.get(&binding).is_some_and(|assigns| {
             assigns.iter().any(|&assign| {
                 order[assign.index()] < order[return_stmt.index()]
-                    && certainly_executed(assign)
-                    && regions.assign_view(assign).value != owner
+                    && can_reach_return(assign)
+                    && flow.values().assign_view(assign).value != owner
             })
         })
     })

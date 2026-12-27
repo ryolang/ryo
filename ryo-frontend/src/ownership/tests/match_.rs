@@ -456,6 +456,67 @@ fn local_before_returning_match_is_freed_once() {
 }
 
 #[test]
+fn sibling_match_assignment_does_not_suppress_return_cleanup() {
+    let src = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let finish_idx = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "finish")
+        .expect("finish's TIR");
+    let tir = &tirs[finish_idx];
+    let owned_name = pool.intern_str("owned");
+    let owned_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == owned_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("owned's initializer");
+    let matched = find_match(tir);
+    let early_return = tir
+        .match_view(matched)
+        .arm(1)
+        .body
+        .stmts()
+        .find(|&stmt| tir.inst(stmt).tag == ryo_core::tir::TirTag::ReturnVoid)
+        .expect("false-arm return");
+    let f = take_function_sidecar(&mut sidecar, tirs[finish_idx].decl);
+    assert_eq!(
+        f.free_on_reassign
+            .iter()
+            .flatten()
+            .filter(|&&target| target == owned_init)
+            .count(),
+        1,
+        "the replacing arm must displace the original allocation: {:?}",
+        f.free_on_reassign
+    );
+    assert_eq!(
+        f.drops
+            .iter()
+            .filter(|drop| {
+                drop.target == owned_init
+                    && drop.position.anchor_inst() == Some(ValueId::from_tir(early_return))
+            })
+            .count(),
+        1,
+        "the sibling return must release the original allocation exactly once: {:?}",
+        f.drops
+    );
+}
+
+#[test]
 fn local_before_all_returning_match_arms_is_freed_once() {
     // A local must be released when every match arm returns.
     let src = "fn finish(flag: bool):\n\towned = int_to_str(17) + \" return payload that needs heap storage\"\n\tmatch flag:\n\t\ttrue:\n\t\t\treturn\n\t\tfalse:\n\t\t\treturn\n\nfn main():\n\tfinish(true)\n\tfinish(false)\n";

@@ -274,6 +274,51 @@ fn backend_selects_cleanup_by_declaration_after_reorder() {
 }
 
 #[test]
+fn backend_rejects_reversed_subtraction_from_a_transformed_flow() {
+    let (tirs, flows, context, sidecar) = analyze("fn main():\n\tprint(9 - 4)\n");
+    let (index, lhs, rhs) = tirs[0]
+        .instructions
+        .iter()
+        .enumerate()
+        .find_map(|(index, inst)| match inst.data {
+            ryo_core::tir::TirData::BinOp { lhs, rhs }
+                if inst.tag == ryo_core::tir::TirTag::ISub =>
+            {
+                Some((index, lhs, rhs))
+            }
+            _ => None,
+        })
+        .expect("subtraction instruction");
+    let subtraction = ryo_core::flow::ValueId::from_tir(ryo_core::tir::TirRef::from_raw(
+        u32::try_from(index).unwrap(),
+    ));
+    let transformed = flows[0]
+        .transform()
+        .replace_value(
+            subtraction,
+            ryo_core::tir::TirData::BinOp {
+                lhs: ryo_core::flow::ValueId::from_tir(rhs),
+                rhs: ryo_core::flow::ValueId::from_tir(lhs),
+            },
+        )
+        .finish(context.pool())
+        .expect("reversed subtraction remains availability-valid");
+
+    let error = super::input::require_backend_input(
+        &tirs,
+        std::slice::from_ref(&transformed),
+        &sidecar,
+        context.pool(),
+    )
+    .err()
+    .expect("TIR-backed emission must reject transformed operands");
+    assert!(
+        error.contains("Flow execution changed after publication; rebuild its source body"),
+        "{error}"
+    );
+}
+
+#[test]
 fn backend_rejects_missing_cleanup_artifact_at_raw_input() {
     let (tirs, flows, context, _sidecar) = analyze("fn main():\n\tprint(1)\n");
     let sidecar = ryo_core::ownership::OwnershipSidecar::default();
