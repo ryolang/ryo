@@ -178,14 +178,14 @@ fn break_gate_uses_cfg_dominance_not_textual_order() {
 
 #[test]
 fn break_defensive_emit_match_result_resolves_to_join() {
-    // One match arm contains a nested loop whose break fires BEFORE the
-    // arm produces its value; another arm produces the result. The
-    // result is materialized at the match JOIN, after the Switch — so
-    // the Switch block dominates the nested break but the join does
-    // not. Resolving the MatchResult producer to the Switch (via
-    // term_block_of) lets the defensive emit schedule a Free at that
-    // break for a result the break path never wrote — an unwritten
-    // slot. The gate must resolve MatchResult producers to the join.
+    // One statement match arm contains a nested loop and then returns;
+    // another arm produces the result. The result is materialized at
+    // the match JOIN, after the Switch — so the Switch block dominates
+    // the nested break but the join does not. Resolving the MatchResult
+    // producer to the Switch (via term_block_of) lets the defensive emit
+    // schedule a Free at that break for a result the break path never
+    // wrote — an unwritten slot. The gate must resolve MatchResult
+    // producers to the join.
     // (Consumerless result, manufactured with TirBuilder: sema always
     // gives value matches a consumer, and a consumed result is covered
     // by the anon-temp pass and never reaches this gate.)
@@ -205,6 +205,7 @@ fn break_defensive_emit_match_result_resolves_to_join() {
     //             while true:
     //                 break
     //             "a"
+    //             return
     //         _:
     //             "b"
     let mut tb = TirBuilder::new(main, vec![], void, span);
@@ -213,6 +214,7 @@ fn break_defensive_emit_match_result_resolves_to_join() {
     let inner_break = tb.break_stmt(void, span);
     let inner_loop = tb.while_loop(inner_cond, &[inner_break], void, span);
     let a_val = tb.str_const(pool.intern_str("a"), str_ty, span);
+    let arm_return = tb.return_void(void, span);
     let b_val = tb.str_const(pool.intern_str("b"), str_ty, span);
     let m = tb.match_expr(
         scrut,
@@ -223,7 +225,7 @@ fn break_defensive_emit_match_result_resolves_to_join() {
                 discriminant: Discriminant::Int(0),
                 bindings: &[],
                 guards: &[],
-                body: TypedMatchBody::Stmts(&[inner_loop, a_val]),
+                body: TypedMatchBody::Stmts(&[inner_loop, a_val, arm_return]),
             },
             TypedMatchArm {
                 span,

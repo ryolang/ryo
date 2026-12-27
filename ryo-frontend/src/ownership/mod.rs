@@ -606,6 +606,7 @@ fn try_check_flows_with_optimizations(
 ) -> Result<OwnershipSidecar, OwnershipError> {
     for flow in flows {
         flow.require_analysis(pool)?;
+        flow.require_available(pool)?;
     }
     #[cfg(all(test, debug_assertions))]
     cleanup_validation::clear_test_ownerships();

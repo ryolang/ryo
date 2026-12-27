@@ -1,8 +1,8 @@
 //! CFG-derived operation regions and execution paths for ownership cleanup.
 //!
 //! Construct membership comes from Flow terminators and block boundaries,
-//! with jump edges closing regions. Backward execution paths retain those
-//! jump edges so break/continue/return cleanup sees the actual CFG path.
+//! with jump edges closing regions. Backward execution paths exclude backedge
+//! and jump predecessors, keeping cleanup evidence on the same execution path.
 
 use ryo_core::flow::{BlockId, Flow, Terminator, ValueId, ValueTable};
 use ryo_core::tir::{BindingId, TirTag};
@@ -13,6 +13,7 @@ pub(crate) struct FlowRegions<'a> {
     flow: &'a Flow,
     constructs: HashMap<ValueId, OnceCell<HashSet<ValueId>>>,
     nested: OnceCell<HashSet<ValueId>>,
+    match_nested: OnceCell<HashSet<ValueId>>,
 }
 
 impl std::ops::Deref for FlowRegions<'_> {
@@ -52,7 +53,24 @@ impl<'a> FlowRegions<'a> {
             flow,
             constructs,
             nested: OnceCell::new(),
+            match_nested: OnceCell::new(),
         }
+    }
+
+    fn match_nested_values(&self) -> &HashSet<ValueId> {
+        self.match_nested.get_or_init(|| {
+            let mut nested = HashSet::new();
+            for value in (1..self.flow.values().len() as u32).map(ValueId::from_raw) {
+                if self.tag(value) == TirTag::Match {
+                    nested.extend(
+                        self.construct_values(value)
+                            .into_iter()
+                            .filter(|nested| *nested != value),
+                    );
+                }
+            }
+            nested
+        })
     }
 
     fn nested_values(&self) -> &HashSet<ValueId> {
@@ -514,6 +532,9 @@ impl<'a> FlowRegions<'a> {
         let mut sites = Vec::new();
         for block in self.flow.forward_order() {
             for step in self.flow.block_steps(block) {
+                if self.match_nested_values().contains(&step.inst) {
+                    continue;
+                }
                 let value = match self.tag(step.inst) {
                     TirTag::VarDecl => self.flow.values().var_decl_view(step.inst).initializer,
                     TirTag::Assign => self.flow.values().assign_view(step.inst).value,

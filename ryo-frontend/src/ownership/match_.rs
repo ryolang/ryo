@@ -417,7 +417,7 @@ fn check_arm_result_borrowed(
         Diag::error(
             regions.span(e),
             DiagCode::MatchValueArmBorrowed,
-            "match value arms cannot yield regions borrowed from the caller",
+            "match value arms cannot yield values borrowed from the caller",
         )
         .with_help(
             "yield an owned value in the arm, or restructure with a \

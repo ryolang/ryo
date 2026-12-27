@@ -231,6 +231,114 @@ fn early_return_does_not_duplicate_enclosing_match_owner_cleanup() {
 }
 
 #[test]
+fn unavailable_flow_is_rejected_without_mutating_a_verified_body() {
+    let (valid_tirs, valid_flows, valid_context) =
+        ownership_fixture("fn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n");
+    let valid_pool = valid_context.pool();
+    let expected = check_flows(&valid_flows, valid_pool, &mut DiagSink::new());
+    drop(valid_tirs);
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], int, Span::EMPTY);
+    let scrutinee = builder.bool_const(true, pool.bool_(), Span::EMPTY);
+    let one = builder.int_const(1, int, Span::EMPTY);
+    let two = builder.bool_const(false, pool.bool_(), Span::EMPTY);
+    let match_ = builder.match_expr(
+        scrutinee,
+        int,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(one),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(two),
+            },
+        ],
+        Span::EMPTY,
+    );
+    let ret = builder.unary(TirTag::Return, int, match_, Span::EMPTY);
+    let tir = builder.finish(&[ret]);
+    let malformed = Flow::build(&tir, &pool);
+    malformed
+        .require_analysis(&pool)
+        .expect("the malformed body is consistently stamped");
+    assert!(malformed.require_available(&pool).is_err());
+
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_flow(&malformed, &pool, &mut DiagSink::new())
+    }));
+    assert!(
+        rejected.is_err(),
+        "the Flow-only ownership boundary must reject unavailable operations"
+    );
+
+    valid_flows[0].require_available(valid_pool).unwrap();
+    let actual = check_flows(&valid_flows, valid_pool, &mut DiagSink::new());
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn e0138_diagnostic_preserves_value_wording() {
+    let src = "fn show(s: str) -> str:\n\tresult = match true:\n\t\ttrue: s\n\t\tfalse: \"other\"\n\treturn result\n";
+    let diags = check_src(src);
+    let diag = diags
+        .iter()
+        .find(|diag| diag.code == DiagCode::MatchValueArmBorrowed)
+        .expect("E0138 diagnostic");
+    assert_eq!(
+        diag.message,
+        "match value arms cannot yield values borrowed from the caller"
+    );
+}
+
+#[test]
+fn match_arm_copies_do_not_create_warning_sites() {
+    let src = concat!(
+        "fn main():\n",
+        "\traw = \"0123456789012345678901234567890123456789\" + \"!\"\n",
+        "\tview = raw[0:2]\n",
+        "\tmatch true:\n",
+        "\t\ttrue:\n",
+        "\t\t\tcopy = str(view)\n",
+        "\t\t\tbyte_copy = raw.to_bytes()\n",
+        "\t\t\tprint(copy)\n",
+        "\t\t\tprint(byte_copy)\n",
+        "\t\tfalse:\n",
+        "\t\t\tprint(\"no\")\n",
+        "\tif true:\n",
+        "\t\tcopy = str(view)\n",
+        "\t\tprint(copy)\n",
+        "\tmut i = 0\n",
+        "\twhile i < 1:\n",
+        "\t\tcopy = str(view)\n",
+        "\t\tprint(copy)\n",
+        "\t\ti += 1\n",
+    );
+    let diags = check_src(src);
+    let materialize: Vec<_> = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::RedundantMaterialize)
+        .collect();
+    assert_eq!(
+        materialize.len(),
+        2,
+        "only the if and loop copies should warn: {diags:?}"
+    );
+    assert!(materialize[0].span.start < materialize[1].span.start);
+    assert_eq!(w0004_count(&diags), 0, "match-arm bytes copy: {diags:?}");
+}
+
+#[test]
 fn diagnostics_match_without_tir() {
     assert_matches_without_tir(concat!(
         "fn earlier():\n",
