@@ -380,6 +380,7 @@ pub struct Flow {
     layout_context: crate::artifact::ArtifactId,
     pub entry: BlockId,
     implicit_fallthrough: Option<BlockId>,
+    values: ValueTable,
     pub blocks: Vec<FlowBlock>,
     /// Steps in global evaluation order; each block's range is its
     /// header's `steps_start`/`steps_len`.
@@ -441,12 +442,20 @@ struct InstMeta {
 
 pub mod cleanup;
 mod inspect;
+mod values;
+pub use values::{ValueId, ValueTable};
+#[cfg(test)]
+mod value_tests;
 mod version;
 
 impl Flow {
     /// Identity of this execution representation version.
     pub fn identity(&self) -> crate::artifact::ArtifactId {
         self.identity
+    }
+
+    pub fn values(&self) -> &ValueTable {
+        &self.values
     }
 
     /// Reject indices interpreted through another interned layout context.

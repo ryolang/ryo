@@ -1427,6 +1427,7 @@ impl FlowBuilder<'_> {
                     .into_iter()
                     .map(|t| t.expect("validated above"))
                     .collect(),
+                values: super::ValueTable::from_tir(self.tir),
                 places: self.places,
                 binding_places: self.binding_places,
                 extra: self.extra,
@@ -1566,6 +1567,7 @@ impl FlowBuilder<'_> {
                 .into_iter()
                 .map(|t| t.expect("validated above"))
                 .collect(),
+            values: super::ValueTable::from_tir(self.tir),
             places: self.places,
             binding_places: self.binding_places,
             extra: self.extra,
