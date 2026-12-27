@@ -427,41 +427,72 @@ impl ExtraValue for ParamMode {
 // ---------- Instruction data ----------
 
 /// Per-instruction inline payload. Same shape as UIR's
-/// [`crate::uir::InstData`] but parameterized over [`TirRef`].
+/// [`crate::uir::InstData`], parameterized over its value handle.
 #[derive(Debug, Clone, Copy)]
-pub enum TirData {
+pub enum TirData<R = TirRef> {
     None,
     Int(i64),
     Float(f64),
     Str(StringId),
     Bool(bool),
     Var(BindingId),
-    UnOp(TirRef),
+    UnOp(R),
     BinOp {
-        lhs: TirRef,
-        rhs: TirRef,
+        lhs: R,
+        rhs: R,
     },
     /// Slice projection. Bounds `None` for shorthands (codegen
     /// substitutes 0 / len-of-base).
     Slice {
-        base: TirRef,
-        start: Option<TirRef>,
-        end: Option<TirRef>,
+        base: R,
+        start: Option<R>,
+        end: Option<R>,
     },
     /// Field access (M9): object + canonical (declaration-order)
     /// field index. Two 32-bit handles, so this stays inline.
     FieldAccess {
-        object: TirRef,
+        object: R,
         field_index: u32,
     },
     Extra(ExtraRange),
 }
 
+impl<R> TirData<R> {
+    pub fn map_refs<S>(self, mut map: impl FnMut(R) -> S) -> TirData<S> {
+        match self {
+            Self::None => TirData::None,
+            Self::Int(value) => TirData::Int(value),
+            Self::Float(value) => TirData::Float(value),
+            Self::Str(value) => TirData::Str(value),
+            Self::Bool(value) => TirData::Bool(value),
+            Self::Var(binding) => TirData::Var(binding),
+            Self::UnOp(value) => TirData::UnOp(map(value)),
+            Self::BinOp { lhs, rhs } => TirData::BinOp {
+                lhs: map(lhs),
+                rhs: map(rhs),
+            },
+            Self::Slice { base, start, end } => TirData::Slice {
+                base: map(base),
+                start: start.map(&mut map),
+                end: end.map(&mut map),
+            },
+            Self::FieldAccess {
+                object,
+                field_index,
+            } => TirData::FieldAccess {
+                object: map(object),
+                field_index,
+            },
+            Self::Extra(range) => TirData::Extra(range),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub struct TypedInst {
+pub struct TypedInst<R = TirRef> {
     pub tag: TirTag,
     pub ty: TypeId,
-    pub data: TirData,
+    pub data: TirData<R>,
 }
 
 // ---------- Function bodies ----------

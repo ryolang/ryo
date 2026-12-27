@@ -36,10 +36,10 @@ pub mod call_extra {
     use crate::tir::{ParamMode, TirRef};
     use crate::types::StringId;
 
-    pub struct CallView<'a> {
+    pub struct CallView<'a, R = TirRef> {
         pub callee: Option<DeclId>,
         pub name: StringId,
-        pub args: ExtraList<'a, TirRef>,
+        pub args: ExtraList<'a, R>,
         /// Per-argument call convention, parallel to `args`. Stamped by
         /// sema from each callee parameter's `mode` field.
         pub modes: ExtraList<'a, ParamMode>,
@@ -90,7 +90,11 @@ pub mod call_extra {
         }
     }
 
-    pub fn try_decode(words: &[u32]) -> Option<CallView<'_>> {
+    pub fn try_decode(words: &[u32]) -> Option<CallView<'_, TirRef>> {
+        try_decode_value(words)
+    }
+
+    pub fn try_decode_value<R: ExtraValue>(words: &[u32]) -> Option<CallView<'_, R>> {
         let header = words.get(..4)?;
         let argc = header[3] as usize;
         let args_end = 4usize.checked_add(argc)?;
@@ -121,7 +125,11 @@ pub mod call_extra {
     }
 
     /// Decode a `Call` payload from its words.
-    pub fn decode<'a>(words: &'a [u32]) -> CallView<'a> {
+    pub fn decode(words: &[u32]) -> CallView<'_, TirRef> {
+        decode_value(words)
+    }
+
+    pub fn decode_value<'a, R: ExtraValue>(words: &'a [u32]) -> CallView<'a, R> {
         if let Some(&argc) = words.get(3) {
             let argc = argc as usize;
             if let Some(args_end) = 4usize.checked_add(argc)
@@ -133,7 +141,7 @@ pub mod call_extra {
                 }
             }
         }
-        try_decode(words).expect("malformed Call payload")
+        try_decode_value(words).expect("malformed Call payload")
     }
 }
 

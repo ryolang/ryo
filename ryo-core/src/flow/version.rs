@@ -9,6 +9,7 @@ impl Flow {
         let mut hash = StampHasher::default();
         self.entry.hash(&mut hash);
         self.implicit_fallthrough.hash(&mut hash);
+        self.values.representation_stamp().hash(&mut hash);
         self.blocks.hash(&mut hash);
         self.steps.hash(&mut hash);
         self.terms.hash(&mut hash);
