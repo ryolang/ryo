@@ -655,10 +655,10 @@ impl Tir {
             _ => unreachable!("Match must carry TirData::Extra"),
         };
         let slice = &self.extra[range.as_range()];
-        let arm_count = slice[match_extra::ARM_COUNT] as usize;
-        let wire = &slice[match_extra::ARMS_START..];
         #[cfg(debug_assertions)]
         {
+            let arm_count = slice[match_extra::ARM_COUNT] as usize;
+            let wire = &slice[match_extra::ARMS_START..];
             let mut pos = 0;
             for _ in 0..arm_count {
                 debug_assert!(pos < wire.len(), "match arm_count exceeds wire");
