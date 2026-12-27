@@ -4,7 +4,7 @@
 //! with jump edges closing regions. Backward execution paths exclude backedge
 //! and jump predecessors, keeping cleanup evidence on the same execution path.
 
-use ryo_core::flow::{BlockId, Flow, Terminator, ValueId, ValueTable};
+use ryo_core::flow::{BlockId, Flow, Place, Terminator, ValueId, ValueTable};
 use ryo_core::tir::{BindingId, TirTag};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -172,6 +172,7 @@ impl<'a> FlowRegions<'a> {
             }
             values.extend(self.flow.term_payload(block));
         }
+        self.extend_nested_token_values(&mut values);
         values
     }
 
@@ -229,6 +230,40 @@ impl<'a> FlowRegions<'a> {
                     Ok(())
                 })
                 .expect("verified Flow operands");
+        }
+    }
+
+    // Owner-token instructions have no Flow step; attach them to their match arm.
+    fn extend_token_values(
+        &self,
+        match_inst: ValueId,
+        arm_index: Option<usize>,
+        values: &mut HashSet<ValueId>,
+    ) {
+        let view = self.flow.values().match_view(match_inst);
+        for &place in self.flow.token_places(match_inst) {
+            let Place::Token { inst, binding, .. } = self.flow.place(place) else {
+                continue;
+            };
+            let in_arm = arm_index.is_none_or(|index| {
+                view.arm(index)
+                    .bindings()
+                    .any(|candidate| candidate.id == *binding)
+            });
+            if in_arm {
+                values.insert(*inst);
+            }
+        }
+    }
+
+    fn extend_nested_token_values(&self, values: &mut HashSet<ValueId>) {
+        let matches: Vec<_> = values
+            .iter()
+            .copied()
+            .filter(|&value| self.tag(value) == TirTag::Match)
+            .collect();
+        for match_inst in matches {
+            self.extend_token_values(match_inst, None, values);
         }
     }
 
@@ -350,7 +385,7 @@ impl<'a> FlowRegions<'a> {
         }
         let target_order = self.flow.order_of(target).unwrap_or(u32::MAX);
         let mut values = HashSet::new();
-        for block in blocks {
+        for &block in &blocks {
             values.extend(
                 self.flow
                     .block_steps(block)
@@ -362,6 +397,24 @@ impl<'a> FlowRegions<'a> {
                     }),
             );
             values.extend(self.flow.term_payload(block));
+        }
+        let matches: Vec<_> = values
+            .iter()
+            .copied()
+            .filter(|&value| self.tag(value) == TirTag::Match)
+            .collect();
+        for match_inst in matches {
+            let Some(switch_block) = self.flow.term_block_of(match_inst) else {
+                continue;
+            };
+            let Terminator::Switch { arms, .. } = self.flow.term(switch_block) else {
+                continue;
+            };
+            for (arm_index, raw) in arms.as_range().enumerate() {
+                if blocks.contains(&BlockId(self.flow.extra[raw])) {
+                    self.extend_token_values(match_inst, Some(arm_index), &mut values);
+                }
+            }
         }
         values.insert(target);
         values
@@ -417,6 +470,7 @@ impl<'a> FlowRegions<'a> {
             values.extend(self.flow.block_steps(block).iter().map(|step| step.inst));
             values.extend(self.flow.term_payload(block));
         }
+        self.extend_nested_token_values(&mut values);
         values
     }
 
@@ -452,6 +506,7 @@ impl<'a> FlowRegions<'a> {
             );
             values.extend(self.flow.term_payload(candidate));
         }
+        self.extend_token_values(match_inst, Some(arm_index), &mut values);
         values
     }
 

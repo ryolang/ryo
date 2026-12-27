@@ -1042,6 +1042,49 @@ fn dead_payload_in_continue_arm_is_freed_before_continue() {
 }
 
 #[test]
+fn live_payload_in_conditional_continue_arm_is_freed_once() {
+    let src = "enum Item:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 4:\n\t\ti += 1\n\t\titem = match i:\n\t\t\t1: Item.Text(int_to_str(i) + \" first payload that needs heap storage\")\n\t\t\t2: Item.Text(int_to_str(i) + \" second payload that needs heap storage\")\n\t\t\t_: Item.Empty\n\t\tmatch item:\n\t\t\tText(payload):\n\t\t\t\tif i == 1:\n\t\t\t\t\tcontinue\n\t\t\t\tprint(payload + \"\\n\")\n\t\t\tEmpty:\n\t\t\t\tprint(\"empty\\n\")\n\tprint(\"done\\n\")\n";
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let pool = context.pool();
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let consuming_match = (1..tirs[0].instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
+        .find(|&r| {
+            tirs[0].inst(r).tag == ryo_core::tir::TirTag::Match
+                && !tirs[0].match_by_move_owner_refs(r, pool).is_empty()
+        })
+        .expect("the match that moves `payload`");
+    let token = tirs[0]
+        .match_by_move_owner_refs(consuming_match, pool)
+        .into_iter()
+        .next()
+        .expect("one by-move owner token for `payload`");
+    let continue_inst = (1..tirs[0].instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
+        .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::Continue)
+        .expect("the conditional continue");
+    let f = main_sidecar(&mut sidecar, &tirs, pool);
+    let continue_frees: Vec<_> = f
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.target == token
+                && drop.position.anchor_inst() == Some(ValueId::from_tir(continue_inst))
+        })
+        .collect();
+    assert_eq!(
+        continue_frees.len(),
+        1,
+        "exactly one release for the payload on the continue path; got {continue_frees:?}"
+    );
+}
+
+#[test]
 fn borrowed_param_arm_result_rejected_e0138() {
     // P1 (memory-safety): an expression arm yielding a borrowed
     // parameter hands caller-owned storage to the match result binding

@@ -1262,3 +1262,23 @@ fn sibling_match_assignment_preserves_return_cleanup_aot() {
         "7 replacement payload that needs heap storage",
     );
 }
+
+const CONDITIONAL_CONTINUE_PAYLOAD: &str = "enum Item:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 4:\n\t\ti += 1\n\t\titem = match i:\n\t\t\t1: Item.Text(int_to_str(i) + \" first payload that needs heap storage\")\n\t\t\t2: Item.Text(int_to_str(i) + \" second payload that needs heap storage\")\n\t\t\t_: Item.Empty\n\t\tmatch item:\n\t\t\tText(payload):\n\t\t\t\tif i == 1:\n\t\t\t\t\tcontinue\n\t\t\t\tprint(payload + \"\\n\")\n\t\t\tEmpty:\n\t\t\t\tprint(\"empty\\n\")\n\tprint(\"done\\n\")\n";
+
+#[test]
+fn conditional_continue_releases_live_payload_jit() {
+    assert_ryo_output(
+        "conditional_continue_live_payload.ryo",
+        CONDITIONAL_CONTINUE_PAYLOAD,
+        "2 second payload that needs heap storage\nempty\nempty\ndone\n",
+    );
+}
+
+#[test]
+fn conditional_continue_releases_live_payload_aot() {
+    assert_match_aot_output(
+        "conditional_continue_live_payload_aot.ryo",
+        CONDITIONAL_CONTINUE_PAYLOAD,
+        "2 second payload that needs heap storage\nempty\nempty\ndone\n",
+    );
+}
