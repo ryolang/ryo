@@ -780,3 +780,501 @@ fn direct_parameter_field_assignment_target() {
     let flow = transformed(&flow, &pool, target, replacement);
     assert_clean(&flow, &pool);
 }
+
+#[test]
+fn same_typed_destructure_rebuild_preserves_cleanup() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let field = pool.intern_str("field");
+    let pair = pool.anon_struct(&[(field, str_ty)]);
+    let main = pool.intern_str("main");
+    let mut builder = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let binding = test_declare(&mut builder, field, str_ty, false);
+    let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+    let aggregate = builder.struct_lit(pair, &[(0, first)], Span::EMPTY);
+    let other = builder.str_const(pool.intern_str("other"), str_ty, Span::EMPTY);
+    let replacement = builder.struct_lit(pair, &[(0, other)], Span::EMPTY);
+    let token = builder.field_access(aggregate, 0, str_ty, Span::EMPTY);
+    let owner = builder.destructure(aggregate, &[(0, Some(binding), str_ty)], Span::EMPTY);
+    let replacement_token = builder.field_access(replacement, 0, str_ty, Span::EMPTY);
+    let other_stmt = builder.unary(TirTag::ExprStmt, pool.void(), replacement, Span::EMPTY);
+    let mut tir = builder.finish(&[other_stmt, owner]);
+    let owner_range = match tir.inst(owner).data {
+        TirData::Extra(range) => range,
+        _ => panic!("destructure must carry an extra payload"),
+    };
+    let replacement_range = ExtraRange {
+        offset: tir.extra.len() as u32,
+        len: owner_range.len,
+    };
+    let words = tir.extra[owner_range.as_range()].to_vec();
+    tir.extra.extend_from_slice(&words);
+    tir.extra[replacement_range.offset as usize] = replacement.raw();
+    let flow = Flow::build(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(token),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_token))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(owner),
+            TirData::Extra(replacement_range).map_refs(ValueId::from_tir),
+        )
+        .finish(&pool)
+        .expect("rebuilt token provenance must publish");
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_declaration_then_reseat_uses_current_home() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, true, str_ty, first, Span::EMPTY);
+    let second = builder.str_const(pool.intern_str("second"), str_ty, Span::EMPTY);
+    let assignment = builder.assign(local, str_ty, second, Span::EMPTY);
+    let replacement = builder.var_decl(local, true, str_ty, TirRef::param(0), Span::EMPTY);
+    let tir = builder.finish(&[decl, assignment]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, decl, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    let home = flow.resolve(local).expect("destination home");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
+        .expect("declaration reseat cleanup must resolve");
+    for (drop, storage) in sidecar.drops.iter().zip(&plan.releases) {
+        if drop.target == decl {
+            assert_eq!(
+                drop.position,
+                ryo_core::flow::DropPosition::BeforeStep {
+                    inst: ValueId::from_tir(assignment)
+                },
+                "the old declaration value must be released before overwrite: {drop:?}"
+            );
+            assert_eq!(
+                *storage,
+                ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+            );
+        } else if drop.target == second {
+            assert_eq!(
+                *storage,
+                ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+            );
+        }
+    }
+}
+
+fn range_bound_fixture(computed: bool) -> (Flow, InternPool) {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        int,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let loop_var = test_declare(&mut builder, pool.intern_str("i"), int, true);
+    let read = builder.var(BindingId::from_index(0), int, Span::EMPTY);
+    let one = builder.int_const(1, int, Span::EMPTY);
+    let start = if computed {
+        builder.binary(TirTag::IAdd, int, read, one, Span::EMPTY)
+    } else {
+        read
+    };
+    let replacement = if computed {
+        builder.binary(TirTag::IAdd, int, TirRef::param(0), one, Span::EMPTY)
+    } else {
+        TirRef::param(0)
+    };
+    let end = builder.int_const(2, int, Span::EMPTY);
+    let break_inst = builder.break_stmt(pool.void(), Span::EMPTY);
+    let target = builder.for_range(
+        loop_var,
+        start,
+        end,
+        &[break_inst],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let replacement_loop = (!computed).then(|| {
+        builder.for_range(
+            loop_var,
+            replacement,
+            end,
+            &[break_inst],
+            pool.void(),
+            Span::EMPTY,
+        )
+    });
+    let tir = builder.finish(&[target]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = if computed {
+        flow.transform().replace_value(
+            ValueId::from_tir(start),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+    } else {
+        flow.transform().replace_value(
+            ValueId::from_tir(target),
+            flow.values()
+                .inst(ValueId::from_tir(
+                    replacement_loop.expect("replacement loop"),
+                ))
+                .data,
+        )
+    };
+    let flow = flow
+        .finish(&pool)
+        .expect("direct range bounds must publish");
+    (flow, pool)
+}
+
+#[test]
+fn direct_parameter_range_bound() {
+    let (flow, pool) = range_bound_fixture(false);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_computed_range_bound() {
+    let (flow, pool) = range_bound_fixture(true);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn direct_parameter_if_condition_is_rejected() {
+    let mut pool = InternPool::new();
+    let bool_ty = pool.bool_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        bool_ty,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let condition = builder.var(BindingId::from_index(0), bool_ty, Span::EMPTY);
+    let target = builder.if_stmt(condition, &[], &[], None, pool.void(), Span::EMPTY);
+    let replacement = builder.if_stmt(TirRef::param(0), &[], &[], None, pool.void(), Span::EMPTY);
+    let tir = builder.finish(&[target]);
+    let flow = Flow::build(&tir, &pool);
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect_err("direct If conditions are excluded by checked publication");
+    assert_eq!(error, "Flow terminator condition does not match its IfStmt");
+}
+
+#[test]
+fn direct_parameter_read_after_reassignment_uses_current_owner() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, false);
+    let initial = builder.str_const(pool.intern_str("heap payload"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, false, str_ty, initial, Span::EMPTY);
+    let read = builder.var(local, str_ty, Span::EMPTY);
+    let assignment = builder.assign(BindingId::from_index(0), str_ty, read, Span::EMPTY);
+    let parameter_read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let callee = pool.intern_str("take");
+    let call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &[parameter_read],
+        &[ParamMode::Move],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let replacement = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &[TirRef::param(0)],
+        &[ParamMode::Move],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, assignment, call]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, call, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    let local_home = flow.resolve(local).expect("local home");
+    assert!(
+        sidecar
+            .transfers
+            .iter()
+            .any(|transfer| transfer.source == local_home),
+        "the direct parameter read must use the reassigned local owner: {:?}",
+        sidecar.transfers
+    );
+}
+
+#[test]
+fn direct_parameter_concat_reassignment_records_consumed_lhs() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let suffix = builder.str_const(pool.intern_str(" suffix"), str_ty, Span::EMPTY);
+    let concat = builder.binary(TirTag::StrConcat, str_ty, read, suffix, Span::EMPTY);
+    let replacement = builder.binary(
+        TirTag::StrConcat,
+        str_ty,
+        TirRef::param(0),
+        suffix,
+        Span::EMPTY,
+    );
+    let assignment = builder.assign(BindingId::from_index(0), str_ty, concat, Span::EMPTY);
+    let tir = builder.finish(&[assignment]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, concat, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    assert_eq!(
+        sidecar.consumed_concat_lhs[assignment.index()],
+        Some(ValueId::from_tir(concat)),
+        "direct parameter lhs must preserve consuming-concat classification: {:?}",
+        sidecar.consumed_concat_lhs
+    );
+}
+
+#[test]
+fn direct_parameter_bound_slice_base() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let int = pool.int();
+    let view = pool.str_view();
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let start = builder.int_const(0, int, Span::EMPTY);
+    let end = builder.int_const(1, int, Span::EMPTY);
+    let target = builder.slice(read, Some(start), Some(end), view, Span::EMPTY);
+    let replacement = builder.slice(TirRef::param(0), Some(start), Some(end), view, Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), view, false);
+    let decl = builder.var_decl(local, false, view, target, Span::EMPTY);
+    let tir = builder.finish(&[decl]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, target, replacement);
+    assert_clean(&flow, &pool);
+}
+
+#[test]
+fn nested_by_move_tokens_are_available_on_continue_path() {
+    let src = "enum Inner:\n\tBoth(str, str)\n\tEmpty\n\nenum Outer:\n\tBoth(Inner, str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\touter = Outer.Both(Inner.Both(int_to_str(i) + \" inner\", int_to_str(i) + \" outer\"), int_to_str(i) + \" sibling\")\n\t\tmatch outer:\n\t\t\tBoth(inner, sibling):\n\t\t\t\tmatch inner:\n\t\t\t\t\tBoth(payload, other):\n\t\t\t\t\t\tif i == 1:\n\t\t\t\t\t\t\tcontinue\n\t\t\t\t\t\tprint(payload + \"\\n\")\n\t\t\t\t\t\tprint(other + \"\\n\")\n\t\t\t\t\t\tprint(sibling + \"\\n\")\n\t\t\t\t\tEmpty:\n\t\t\t\t\t\tprint(\"empty\\n\")\n\t\t\tEmpty:\n\t\t\t\tprint(\"empty\\n\")\n";
+    let (diags, _sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "nested token cleanup must be complete: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let flow = build_flow(&tirs[0], pool);
+    let continue_inst = (1..tirs[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tirs[0].inst(r).tag == TirTag::Continue)
+        .expect("continue instruction");
+    let regions = FlowRegions::new(&flow);
+    let path = regions.path_to(ValueId::from_tir(continue_inst));
+    let mut token_count = 0;
+    for (owner, places) in flow.token_places_iter() {
+        for &place in places {
+            let ryo_core::flow::Place::Token { inst, .. } = flow.place(place) else {
+                continue;
+            };
+            token_count += 1;
+            assert!(
+                path.contains(inst),
+                "token {inst:?} owned by {owner:?} is missing from continue cleanup evidence: {path:?}"
+            );
+        }
+    }
+    assert_eq!(
+        token_count, 4,
+        "expected two tokens per nested match: {path:?}"
+    );
+}
+
+#[test]
+fn direct_parameter_declaration_conditional_reseat_storage() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let main = pool.intern_str("main");
+    let params = vec![
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        ),
+        TirParam::new(
+            BindingId::from_index(1),
+            pool.intern_str("take"),
+            bool_ty,
+            ParamMode::Borrow,
+            Span::EMPTY,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, pool.void(), Span::EMPTY);
+    let local = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+    let decl = builder.var_decl(local, true, str_ty, first, Span::EMPTY);
+    let replacement = builder.var_decl(local, true, str_ty, TirRef::param(0), Span::EMPTY);
+    let second = builder.str_const(pool.intern_str("second"), str_ty, Span::EMPTY);
+    let assignment = builder.assign(local, str_ty, second, Span::EMPTY);
+    let condition = builder.var(BindingId::from_index(1), bool_ty, Span::EMPTY);
+    let if_inst = builder.if_stmt(
+        condition,
+        &[assignment],
+        &[],
+        None,
+        pool.void(),
+        Span::EMPTY,
+    );
+    let read = builder.var(local, str_ty, Span::EMPTY);
+    let callee = pool.intern_str("print");
+    let print = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        callee,
+        &[read],
+        &[ParamMode::Borrow],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[decl, if_inst, print]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, decl, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    let home = flow.resolve(local).expect("destination home");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
+        .expect("conditional declaration cleanup must resolve");
+    for (drop, storage) in sidecar.drops.iter().zip(&plan.releases) {
+        if drop.target == decl || drop.target == second {
+            assert_eq!(
+                *storage,
+                ryo_core::flow::cleanup::ReleaseStorage::Binding(home),
+                "path-specific current-home storage expected for {drop:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_error_union_match_scrutinee_is_rejected() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let error_name = pool.intern_str("E");
+    let error = pool.declare_error(ryo_core::declaration::DeclId::synthetic(0), error_name);
+    pool.define_error(
+        error,
+        EnumVariantDef {
+            name: error_name,
+            kind: VariantKind::Unit,
+            fields: vec![],
+        },
+    );
+    let set = pool.error_set(&[error]);
+    let union = pool.error_union(set, str_ty);
+    let main = pool.intern_str("main");
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        union,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let error_value = builder.enum_lit(error, 0, false, &[], Span::EMPTY);
+    let scrutinee = builder.error_union_coerce(error_value, union, Span::EMPTY);
+    let target = builder.match_expr(
+        scrutinee,
+        pool.void(),
+        &[ryo_core::tir::TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: ryo_core::tir::Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: ryo_core::tir::TypedMatchBody::Stmts(&[]),
+        }],
+        Span::EMPTY,
+    );
+    let replacement = builder.match_expr(
+        TirRef::param(0),
+        pool.void(),
+        &[ryo_core::tir::TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: ryo_core::tir::Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: ryo_core::tir::TypedMatchBody::Stmts(&[]),
+        }],
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[target]);
+    let flow = Flow::build(&tir, &pool);
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        )
+        .finish(&pool)
+        .expect_err("direct error-union match scrutinees are excluded");
+    assert_eq!(error, "malformed Match payload");
+}

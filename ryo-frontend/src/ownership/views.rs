@@ -14,7 +14,7 @@ use super::FlowRegions;
 use super::aggregates::field_path_of;
 use super::{
     LoopNesting, Owner, OwnerState, Ownership, StopKind, collect_region, format_binding,
-    needs_tracking,
+    needs_tracking, parameter_owner_place,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
@@ -92,6 +92,15 @@ fn projection_field_path(
     pool: &InternPool,
     r: ValueId,
 ) -> Option<Vec<u32>> {
+    if r.is_param() {
+        let place = parameter_owner_place(regions.flow(), r)?;
+        let owner = own
+            .current_owner
+            .get(&place)
+            .copied()
+            .unwrap_or(Owner(place));
+        return own.projection_fields.get(&owner).cloned();
+    }
     let inst = *regions.inst(r);
     if inst.tag == TirTag::ViewAsOwner
         && let TirData::UnOp(inner) = inst.data

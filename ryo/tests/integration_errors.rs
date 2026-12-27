@@ -797,3 +797,23 @@ fn error_field_type_mismatch_preserves_source_diagnostic() {
         "{stderr}"
     );
 }
+
+const ERROR_UNION_PARAMETER_CATCH: &str = "error E\n\nfn inspect(move value: E!str):\n\tresult = value catch as err:\n\t\tE: \"caught\"\n\tprint(result + \"\\n\")\n\nfn main():\n\tinspect(E)\n";
+
+#[test]
+fn error_union_parameter_with_unused_catch_binding_jit() {
+    assert_ryo_output(
+        "error_union_parameter_catch.ryo",
+        ERROR_UNION_PARAMETER_CATCH,
+        "caught\n",
+    );
+}
+
+#[test]
+fn error_union_parameter_with_unused_catch_binding_aot() {
+    assert_aot_output(
+        "error_union_parameter_catch_aot",
+        ERROR_UNION_PARAMETER_CATCH,
+        "caught\n",
+    );
+}

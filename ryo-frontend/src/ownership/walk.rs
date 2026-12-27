@@ -875,7 +875,8 @@ impl<'a> Walk<'a> {
                         let value_inst = self.regions.inst(view.value);
                         if matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
                             && let TirData::BinOp { lhs, rhs } = value_inst.data
-                            && matches!(self.regions.inst(lhs).data, TirData::Var(_))
+                            && (lhs.is_param()
+                                || matches!(self.regions.inst(lhs).data, TirData::Var(_)))
                             && own.underlying_owner(lhs) == old_owner
                             && own.underlying_owner(rhs) != old_owner
                         {

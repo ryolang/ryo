@@ -109,6 +109,9 @@ impl<'a> FlowRegions<'a> {
     }
 
     fn is_construct(&self, value: ValueId) -> bool {
+        if value.is_param() {
+            return false;
+        }
         matches!(
             self.tag(value),
             TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange | TirTag::Match
@@ -204,6 +207,9 @@ impl<'a> FlowRegions<'a> {
             if current == target {
                 return true;
             }
+            if current.is_param() {
+                continue;
+            }
             if !seen.insert(current) {
                 continue;
             }
@@ -231,6 +237,10 @@ impl<'a> FlowRegions<'a> {
         }
         let mut stack = vec![root];
         while let Some(current) = stack.pop() {
+            if current.is_param() {
+                out.insert(current);
+                continue;
+            }
             if !out.insert(current) {
                 continue;
             }
@@ -275,7 +285,7 @@ impl<'a> FlowRegions<'a> {
         let matches: Vec<_> = values
             .iter()
             .copied()
-            .filter(|&value| self.tag(value) == TirTag::Match)
+            .filter(|&value| !value.is_param() && self.tag(value) == TirTag::Match)
             .collect();
         for match_inst in matches {
             self.extend_token_values(match_inst, None, values);
@@ -416,7 +426,7 @@ impl<'a> FlowRegions<'a> {
         let matches: Vec<_> = values
             .iter()
             .copied()
-            .filter(|&value| self.tag(value) == TirTag::Match)
+            .filter(|&value| !value.is_param() && self.tag(value) == TirTag::Match)
             .collect();
         for match_inst in matches {
             let Some(switch_block) = self.flow.term_block_of(match_inst) else {

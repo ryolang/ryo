@@ -1178,6 +1178,8 @@ mod match_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod token_tests;
+#[cfg(test)]
 mod version_tests;
 #[cfg(test)]
 mod write_tests;

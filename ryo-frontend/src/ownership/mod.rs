@@ -219,8 +219,8 @@ pub(crate) struct Ownership {
     /// instructions (slot 0, Copy regions, control payloads).
     pub inst_place: Vec<Option<PlaceId>>,
     /// Param index → the param's place (params are the outermost
-    /// scope; their places are built first). The `Owner` of a param
-    /// value is `Owner(param_places[idx])`.
+    /// scope; their places are built first). A param's entry owner is
+    /// `Owner(param_places[idx])`; later reads resolve through `current_owner`.
     pub param_places: Vec<PlaceId>,
     /// Lazily-built document-rank table (the Flow builder's emission
     /// stamp — see `document_rank`), cached so
@@ -404,7 +404,12 @@ impl Ownership {
     /// exactly the old `Owner::Inst` fallback's behavior.
     pub(crate) fn underlying_owner(&self, r: ValueId) -> Owner {
         if let Some(index) = r.as_param_index() {
-            return Owner(self.param_places[index as usize]);
+            let place = self.param_places[index as usize];
+            return self
+                .current_owner
+                .get(&place)
+                .copied()
+                .unwrap_or(Owner(place));
         }
         match self.inst_place[r.index()] {
             Some(p) => self.current_owner.get(&p).copied().unwrap_or(Owner(p)),

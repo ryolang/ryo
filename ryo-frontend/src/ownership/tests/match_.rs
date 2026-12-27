@@ -1456,3 +1456,61 @@ fn nested_match_sibling_last_use_does_not_cover_return_cleanup() {
         "the sibling last-use drop must not cover the return path: {return_drops:?}"
     );
 }
+
+#[test]
+fn loop_match_return_and_sibling_replacement_cleanup_follow_iteration_order() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn immediate(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\t\t\t_: s = make(i)\n\tprint(s + \"\\n\")\n\nfn later(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1: s = make(i)\n\t\t\t_:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\tprint(s + \"\\n\")\n\nfn main():\n\timmediate(1)\n\timmediate(2)\n\tlater(1)\n\tlater(2)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "both iteration orders must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    for (name, original_returns, replacement_returns) in [("immediate", 1, 0), ("later", 0, 1)] {
+        let tir = tirs
+            .iter()
+            .find(|tir| pool.str(tir.name) == name)
+            .expect("loop function");
+        let s_name = pool.intern_str("s");
+        let original = (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find_map(|r| {
+                if tir.inst(r).tag == TirTag::VarDecl {
+                    let view = tir.var_decl_view(r);
+                    (tir.binding_name(view.id) == s_name).then_some(view.initializer)
+                } else {
+                    None
+                }
+            })
+            .expect("original declaration");
+        let replacement = (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find_map(|r| {
+                if tir.inst(r).tag == TirTag::Assign {
+                    let view = tir.assign_view(r);
+                    (tir.binding_name(view.id) == s_name).then_some(view.value)
+                } else {
+                    None
+                }
+            })
+            .expect("sibling replacement");
+        let return_inst = (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find(|&r| tir.inst(r).tag == TirTag::ReturnVoid)
+            .expect("return in match arm");
+        let sc = take_function_sidecar(&mut sidecar, tir.decl);
+        let count = |target| {
+            sc.drops
+                .iter()
+                .filter(|drop| {
+                    drop.target == target
+                        && drop.position.anchor_inst() == Some(ValueId::from_tir(return_inst))
+                })
+                .count()
+        };
+        assert_eq!(count(original), original_returns, "{name}: {sc:?}");
+        assert_eq!(count(replacement), replacement_returns, "{name}: {sc:?}");
+    }
+}

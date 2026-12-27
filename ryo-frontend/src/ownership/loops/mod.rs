@@ -462,6 +462,9 @@ pub(crate) fn collect_loop_nesting(regions: &FlowRegions, flow: &Flow) -> LoopNe
             mark_scratch.fill(false);
             let mut stack = vec![start, end];
             while let Some(r) = stack.pop() {
+                if r.is_param() {
+                    continue;
+                }
                 if mark_scratch[r.index()] {
                     continue;
                 }

@@ -1342,3 +1342,23 @@ fn parameter_move_cleanup_paths_aot() {
         "0 heap payload that needs cleanup\n10 heap payload that needs cleanup\n2 heap payload that needs cleanup\n3 heap payload that needs cleanup\n20 heap payload that needs cleanup\n10 heap payload that needs cleanup\n4 heap payload that needs cleanup\n",
     );
 }
+
+const LOOP_MATCH_RETURN_ORDERS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn immediate(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\t\t\t_: s = make(i)\n\tprint(s + \"\\n\")\n\nfn later(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1: s = make(i)\n\t\t\t_:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\tprint(s + \"\\n\")\n\nfn main():\n\timmediate(1)\n\timmediate(2)\n\tlater(1)\n\tlater(2)\n";
+
+#[test]
+fn loop_match_return_orders_jit() {
+    assert_ryo_output(
+        "loop_match_return_orders.ryo",
+        LOOP_MATCH_RETURN_ORDERS,
+        "0 heap payload that needs cleanup\n0 heap payload that needs cleanup\n1 heap payload that needs cleanup\n1 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn loop_match_return_orders_aot() {
+    assert_match_aot_output(
+        "loop_match_return_orders_aot.ryo",
+        LOOP_MATCH_RETURN_ORDERS,
+        "0 heap payload that needs cleanup\n0 heap payload that needs cleanup\n1 heap payload that needs cleanup\n1 heap payload that needs cleanup\n",
+    );
+}
