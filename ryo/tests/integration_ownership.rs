@@ -1809,3 +1809,12 @@ fn conditional_move_on_one_if_arm_preserves_false_path_cleanup_jit() {
         "42 original payload that needs heap storage",
     );
 }
+
+#[test]
+fn pre_loop_assignment_producer_break_cleanup_jit() {
+    assert_ryo_output(
+        "pre_loop_assignment_break.ryo",
+        "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\ts = make(1)\n\tmut i = 0\n\twhile i < n:\n\t\tbreak\n\ts = make(2)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n",
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
+    );
+}

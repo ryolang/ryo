@@ -1710,6 +1710,41 @@ fn following_match_assignments_cover_loop_break_storage() {
 }
 
 #[test]
+fn following_assignment_covers_pre_loop_assignment_producer() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\ts = make(1)\n\tmut i = 0\n\twhile i < n:\n\t\tbreak\n\ts = make(2)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let pre_loop_assign = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Assign)
+        .expect("pre-loop assignment");
+    let pre_owner = tir.assign_view(pre_loop_assign).value;
+    let break_inst = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Break)
+        .expect("loop break");
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    assert!(
+        !sc.drops.iter().any(|drop| {
+            drop.target == pre_owner
+                && drop.position.anchor_inst() == Some(ValueId::from_tir(break_inst))
+        }),
+        "the post-loop assignment must displace the pre-loop assignment producer: {:?}",
+        sc.drops
+    );
+}
+
+#[test]
 fn empty_arm_conditional_move_is_scheduled_once_after_loop_rewalks() {
     let src = "fn take(move value: str):\n\tprint(value + \"\\n\")\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tvalue = int_to_str(i) + \" heap payload that needs cleanup\"\n\t\tif i == 2:\n\t\t\ttake(value)\n\tprint(\"done\\n\")\n";
     let (diags, mut sidecar, tirs, mut context) = check_src_full(src);

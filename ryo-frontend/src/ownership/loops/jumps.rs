@@ -155,6 +155,13 @@ fn schedule_break_continue_frees(
         }
         if is_break
             && owner_binding_decl(regions, r, pool)
+                .and_then(|(site, name)| {
+                    if regions.inst(site).tag == TirTag::Assign {
+                        sidecar.assign_binding[site.index()].map(|decl| (decl, name))
+                    } else {
+                        Some((site, name))
+                    }
+                })
                 .is_some_and(|(decl, _)| ctx.reassigned_after_loop_bindings.contains(&decl))
         {
             continue;
