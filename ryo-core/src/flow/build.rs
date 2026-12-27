@@ -1518,6 +1518,12 @@ impl FlowBuilder<'_> {
                     .into_iter()
                     .map(|place| place.map_refs(ValueId::from_tir))
                     .collect(),
+                binding_types: self
+                    .tir
+                    .bindings()
+                    .iter()
+                    .map(|binding| binding.ty)
+                    .collect(),
                 binding_places: self.binding_places,
                 extra: self.extra,
                 succs: one_empty_range(),
@@ -1677,6 +1683,12 @@ impl FlowBuilder<'_> {
                 .places
                 .into_iter()
                 .map(|place| place.map_refs(ValueId::from_tir))
+                .collect(),
+            binding_types: self
+                .tir
+                .bindings()
+                .iter()
+                .map(|binding| binding.ty)
                 .collect(),
             binding_places: self.binding_places,
             extra: self.extra,

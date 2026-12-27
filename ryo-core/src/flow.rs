@@ -540,6 +540,8 @@ pub struct Flow {
     forward_order: Vec<BlockId>,
     /// The storage-identity table.
     pub places: Vec<Place>,
+    /// Body-local binding identity to its declared type, retained for checked transformations.
+    binding_types: Vec<TypeId>,
     /// Body-local binding identity to storage index; distinct from `places`.
     binding_places: Vec<Option<PlaceId>>,
     /// Variable-length payloads (switch arm block lists).

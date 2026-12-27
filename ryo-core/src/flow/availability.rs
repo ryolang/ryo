@@ -137,7 +137,7 @@ fn require_short_circuit_conditions(flow: &Flow, reachable: &[bool]) -> Result<(
         ) {
             continue;
         }
-        let crate::tir::TirData::BinOp { lhs, .. } = inst.data else {
+        let crate::tir::TirData::BinOp { lhs, rhs } = inst.data else {
             return Err("Flow logical join has no lhs operand".into());
         };
         let args = arguments(flow, join)?;
@@ -147,8 +147,11 @@ fn require_short_circuit_conditions(flow: &Flow, reachable: &[bool]) -> Result<(
         let Terminator::Branch { cond, .. } = flow.term(first.source) else {
             return Err("Flow logical join source is not a branch".into());
         };
-        if *cond != lhs {
-            return Err("Flow short-circuit condition does not match join lhs".into());
+        if *cond != lhs || first.value != lhs {
+            return Err("Flow short-circuit condition or argument does not match join lhs".into());
+        }
+        if args.get(1).is_some_and(|argument| argument.value != rhs) {
+            return Err("Flow short-circuit join argument does not match rhs".into());
         }
     }
     Ok(())
@@ -419,6 +422,107 @@ fn value_type(flow: &Flow, value: ValueId) -> Result<TypeId, String> {
         .get(value)
         .map(|inst| inst.ty)
         .ok_or_else(|| format!("Flow value {value:?} has no operation"))
+}
+
+fn require_value_binding(flow: &Flow, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::Var(binding) = inst.data else {
+        return Ok(());
+    };
+    let Some(binding_ty) = flow.binding_types.get(binding.index()) else {
+        return Err(format!(
+            "Flow value {value:?} references unknown binding {}",
+            binding.raw()
+        ));
+    };
+    if *binding_ty != inst.ty {
+        return Err(format!(
+            "Flow value {value:?} has type {:?}, but binding {} has type {binding_ty:?}",
+            inst.ty,
+            binding.raw()
+        ));
+    }
+    Ok(())
+}
+
+fn require_unary_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
+    let inst = flow
+        .values
+        .get(value)
+        .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+    let crate::tir::TirData::UnOp(operand) = inst.data else {
+        return Ok(());
+    };
+    let operand_ty = value_type(flow, operand)?;
+    if pool.is_error(operand_ty) || pool.is_error(inst.ty) {
+        return Ok(());
+    }
+    let valid = match inst.tag {
+        crate::tir::TirTag::INeg => operand_ty == pool.int() && inst.ty == pool.int(),
+        crate::tir::TirTag::FNeg => operand_ty == pool.float() && inst.ty == pool.float(),
+        crate::tir::TirTag::BoolNot => operand_ty == pool.bool_() && inst.ty == pool.bool_(),
+        crate::tir::TirTag::StrLen => {
+            matches!(
+                pool.kind(operand_ty),
+                TypeKind::Str | TypeKind::Bytes | TypeKind::View(_)
+            ) && inst.ty == pool.int()
+        }
+        crate::tir::TirTag::ToView => {
+            pool.owner_view(operand_ty) == Some(inst.ty)
+                || ((operand_ty == pool.str_() || operand_ty == pool.str_view())
+                    && inst.ty == pool.bytes_view())
+        }
+        crate::tir::TirTag::ViewAsOwner => pool.view_owner(operand_ty) == Some(inst.ty),
+        crate::tir::TirTag::DebugRepr => inst.ty == pool.str_(),
+        crate::tir::TirTag::ErrorMessage => {
+            matches!(
+                pool.kind(operand_ty),
+                TypeKind::DeclaredError | TypeKind::ErrorSet
+            ) && inst.ty == pool.str_()
+        }
+        crate::tir::TirTag::ExprStmt => inst.ty == pool.void(),
+        crate::tir::TirTag::ErrorUnionCoerce => {
+            let target_kind = pool.kind(inst.ty);
+            if !matches!(
+                target_kind,
+                TypeKind::ErrorUnion | TypeKind::InferredErrorUnion
+            ) {
+                return Err(format!(
+                    "Flow value {value:?} has non-union coercion result type {:?}",
+                    inst.ty
+                ));
+            }
+            let target = pool.error_union_view(inst.ty);
+            let target_members = pool.error_set_view(target.error_set).members;
+            let target_inferred = target_kind == TypeKind::InferredErrorUnion;
+            let subset = |members: &[TypeId]| {
+                target_inferred || members.iter().all(|member| target_members.contains(member))
+            };
+            match pool.kind(operand_ty) {
+                TypeKind::DeclaredError | TypeKind::ErrorSet => {
+                    let members = pool.error_set_view(operand_ty).members;
+                    subset(&members)
+                }
+                TypeKind::ErrorUnion | TypeKind::InferredErrorUnion => {
+                    let source = pool.error_union_view(operand_ty);
+                    let members = pool.error_set_view(source.error_set).members;
+                    pool.compatible(source.success, target.success) && subset(&members)
+                }
+                _ => pool.compatible(operand_ty, target.success),
+            }
+        }
+        _ => return Ok(()),
+    };
+    if !valid {
+        return Err(format!(
+            "Flow value {value:?} has operand or result types incompatible with {:?}: {operand_ty:?} -> {:?}",
+            inst.tag, inst.ty
+        ));
+    }
+    Ok(())
 }
 
 fn require_binary_types(flow: &Flow, pool: &InternPool, value: ValueId) -> Result<(), String> {
@@ -862,6 +966,8 @@ impl Flow {
         for (index, _) in self.values.instructions.iter().enumerate().skip(1) {
             let value = ValueId::from_tir(TirRef::from_raw(index as u32));
             self.values.require_shape(value)?;
+            require_value_binding(self, value)?;
+            require_unary_types(self, pool, value)?;
             require_binary_types(self, pool, value)?;
         }
         let graph = graph(self)?;

@@ -34,6 +34,16 @@ impl FlowTransform {
             self.fail(format!("Flow value {value:?} has no operation"));
             return self;
         };
+        if matches!(
+            (inst.data, data),
+            (TirData::Var(previous), TirData::Var(next)) if previous != next
+        ) {
+            self.fail(
+                "Flow variable binding identity or type changes require rebuilt binding availability, read facts, and mutation facts"
+                    .into(),
+            );
+            return self;
+        }
         inst.data = data;
         self
     }

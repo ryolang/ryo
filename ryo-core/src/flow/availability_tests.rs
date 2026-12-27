@@ -795,6 +795,62 @@ fn short_circuit_condition_must_match_join_lhs() {
 }
 
 #[test]
+fn short_circuit_rhs_must_match_its_join_argument() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let bool_ty = pool.bool_();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let lhs = b.bool_const(true, bool_ty, Span::EMPTY);
+    let rhs = b.bool_const(false, bool_ty, Span::EMPTY);
+    let and = b.binary(TirTag::BoolAnd, bool_ty, lhs, rhs, Span::EMPTY);
+    let replacement = b.bool_const(true, bool_ty, Span::EMPTY);
+    let use_replacement = b.unary(TirTag::ExprStmt, pool.void(), replacement, Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), and, Span::EMPTY);
+    let tir = b.finish(&[use_replacement, statement]);
+    let flow = Flow::build(&tir, &pool);
+    let rewritten = TirData::BinOp {
+        lhs: ValueId::from_tir(lhs),
+        rhs: ValueId::from_tir(replacement),
+    };
+
+    let error = flow
+        .transform()
+        .replace_value(ValueId::from_tir(and), rewritten)
+        .finish(&pool)
+        .expect_err("the logical join must receive the rewritten rhs");
+    assert!(error.contains("rhs"), "{error}");
+
+    flow.transform()
+        .replace_value(ValueId::from_tir(and), rewritten)
+        .replace_join_argument(1, ValueId::from_tir(replacement))
+        .finish(&pool)
+        .expect("updating the operation and join argument keeps them consistent");
+}
+
+#[test]
+fn short_circuit_edge_value_must_match_lhs() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let bool_ty = pool.bool_();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let lhs = b.bool_const(false, bool_ty, Span::EMPTY);
+    let rhs = b.bool_const(true, bool_ty, Span::EMPTY);
+    let and = b.binary(TirTag::BoolAnd, bool_ty, lhs, rhs, Span::EMPTY);
+    let replacement = b.bool_const(true, bool_ty, Span::EMPTY);
+    let use_replacement = b.unary(TirTag::ExprStmt, pool.void(), replacement, Span::EMPTY);
+    let statement = b.unary(TirTag::ExprStmt, pool.void(), and, Span::EMPTY);
+    let tir = b.finish(&[use_replacement, statement]);
+    let flow = Flow::build(&tir, &pool);
+
+    let error = flow
+        .transform()
+        .replace_join_argument(0, ValueId::from_tir(replacement))
+        .finish(&pool)
+        .expect_err("the short-circuit edge must carry the lhs value");
+    assert!(error.contains("lhs"), "{error}");
+}
+
+#[test]
 fn nested_diverging_match_omits_unreachable_join_arguments() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
@@ -1315,4 +1371,209 @@ fn enum_equality_requires_eq_capability() {
         .finish(&pool)
         .expect_err("enum equality requires an Eq-capable operand");
     assert!(error.contains("Eq"), "{error}");
+}
+
+#[test]
+fn copy_match_binding_identity_is_checked_without_a_place() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let field = pool.intern_str("field");
+    let pair = pool.anon_struct(&[(field, int)]);
+    let mut b = TirBuilder::new(main, vec![], int, Span::EMPTY);
+    let binding = crate::tir::test_bindings::declare(&mut b, field, int, false);
+    let other =
+        crate::tir::test_bindings::declare(&mut b, pool.intern_str("other"), pool.str_(), false);
+    let payload = b.int_const(1, int, Span::EMPTY);
+    let aggregate = b.struct_lit(pair, &[(0, payload)], Span::EMPTY);
+    let value = b.var(binding, int, Span::EMPTY);
+    let match_ = b.match_expr(
+        aggregate,
+        int,
+        &[TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[crate::tir::MatchBinding {
+                field_index: 0,
+                id: binding,
+                ty: int,
+            }],
+            guards: &[],
+            body: TypedMatchBody::Expr(value),
+        }],
+        Span::EMPTY,
+    );
+    let ret = b.unary(TirTag::Return, int, match_, Span::EMPTY);
+    let tir = b.finish(&[ret]);
+    let flow = Flow::build(&tir, &pool);
+    assert!(flow.resolve(binding).is_none());
+
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(value),
+            TirData::Var(crate::tir::BindingId::from_index(99)),
+        )
+        .finish(&pool)
+        .expect_err("an unknown binding is invalid even without read storage");
+    assert!(error.contains("binding"), "{error}");
+
+    let error = flow
+        .transform()
+        .replace_value(ValueId::from_tir(value), TirData::Var(other))
+        .finish(&pool)
+        .expect_err("a copy binding retains its declared type");
+    assert!(error.contains("type"), "{error}");
+}
+
+#[test]
+fn copy_match_binding_cannot_be_rebound_across_arms() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let field = pool.intern_str("field");
+    let pair = pool.anon_struct(&[(field, int)]);
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let first = crate::tir::test_bindings::declare(&mut b, pool.intern_str("first"), int, false);
+    let second = crate::tir::test_bindings::declare(&mut b, pool.intern_str("second"), int, false);
+    let first_payload = b.int_const(1, int, Span::EMPTY);
+    let first_aggregate = b.struct_lit(pair, &[(0, first_payload)], Span::EMPTY);
+    let first_value = b.var(first, int, Span::EMPTY);
+    let first_match = b.match_expr(
+        first_aggregate,
+        int,
+        &[TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[crate::tir::MatchBinding {
+                field_index: 0,
+                id: first,
+                ty: int,
+            }],
+            guards: &[],
+            body: TypedMatchBody::Expr(first_value),
+        }],
+        Span::EMPTY,
+    );
+    let first_stmt = b.unary(TirTag::ExprStmt, pool.void(), first_match, Span::EMPTY);
+    let second_payload = b.int_const(2, int, Span::EMPTY);
+    let second_aggregate = b.struct_lit(pair, &[(0, second_payload)], Span::EMPTY);
+    let second_value = b.var(second, int, Span::EMPTY);
+    let second_match = b.match_expr(
+        second_aggregate,
+        int,
+        &[TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[crate::tir::MatchBinding {
+                field_index: 0,
+                id: second,
+                ty: int,
+            }],
+            guards: &[],
+            body: TypedMatchBody::Expr(second_value),
+        }],
+        Span::EMPTY,
+    );
+    let second_stmt = b.unary(TirTag::ExprStmt, pool.void(), second_match, Span::EMPTY);
+    let tir = b.finish(&[first_stmt, second_stmt]);
+    let flow = Flow::build(&tir, &pool);
+    assert!(flow.resolve(first).is_none() && flow.resolve(second).is_none());
+
+    let error = flow
+        .transform()
+        .replace_value(ValueId::from_tir(first_value), TirData::Var(second))
+        .finish(&pool)
+        .expect_err("rebinding requires rebuilt definition availability");
+    assert!(error.contains("binding availability"), "{error}");
+}
+
+#[test]
+fn unary_operands_retain_opcode_types() {
+    for tag in [TirTag::INeg, TirTag::FNeg, TirTag::BoolNot] {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let valid = match tag {
+            TirTag::INeg => b.int_const(1, pool.int(), Span::EMPTY),
+            TirTag::FNeg => b.float_const(1.0, pool.float(), Span::EMPTY),
+            TirTag::BoolNot => b.bool_const(true, pool.bool_(), Span::EMPTY),
+            _ => unreachable!(),
+        };
+        let result_ty = b.ty_of(valid);
+        let operation = b.unary(tag, result_ty, valid, Span::EMPTY);
+        let operation_stmt = b.unary(TirTag::ExprStmt, pool.void(), operation, Span::EMPTY);
+        let invalid = match tag {
+            TirTag::BoolNot => b.int_const(1, pool.int(), Span::EMPTY),
+            _ => b.bool_const(true, pool.bool_(), Span::EMPTY),
+        };
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let tir = b.finish(&[invalid_stmt, operation_stmt]);
+        let flow = Flow::build(&tir, &pool);
+
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(operation),
+                TirData::UnOp(ValueId::from_tir(invalid)),
+            )
+            .finish(&pool)
+            .expect_err("unary operand types must match their opcode");
+        assert!(error.contains("type"), "{tag:?}: {error}");
+    }
+}
+
+#[test]
+fn unary_conversion_operands_retain_opcode_types() {
+    for tag in [TirTag::StrLen, TirTag::ErrorUnionCoerce] {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let int = pool.int();
+        let result_ty = match tag {
+            TirTag::StrLen => int,
+            TirTag::ErrorUnionCoerce => {
+                let name = pool.intern_str("Problem");
+                let member = pool.declare_error(crate::declaration::DeclId::synthetic(0), name);
+                pool.define_error(
+                    member,
+                    crate::types::EnumVariantDef {
+                        name,
+                        kind: crate::types::VariantKind::Unit,
+                        fields: Vec::new(),
+                    },
+                );
+                pool.error_union(member, int)
+            }
+            _ => unreachable!(),
+        };
+        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let valid = match tag {
+            TirTag::StrLen => {
+                let text = pool.intern_str("text");
+                b.str_const(text, pool.str_(), Span::EMPTY)
+            }
+            TirTag::ErrorUnionCoerce => b.int_const(1, int, Span::EMPTY),
+            _ => unreachable!(),
+        };
+        let operation = b.push_typed(tag, TirData::UnOp(valid), result_ty, Span::EMPTY);
+        let operation_stmt = b.unary(TirTag::ExprStmt, pool.void(), operation, Span::EMPTY);
+        let invalid = match tag {
+            TirTag::StrLen => b.int_const(1, int, Span::EMPTY),
+            TirTag::ErrorUnionCoerce => b.bool_const(true, pool.bool_(), Span::EMPTY),
+            _ => unreachable!(),
+        };
+        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
+        let tir = b.finish(&[invalid_stmt, operation_stmt]);
+        let flow = Flow::build(&tir, &pool);
+
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(operation),
+                TirData::UnOp(ValueId::from_tir(invalid)),
+            )
+            .finish(&pool)
+            .expect_err("conversion operand types must match their opcode");
+        assert!(error.contains("type"), "{tag:?}: {error}");
+    }
 }
