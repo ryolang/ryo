@@ -795,7 +795,7 @@ impl<M: Module> Codegen<M> {
         // buckets below are keyed FROM its resolutions — no private
         // re-anchoring lives here anymore.
         let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-        let positions = func_sidecar.drops.iter().map(|drop| drop.position).chain(
+        let positions = plan.releases.iter().map(|release| release.position).chain(
             func_sidecar
                 .promotion_frees
                 .iter()
@@ -882,7 +882,7 @@ impl<M: Module> Codegen<M> {
                 }
             }
         }
-        let mut freed_at = vec![false; func_sidecar.drops.len()];
+        let mut freed_at = vec![false; plan.releases.len()];
         if optional_optimizations {
             Self::pre_elide_drops(
                 tir,
@@ -1159,7 +1159,7 @@ impl<M: Module> Codegen<M> {
                 param_values: vec![None; tir.params.len()],
                 freed_at,
                 #[cfg(debug_assertions)]
-                fire_marked: vec![false; func_sidecar.drops.len()],
+                fire_marked: vec![false; cleanup_plan.releases.len()],
                 freed_targets: std::collections::HashSet::new(),
                 fire_before_step,
                 fire_after_stmt,

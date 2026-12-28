@@ -1362,3 +1362,26 @@ fn loop_match_return_orders_aot() {
         "0 heap payload that needs cleanup\n0 heap payload that needs cleanup\n1 heap payload that needs cleanup\n1 heap payload that needs cleanup\n",
     );
 }
+
+const REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ: &str = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\t\tprint(owned)\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+const REPLACEMENT_JOIN_OUTPUT: &str =
+    "7 replacement payload that needs heap storage7 replacement payload that needs heap storage";
+
+#[test]
+fn replacement_sibling_return_and_join_read_jit() {
+    assert_ryo_output(
+        "replacement_sibling_return_and_join_read.ryo",
+        REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ,
+        REPLACEMENT_JOIN_OUTPUT,
+    );
+}
+
+#[test]
+fn replacement_sibling_return_and_join_read_aot() {
+    assert_match_aot_output(
+        "replacement_sibling_return_and_join_read_aot.ryo",
+        REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ,
+        REPLACEMENT_JOIN_OUTPUT,
+    );
+}

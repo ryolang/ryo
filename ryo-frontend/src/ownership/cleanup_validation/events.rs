@@ -192,8 +192,9 @@ impl EventCollector<'_> {
     ) {
         let regions = self.regions;
         let fire_points = self.fire_points;
-        for (index, fp) in sidecar.drops.iter().enumerate() {
-            let actual = match storage.releases[index] {
+        for release in &storage.releases {
+            let fp = &sidecar.drops[release.drop];
+            let actual = match release.storage {
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => Some(place),
                 ryo_core::flow::cleanup::ReleaseStorage::Value(target) => {
                     self.places.place(self.flow, target)
@@ -205,23 +206,25 @@ impl EventCollector<'_> {
             if place.0 == u32::MAX {
                 continue; // unresolvable target group — check (b) handles
             }
-            for (point, exact) in position_points(fire_points, fp.position) {
-                self.push(
-                    place,
-                    Event {
-                        point,
-                        target: fp.target,
-                        kind: if storage.releases[index].is_static_noop(regions) {
-                            EventKind::StaticNoop
-                        } else {
-                            EventKind::Destroy
-                        },
-                        pos: fp.position,
-                        exact,
-                        field: field_key(regions, fp.target),
+            let exact = !matches!(
+                fire_points.resolve(release.position),
+                ryo_core::flow::fire_points::FireVerdict::NonExact(_)
+            );
+            self.push(
+                place,
+                Event {
+                    point: release.point,
+                    target: fp.target,
+                    kind: if release.storage.is_static_noop(regions) {
+                        EventKind::StaticNoop
+                    } else {
+                        EventKind::Destroy
                     },
-                );
-            }
+                    pos: release.position,
+                    exact,
+                    field: field_key(regions, fp.target),
+                },
+            );
         }
     }
 

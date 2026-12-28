@@ -857,7 +857,8 @@ fn direct_parameter_declaration_then_reseat_uses_current_home() {
     let home = flow.resolve(local).expect("destination home");
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("declaration reseat cleanup must resolve");
-    for (drop, storage) in sidecar.drops.iter().zip(&plan.releases) {
+    for release in &plan.releases {
+        let drop = &sidecar.drops[release.drop];
         if drop.target == decl {
             assert_eq!(
                 drop.position,
@@ -867,12 +868,12 @@ fn direct_parameter_declaration_then_reseat_uses_current_home() {
                 "the old declaration value must be released before overwrite: {drop:?}"
             );
             assert_eq!(
-                *storage,
+                release.storage,
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
             );
         } else if drop.target == second {
             assert_eq!(
-                *storage,
+                release.storage,
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
             );
         }
@@ -1262,10 +1263,11 @@ fn direct_parameter_declaration_conditional_reseat_storage() {
     let home = flow.resolve(local).expect("destination home");
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("conditional declaration cleanup must resolve");
-    for (drop, storage) in sidecar.drops.iter().zip(&plan.releases) {
+    for release in &plan.releases {
+        let drop = &sidecar.drops[release.drop];
         if drop.target == decl || drop.target == second {
             assert_eq!(
-                *storage,
+                release.storage,
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(home),
                 "path-specific current-home storage expected for {drop:?}"
             );

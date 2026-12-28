@@ -597,6 +597,7 @@ mod availability;
 pub mod cleanup;
 mod facts;
 mod inspect;
+mod seats;
 mod transform;
 mod uses;
 mod values;

@@ -1005,7 +1005,7 @@ fn unreachable_continuations_are_not_emitted() {
 fn coalescing_keeps_diverging_sibling_before_owned_match_join() {
     let src = "enum Opt:\n\tSome(str)\n\tNone\nfn returning(flag: bool) -> str:\n\tpad = \"0123456789012345678901234567890123456789\"\n\to = Opt.Some(pad + \"!\")\n\tresult = match flag:\n\t\ttrue: match o:\n\t\t\tSome(v): v\n\t\t\tNone: \"none\"\n\t\tfalse: return \"early\"\n\treturn result\nfn main():\n\tprint(returning(true))\n\tprint(returning(false))\n";
     let clif = clif_of(src);
-    assert_eq!(clif_block_count(&clif), 18, "{clif}");
+    assert_eq!(clif_block_count(&clif), 15, "{clif}");
     assert_jit_succeeds(src);
 }
 

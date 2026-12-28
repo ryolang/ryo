@@ -1458,6 +1458,31 @@ fn nested_match_sibling_last_use_does_not_cover_return_cleanup() {
 }
 
 #[test]
+fn replacement_sibling_return_and_join_read_preserve_cleanup() {
+    let src = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\t\tprint(owned)\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+    let (diags, sidecar, tirs, context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "replacement, sibling return, and post-join read must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let finish = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "every arm must have exactly one live-generation release: {cleanup:?}"
+        );
+    }
+}
+
+#[test]
 fn loop_match_return_and_sibling_replacement_cleanup_follow_iteration_order() {
     let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn immediate(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\t\t\t_: s = make(i)\n\tprint(s + \"\\n\")\n\nfn later(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1: s = make(i)\n\t\t\t_:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\tprint(s + \"\\n\")\n\nfn main():\n\timmediate(1)\n\timmediate(2)\n\tlater(1)\n\tlater(2)\n";
     let (diags, mut sidecar, tirs, mut context) = check_src_full(src);

@@ -17,6 +17,7 @@ pub(crate) struct LoopExitCtx<'a> {
     has_any: HashSet<ValueId>,
     loop_carried_owners: HashSet<ValueId>,
     reassigned_after_loop_bindings: HashSet<ValueId>,
+    read_after_loop_homes: HashSet<ryo_core::flow::PlaceId>,
     sorted_owners: Vec<Owner>,
     doms: &'a OnceCell<Dominators>,
 }
@@ -51,6 +52,17 @@ impl<'a> LoopExitCtx<'a> {
             .filter(|site| sidecar.free_on_reassign[site.index()].is_some())
             .filter_map(|site| sidecar.assign_binding[site.index()])
             .collect();
+        let flow = regions.flow();
+        let loop_rank = flow.order_of(loop_inst).unwrap_or(0);
+        let read_after_loop_homes = flow
+            .steps
+            .iter()
+            .filter(|step| {
+                !inside_loop.contains(&step.inst)
+                    && flow.order_of(step.inst).unwrap_or(0) > loop_rank
+            })
+            .filter_map(|step| step.facts.read)
+            .collect();
         let mut sorted_owners: Vec<Owner> = own.states.keys().copied().collect();
         sorted_owners.sort_by_key(owner_sort_key);
         Self {
@@ -58,6 +70,7 @@ impl<'a> LoopExitCtx<'a> {
             has_any,
             loop_carried_owners,
             reassigned_after_loop_bindings,
+            read_after_loop_homes,
             sorted_owners,
             doms,
         }
@@ -160,6 +173,25 @@ fn schedule_break_continue_frees(
             continue;
         }
         if consumed_scrutinees.contains(&r) {
+            continue;
+        }
+        let owner_home = owner_binding_decl(regions, r, pool).and_then(|(site, _)| {
+            let decl = if regions.inst(site).tag == TirTag::Assign {
+                sidecar.assign_binding[site.index()].unwrap_or(site)
+            } else {
+                site
+            };
+            flow.local_of_decl(decl).or_else(|| {
+                let index = decl.as_param_index()?;
+                flow.places
+                    .iter()
+                    .position(|place| {
+                        matches!(place, ryo_core::flow::Place::Param { index: candidate, .. } if *candidate == index)
+                    })
+                    .map(|index| ryo_core::flow::PlaceId(index as u32))
+            })
+        });
+        if is_break && owner_home.is_some_and(|home| ctx.read_after_loop_homes.contains(&home)) {
             continue;
         }
         if is_break

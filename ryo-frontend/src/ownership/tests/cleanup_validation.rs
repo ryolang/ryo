@@ -732,10 +732,15 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
         .first()
         .copied()
         .expect("the arm falls through to the join");
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| matches!(tir.inst(r).tag, ryo_core::tir::TirTag::VarDecl))
+        .expect("the binding declaration");
+    let home = flow.local_of_decl(declaration).expect("binding home");
     sc.drops.push(DropOp {
         position: DropPosition::BlockStart { block: join },
-        target: last_use.target,
-        binding: None,
+        target: ValueId::from_tir(declaration),
+        binding: Some(home),
         span: last_use.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1068,10 +1073,21 @@ fn view_protection_flags_release_before_view_use() {
             })
         })
         .expect("a block holds the view read");
+    let view_read = flow
+        .block_steps(view_read_block)
+        .iter()
+        .find(|step| {
+            matches!(
+                _t.iter()
+                    .find(|t| !t.body_stmts().is_empty())
+                    .map(|t| t.inst(step.inst.source()).tag),
+                Some(ryo_core::tir::TirTag::Var)
+            )
+        })
+        .expect("the view read step")
+        .inst;
     sc.drops.push(DropOp {
-        position: DropPosition::BlockStart {
-            block: view_read_block,
-        },
+        position: DropPosition::BeforeStep { inst: view_read },
         target: base_free.target,
         binding: None,
         span: base_free.span,

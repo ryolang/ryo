@@ -1,0 +1,807 @@
+use super::cleanup::ReleaseStorage;
+use super::fire_points::FirePoint;
+use super::{BlockId, DropOp, Flow, Place, PlaceId, Terminator, ValueId, WriteKind};
+use crate::ownership::{FunctionSidecar, StorageTransfer};
+use crate::tir::TirTag;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Seat {
+    Value(ValueId),
+    Home(PlaceId),
+    Displaced,
+    Transferred,
+    Uninitialized,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SeatState {
+    current: BTreeMap<PlaceId, BTreeSet<ValueId>>,
+    uninitialized: BTreeSet<PlaceId>,
+    seats: BTreeMap<ValueId, BTreeSet<Seat>>,
+}
+
+#[derive(Default)]
+struct Relevance {
+    values: BTreeSet<ValueId>,
+    places: BTreeSet<PlaceId>,
+    steps: BTreeSet<ValueId>,
+}
+
+pub(super) struct SeatAnalysis {
+    states: Vec<Vec<SeatState>>,
+    known_targets: BTreeSet<ValueId>,
+    value_homes: BTreeSet<PlaceId>,
+    unreachable_blocks: BTreeSet<BlockId>,
+    associations: BTreeMap<ValueId, BTreeSet<PlaceId>>,
+}
+
+impl SeatAnalysis {
+    pub(super) fn analyze(flow: &Flow, cleanup: &FunctionSidecar) -> Result<Self, String> {
+        let relevance = relevance(flow, cleanup);
+        let initial = initial_state(flow, &relevance);
+        let mut entries: Vec<Option<SeatState>> = vec![None; flow.blocks.len()];
+        entries[flow.entry.0 as usize] = Some(initial.clone());
+        let mut states = vec![Vec::new(); flow.blocks.len()];
+        let mut pending = VecDeque::from([flow.entry]);
+        let mut joins = 0usize;
+        let value_count = flow.values().len() + flow.values().params().len();
+        let join_limit = flow
+            .blocks
+            .len()
+            .saturating_mul(
+                flow.places
+                    .len()
+                    .saturating_mul(value_count)
+                    .saturating_add(flow.places.len())
+                    .saturating_add(
+                        value_count.saturating_mul(
+                            value_count
+                                .saturating_add(flow.places.len())
+                                .saturating_add(3),
+                        ),
+                    )
+                    .saturating_add(1),
+            )
+            .saturating_add(1);
+
+        while let Some(block) = pending.pop_front() {
+            let entry = entries[block.0 as usize]
+                .clone()
+                .expect("scheduled block has an entry state");
+            let (block_states, final_state) =
+                simulate_block(flow, cleanup, &relevance, block, entry)?;
+            states[block.0 as usize] = block_states;
+            for &successor in flow.successors(block) {
+                let edge = edge_state(flow, cleanup, &relevance, block, successor, &final_state)?;
+                let slot = &mut entries[successor.0 as usize];
+                let (next, changed) = match slot.take() {
+                    Some(previous) => {
+                        let next = merge(previous.clone(), edge);
+                        let changed = next != previous;
+                        (next, changed)
+                    }
+                    None => (edge, true),
+                };
+                *slot = Some(next);
+                if changed {
+                    joins = joins.saturating_add(1);
+                    if joins > join_limit {
+                        return Err("cleanup seat analysis did not converge".into());
+                    }
+                    pending.push_back(successor);
+                }
+            }
+        }
+
+        for (index, block_states) in states.iter_mut().enumerate() {
+            if block_states.is_empty() {
+                *block_states =
+                    vec![initial.clone(); flow.block_steps(BlockId(index as u32)).len() + 1];
+            }
+        }
+
+        let mut known_targets = BTreeSet::new();
+        for raw in 1..flow.values().len() as u32 {
+            known_targets.insert(ValueId::from_raw(raw));
+        }
+        for index in 0..flow.values().params().len() {
+            known_targets.insert(ValueId::param(index));
+        }
+        let unreachable_blocks = flow
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.unreachable)
+            .map(|(index, _)| BlockId(index as u32))
+            .collect();
+        let mut associations: BTreeMap<ValueId, BTreeSet<PlaceId>> = BTreeMap::new();
+        let mut value_homes = BTreeSet::new();
+        for (index, _) in flow.places.iter().enumerate() {
+            let place = PlaceId(index as u32);
+            if flow.place(place).binding_id().is_none() {
+                value_homes.insert(place);
+            }
+            let value = place_value(flow.place(place));
+            known_targets.insert(value);
+            if matches!(
+                flow.place(place),
+                Place::Param { .. }
+                    | Place::Local { .. }
+                    | Place::Token { .. }
+                    | Place::LoopVar { .. }
+            ) {
+                associations.entry(value).or_default().insert(place);
+            }
+        }
+        for step in &flow.steps {
+            let Some(write) = step.facts.write else {
+                continue;
+            };
+            let value = match (flow.values().inst(step.inst).tag, write.kind) {
+                (TirTag::VarDecl, WriteKind::Init) => {
+                    associations
+                        .entry(step.inst)
+                        .or_default()
+                        .insert(write.place);
+                    flow.values().var_decl_view(step.inst).initializer
+                }
+                (TirTag::Assign, WriteKind::Replace) => flow.values().assign_view(step.inst).value,
+                _ => continue,
+            };
+            let parameter_sourced = value.is_param()
+                || flow.step_of(value).is_some_and(|step| {
+                    step.facts
+                        .read
+                        .is_some_and(|place| matches!(flow.place(place), Place::Param { .. }))
+                });
+            if !parameter_sourced {
+                associations.entry(value).or_default().insert(write.place);
+            }
+        }
+
+        Ok(Self {
+            states,
+            known_targets,
+            value_homes,
+            unreachable_blocks,
+            associations,
+        })
+    }
+
+    fn state_at(&self, point: FirePoint) -> Result<&SeatState, String> {
+        self.states
+            .get(point.block.0 as usize)
+            .and_then(|states| states.get(point.ordinal as usize))
+            .ok_or_else(|| format!("invalid cleanup firing point {point:?}"))
+    }
+
+    pub(super) fn storage_options_at(
+        &self,
+        point: FirePoint,
+        drop: &DropOp,
+    ) -> Result<Vec<Option<ReleaseStorage>>, String> {
+        let state = self.state_at(point)?;
+        if let Some(home) = drop.binding {
+            let associated = self
+                .associations
+                .get(&drop.target)
+                .is_some_and(|homes| homes.contains(&home))
+                || state
+                    .current
+                    .get(&home)
+                    .is_some_and(|values| values.contains(&drop.target))
+                || state
+                    .seats
+                    .get(&drop.target)
+                    .is_some_and(|seats| seats.contains(&Seat::Home(home)));
+            if !associated {
+                return Err(format!(
+                    "release target {:?} does not belong to {home:?}",
+                    drop.target
+                ));
+            }
+            let mut options = Vec::new();
+            if state.uninitialized.contains(&home) {
+                options.push(None);
+            }
+            if state
+                .current
+                .get(&home)
+                .is_some_and(|values| !values.is_empty())
+            {
+                options.push(Some(ReleaseStorage::Binding(home)));
+            }
+            if options.is_empty() {
+                return Err(format!(
+                    "release home {home:?} has no generation at {point:?}"
+                ));
+            }
+            return Ok(options);
+        }
+        let Some(seats) = state.seats.get(&drop.target) else {
+            if self.known_targets.contains(&drop.target) {
+                return Ok(vec![if self.unreachable_blocks.contains(&point.block) {
+                    Some(ReleaseStorage::Value(drop.target))
+                } else {
+                    None
+                }]);
+            }
+            return Err(format!(
+                "release target {:?} is not live at {point:?}",
+                drop.target
+            ));
+        };
+        let mut options = Vec::new();
+        for seat in seats {
+            let option = match seat {
+                Seat::Home(home) if self.value_homes.contains(home) => {
+                    Some(ReleaseStorage::Value(drop.target))
+                }
+                Seat::Home(home) => Some(ReleaseStorage::Binding(*home)),
+                Seat::Value(value) if *value == drop.target => {
+                    Some(ReleaseStorage::Value(drop.target))
+                }
+                Seat::Displaced => Some(ReleaseStorage::Value(drop.target)),
+                Seat::Transferred | Seat::Uninitialized => None,
+                Seat::Value(_) => {
+                    return Err(format!(
+                        "release target {:?} has foreign value storage",
+                        drop.target
+                    ));
+                }
+            };
+            if !options.contains(&option) {
+                options.push(option);
+            }
+        }
+        if options.is_empty() {
+            options.push(None);
+        }
+        Ok(options)
+    }
+}
+
+fn place_value(place: &Place) -> ValueId {
+    match *place {
+        Place::Param { index, .. } => ValueId::param(index as usize),
+        Place::Local { decl, .. }
+        | Place::Token { inst: decl, .. }
+        | Place::Temp { producer: decl, .. }
+        | Place::MatchResult {
+            match_inst: decl, ..
+        }
+        | Place::LoopVar {
+            loop_inst: decl, ..
+        }
+        | Place::View { producer: decl, .. } => decl,
+    }
+}
+
+fn relevance(flow: &Flow, cleanup: &FunctionSidecar) -> Relevance {
+    let mut relevance = Relevance::default();
+    for drop in &cleanup.drops {
+        relevance.values.insert(drop.target);
+        if !drop.target.is_param() {
+            relevance.steps.insert(drop.target);
+        }
+        if let Some(home) = drop.binding {
+            relevance.places.insert(home);
+        }
+    }
+    for transfer in &cleanup.transfers {
+        relevance.places.insert(transfer.source);
+        relevance.values.insert(transfer.target);
+        relevance.steps.insert(transfer.site);
+    }
+    for (slot, target) in cleanup
+        .free_on_reassign
+        .iter()
+        .chain(&cleanup.field_free_on_reassign)
+        .enumerate()
+    {
+        if let Some(target) = target {
+            relevance.values.insert(*target);
+            relevance.steps.insert(ValueId::from_raw(slot as u32));
+        }
+    }
+    for (index, place) in flow.places.iter().enumerate() {
+        if relevance.values.contains(&place_value(place)) {
+            relevance.places.insert(PlaceId(index as u32));
+        }
+    }
+    for _ in 0..2 {
+        for step in &flow.steps {
+            let write_value = match (flow.values().inst(step.inst).tag, step.facts.write) {
+                (TirTag::VarDecl, Some(write)) if write.kind == WriteKind::Init => {
+                    Some(flow.values().var_decl_view(step.inst).initializer)
+                }
+                (TirTag::Assign, Some(write)) if write.kind == WriteKind::Replace => {
+                    Some(flow.values().assign_view(step.inst).value)
+                }
+                _ => None,
+            };
+            let read_relevant = step
+                .facts
+                .read
+                .is_some_and(|place| relevance.places.contains(&place));
+            let write_relevant = step
+                .facts
+                .write
+                .is_some_and(|write| relevance.places.contains(&write.place));
+            let value_relevant = write_value.is_some_and(|value| relevance.values.contains(&value));
+            if relevance.values.contains(&step.inst)
+                || read_relevant
+                || write_relevant
+                || value_relevant
+            {
+                relevance.steps.insert(step.inst);
+                relevance.values.insert(step.inst);
+                if let Some(read) = step.facts.read {
+                    relevance.places.insert(read);
+                }
+                if let Some(write) = step.facts.write {
+                    relevance.places.insert(write.place);
+                }
+                if let Some(value) = write_value {
+                    relevance.values.insert(value);
+                }
+            }
+        }
+        for (index, place) in flow.places.iter().enumerate() {
+            if relevance.places.contains(&PlaceId(index as u32)) {
+                relevance.values.insert(place_value(place));
+            }
+        }
+    }
+    relevance
+}
+
+fn initial_state(flow: &Flow, relevance: &Relevance) -> SeatState {
+    let mut state = SeatState::default();
+    for (index, place) in flow.places.iter().enumerate() {
+        let place_id = PlaceId(index as u32);
+        match *place {
+            Place::Param { index, .. } => {
+                let value = ValueId::param(index as usize);
+                if relevance.places.contains(&place_id) || relevance.values.contains(&value) {
+                    state.current.entry(place_id).or_default().insert(value);
+                    state
+                        .seats
+                        .entry(value)
+                        .or_default()
+                        .insert(Seat::Home(place_id));
+                }
+            }
+            Place::Local { .. }
+            | Place::LoopVar { .. }
+            | Place::Token { .. }
+            | Place::MatchResult { .. } => {
+                if relevance.places.contains(&place_id) {
+                    state.uninitialized.insert(place_id);
+                }
+            }
+            Place::Temp { .. } | Place::View { .. } => {}
+        }
+    }
+    state
+}
+
+fn simulate_block(
+    flow: &Flow,
+    cleanup: &FunctionSidecar,
+    relevance: &Relevance,
+    block: BlockId,
+    mut state: SeatState,
+) -> Result<(Vec<SeatState>, SeatState), String> {
+    let mut states = Vec::with_capacity(flow.block_steps(block).len() + 1);
+    states.push(state.clone());
+    for step in flow.block_steps(block) {
+        process_step(flow, cleanup, relevance, &mut state, step.inst)?;
+        states.push(state.clone());
+    }
+    process_terminator(flow, cleanup, block, &mut state)?;
+    let final_state = state.clone();
+    *states.last_mut().expect("terminator state exists") = state;
+    Ok((states, final_state))
+}
+
+fn process_step(
+    flow: &Flow,
+    cleanup: &FunctionSidecar,
+    relevance: &Relevance,
+    state: &mut SeatState,
+    inst: ValueId,
+) -> Result<(), String> {
+    if !relevance.steps.contains(&inst) {
+        return Ok(());
+    }
+    if flow.temp_of(inst).is_some() {
+        state
+            .seats
+            .insert(inst, BTreeSet::from([Seat::Value(inst)]));
+    }
+    let tag = flow.values().inst(inst).tag;
+    if tag == TirTag::Destructure {
+        for &token in flow.token_places(inst) {
+            let value = place_value(flow.place(token));
+            state.current.entry(token).or_default().insert(value);
+            state.uninitialized.remove(&token);
+            seat_new_home(state, value, token);
+        }
+    }
+    let mut destination = None;
+    if let Some(write) = flow.step_of(inst).and_then(|step| step.facts.write)
+        && matches!(write.kind, WriteKind::Init | WriteKind::Replace)
+        && !matches!(flow.place(write.place), Place::View { .. })
+        && !initializer_is_view(flow, inst, tag)
+    {
+        destination = Some(write.place);
+        let value = match (tag, write.kind) {
+            (TirTag::VarDecl, WriteKind::Init) => flow.values().var_decl_view(inst).initializer,
+            (TirTag::Assign, WriteKind::Replace) => flow.values().assign_view(inst).value,
+            _ => {
+                return Err(format!(
+                    "Flow write {inst:?} does not match its storage operation"
+                ));
+            }
+        };
+        let parameter_sourced = value.is_param()
+            || flow.step_of(value).is_some_and(|step| {
+                step.facts
+                    .read
+                    .is_some_and(|place| matches!(flow.place(place), Place::Param { .. }))
+            });
+        let destination_value = place_value(flow.place(write.place));
+        let self_seat = flow
+            .step_of(value)
+            .and_then(|step| step.facts.read)
+            .is_some_and(|place| place == write.place);
+        let mut generations = if parameter_sourced {
+            BTreeSet::from([destination_value])
+        } else {
+            value_generations(flow, state, value)
+        };
+        if write.kind == WriteKind::Replace && !self_seat {
+            let released = cleanup
+                .free_on_reassign
+                .get(inst.index())
+                .is_some_and(|target| target.is_some());
+            let old = state.current.remove(&write.place).unwrap_or_default();
+            for generation in old {
+                retire_home(
+                    state,
+                    generation,
+                    write.place,
+                    if released {
+                        Retirement::Transferred
+                    } else {
+                        Retirement::Displaced
+                    },
+                );
+            }
+        }
+        if write.kind == WriteKind::Init {
+            generations.insert(destination_value);
+        }
+        state.uninitialized.remove(&write.place);
+        state
+            .current
+            .insert(write.place, generations.iter().copied().collect());
+        for generation in generations {
+            if generation == destination_value
+                && (parameter_sourced || write.kind == WriteKind::Init)
+            {
+                seat_new_home(state, generation, write.place);
+            } else {
+                seat_home(state, generation, write.place);
+            }
+        }
+    }
+    if tag != TirTag::Match {
+        for transfer in transfers_at(cleanup, inst) {
+            let preserve = if matches!(tag, TirTag::VarDecl | TirTag::Assign) {
+                destination
+            } else {
+                None
+            };
+            retire_transfer(state, transfer, preserve);
+        }
+    }
+    Ok(())
+}
+
+fn process_terminator(
+    flow: &Flow,
+    cleanup: &FunctionSidecar,
+    block: BlockId,
+    state: &mut SeatState,
+) -> Result<(), String> {
+    let payload = match flow.term(block) {
+        Terminator::Return { value } => Some(*value),
+        Terminator::ReturnVoid => flow.term_payload(block),
+        Terminator::Call { call, .. } => Some(*call),
+        _ => None,
+    };
+    if let Some(site) = payload {
+        for transfer in transfers_at(cleanup, site) {
+            retire_transfer(state, transfer, None);
+        }
+    }
+    Ok(())
+}
+
+fn edge_state(
+    flow: &Flow,
+    cleanup: &FunctionSidecar,
+    relevance: &Relevance,
+    predecessor: BlockId,
+    successor: BlockId,
+    final_state: &SeatState,
+) -> Result<SeatState, String> {
+    let mut state = final_state.clone();
+    if let Terminator::ForTest {
+        loop_inst,
+        var,
+        body,
+        ..
+    } = flow.term(predecessor)
+        && successor == *body
+        && relevance.places.contains(var)
+    {
+        let value = *loop_inst;
+        state.current.entry(*var).or_default().insert(value);
+        state.uninitialized.remove(var);
+        seat_new_home(&mut state, value, *var);
+    }
+
+    if let Terminator::Switch {
+        match_inst,
+        scrutinee,
+        arms,
+        ..
+    } = *flow.term(predecessor)
+    {
+        let arm = arms
+            .as_range()
+            .position(|index| BlockId(flow.extra[index]) == successor);
+        if let Some(arm) = arm {
+            let view = flow.values().match_view(match_inst);
+            let arm_view = view.arms().nth(arm).expect("Flow arm matches TIR payload");
+            let tokens: Vec<_> = flow
+                .token_places(match_inst)
+                .iter()
+                .copied()
+                .filter(|token| {
+                    if !relevance.places.contains(token) {
+                        return false;
+                    }
+                    let Place::Token { binding, .. } = flow.place(*token) else {
+                        return false;
+                    };
+                    arm_view
+                        .bindings()
+                        .any(|candidate| candidate.id == *binding)
+                })
+                .collect();
+            for token in &tokens {
+                let value = place_value(flow.place(*token));
+                state.current.entry(*token).or_default().insert(value);
+                state.uninitialized.remove(token);
+                seat_new_home(&mut state, value, *token);
+            }
+            if (!tokens.is_empty() || relevance.values.contains(&scrutinee))
+                && !flow.token_places(match_inst).is_empty()
+                && !flow.values().is_direct_catch_match(match_inst)
+            {
+                retire_value(flow, &mut state, scrutinee);
+            }
+        }
+    }
+
+    for join in flow.joins.iter().filter(|join| join.target == successor) {
+        if !relevance.values.contains(&join.result) {
+            continue;
+        }
+        let Some(result_place) = flow.match_result(join.result) else {
+            continue;
+        };
+        let Some(argument) = flow.join_args[join.args.start as usize..join.args.end as usize]
+            .iter()
+            .find(|argument| argument.source == predecessor)
+            .copied()
+        else {
+            continue;
+        };
+        let mut generations = value_generations(flow, &state, argument.value);
+        generations.insert(join.result);
+        state.uninitialized.remove(&result_place);
+        state
+            .current
+            .insert(result_place, generations.iter().copied().collect());
+        for generation in &generations {
+            if *generation == join.result {
+                seat_new_home(&mut state, *generation, result_place);
+            } else {
+                seat_home(&mut state, *generation, result_place);
+            }
+        }
+        for transfer in transfers_at(cleanup, join.result) {
+            if generations.contains(&transfer.target) {
+                retire_transfer(&mut state, transfer, Some(result_place));
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn transfers_at(
+    cleanup: &FunctionSidecar,
+    site: ValueId,
+) -> impl Iterator<Item = StorageTransfer> + '_ {
+    cleanup
+        .transfers
+        .iter()
+        .copied()
+        .filter(move |transfer| transfer.site == site)
+}
+
+fn initializer_is_view(flow: &Flow, inst: ValueId, tag: TirTag) -> bool {
+    let value = match tag {
+        TirTag::VarDecl => flow.values().var_decl_view(inst).initializer,
+        TirTag::Assign => flow.values().assign_view(inst).value,
+        _ => return false,
+    };
+    flow.step_of(value)
+        .is_some_and(|step| step.facts.view.is_some())
+}
+
+fn value_generations(flow: &Flow, state: &SeatState, value: ValueId) -> BTreeSet<ValueId> {
+    if value.is_param() {
+        return BTreeSet::from([value]);
+    }
+    if flow.values().inst(value).tag == TirTag::FieldAccess {
+        return BTreeSet::from([value]);
+    }
+    if let Some(read) = flow.step_of(value).and_then(|step| step.facts.read) {
+        return state.current.get(&read).cloned().unwrap_or_default();
+    }
+    BTreeSet::from([value])
+}
+
+fn seat_home(state: &mut SeatState, generation: ValueId, home: PlaceId) {
+    let seats = state.seats.entry(generation).or_default();
+    seats.remove(&Seat::Value(generation));
+    seats.insert(Seat::Home(home));
+}
+
+fn seat_new_home(state: &mut SeatState, generation: ValueId, home: PlaceId) {
+    state
+        .seats
+        .insert(generation, BTreeSet::from([Seat::Home(home)]));
+}
+
+#[derive(Clone, Copy)]
+enum Retirement {
+    Displaced,
+    Transferred,
+}
+
+fn retire_home(state: &mut SeatState, generation: ValueId, home: PlaceId, retirement: Retirement) {
+    let seats = state.seats.entry(generation).or_default();
+    seats.remove(&Seat::Home(home));
+    match retirement {
+        Retirement::Displaced => {
+            seats.insert(Seat::Displaced);
+        }
+        Retirement::Transferred => {
+            seats.remove(&Seat::Value(generation));
+            if !seats
+                .iter()
+                .any(|seat| matches!(seat, Seat::Value(_) | Seat::Home(_) | Seat::Displaced))
+            {
+                seats.insert(Seat::Transferred);
+            }
+        }
+    }
+}
+
+fn retire_transfer(state: &mut SeatState, transfer: StorageTransfer, preserve: Option<PlaceId>) {
+    let mut generations = state
+        .current
+        .get(&transfer.source)
+        .cloned()
+        .unwrap_or_default();
+    for values in state.current.values() {
+        if values.contains(&transfer.target) {
+            generations.extend(values.iter().copied());
+        }
+    }
+    if state.seats.contains_key(&transfer.target) {
+        generations.insert(transfer.target);
+    }
+    for generation in generations {
+        let seats = state.seats.entry(generation).or_default();
+        seats.remove(&Seat::Value(generation));
+        seats.retain(|seat| match seat {
+            Seat::Home(home) => Some(*home) == preserve,
+            _ => true,
+        });
+        if preserve.is_none()
+            || !seats
+                .iter()
+                .any(|seat| matches!(seat, Seat::Value(_) | Seat::Home(_) | Seat::Displaced))
+        {
+            seats.insert(Seat::Transferred);
+        }
+    }
+    let sources: Vec<_> = state
+        .current
+        .iter()
+        .filter(|(place, values)| Some(**place) != preserve && values.contains(&transfer.target))
+        .map(|(place, _)| *place)
+        .collect();
+    for source in sources {
+        state.current.remove(&source);
+    }
+    if Some(transfer.source) != preserve {
+        state.current.remove(&transfer.source);
+    }
+}
+
+fn retire_value(flow: &Flow, state: &mut SeatState, value: ValueId) {
+    let source = if let Some(index) = value.as_param_index() {
+        flow.places.iter().position(
+            |place| matches!(place, Place::Param { index: candidate, .. } if *candidate == index),
+        )
+    } else {
+        flow.step_of(value)
+            .and_then(|step| step.facts.read)
+            .map(|place| place.0 as usize)
+            .or_else(|| flow.temp_of(value).map(|place| place.0 as usize))
+            .or_else(|| flow.local_of_decl(value).map(|place| place.0 as usize))
+    }
+    .map(|index| PlaceId(index as u32));
+    let generations = value_generations(flow, state, value);
+    for generation in generations {
+        let seats = state.seats.entry(generation).or_default();
+        if let Some(source) = source {
+            seats.remove(&Seat::Home(source));
+        }
+        seats.remove(&Seat::Value(generation));
+        seats.insert(Seat::Transferred);
+    }
+    if let Some(source) = source {
+        state.current.remove(&source);
+    }
+}
+
+fn merge(mut left: SeatState, right: SeatState) -> SeatState {
+    let left_generations: BTreeSet<_> = left.seats.keys().copied().collect();
+    left.uninitialized
+        .extend(right.uninitialized.iter().copied());
+    for (place, values) in &right.current {
+        left.current
+            .entry(*place)
+            .or_default()
+            .extend(values.iter().copied());
+    }
+    for (generation, seats) in &right.seats {
+        left.seats
+            .entry(*generation)
+            .or_default()
+            .extend(seats.iter().copied());
+    }
+    let generations: BTreeSet<_> = left.seats.keys().copied().collect();
+    for generation in generations {
+        if !left_generations.contains(&generation) || !right.seats.contains_key(&generation) {
+            left.seats
+                .entry(generation)
+                .or_default()
+                .insert(Seat::Uninitialized);
+        }
+    }
+    left.current.retain(|_, values| !values.is_empty());
+    left.seats.retain(|_, seats| !seats.is_empty());
+    left
+}

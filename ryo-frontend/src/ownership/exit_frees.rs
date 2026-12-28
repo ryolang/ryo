@@ -9,7 +9,8 @@
 
 use super::FlowRegions;
 use super::{
-    DeadStoreAnalysis, Owner, Ownership, ancestor_branches_of, anchored_drops, drop_anchor,
+    DeadStoreAnalysis, HazardKind, Owner, Ownership, ancestor_branches_of, anchored_drops,
+    drop_anchor,
 };
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
@@ -50,9 +51,9 @@ pub(crate) fn schedule_return_epilogue_frees(
         );
         // Epilogue Frees decided for THIS return, staged before they
         // join the `drops` schedule. The binding-covering scan must see
-        // them: two owners of the SAME binding live at one return all
-        // lower through the home-slot redirect, so the first decision
-        // covers the rest — but only if the scan can observe it.
+        // them: two owners of the SAME binding live at one return use
+        // the same current-home storage, so the first decision covers
+        // the rest — but only if the scan can observe it.
         let mut staged: Vec<DropOp> = Vec::new();
         for owner in owners {
             let r = owner.value(flow);
@@ -125,19 +126,13 @@ pub(crate) fn schedule_return_epilogue_frees(
             if superseded {
                 continue;
             }
-            // Binding-covering: codegen's binding-path redirect lowers
-            // a Free for ANY of a binding's regions to "free the home
-            // slot's CURRENT content". Two frees that redirect to the
-            // same slot — e.g. a loop-exit Free targeting the in-loop
-            // reseated value and this epilogue Free targeting the
-            // merge-seated pre-reassign owner — release the same
-            // runtime buffer twice. Covered when an on-path Free
+            // Two current-home releases of one binding free the same
+            // runtime buffer. A release is covered when an on-path Free
             // targets another value of the SAME binding and anchors
             // after that binding's LAST reassign: whatever the binding
             // holds at the return is exactly what that Free released.
             // Identity is the declaring VarDecl (never the name): a
-            // same-named shadow is a different binding whose frees
-            // redirect to a different home slot.
+            // same-named shadow has a different home slot.
             if let Some(binding) = path.binding_of(r) {
                 // Covered only when the covering Free anchors after
                 // EVERY reassign of the binding — otherwise the return
@@ -248,6 +243,25 @@ fn return_block_reachable(flow: &Flow, start: BlockId, target: BlockId) -> bool 
             return true;
         }
         if seen.insert(block) {
+            pending.extend_from_slice(flow.successors(block));
+        }
+    }
+    false
+}
+
+fn path_without_blocks(
+    flow: &Flow,
+    start: BlockId,
+    target: BlockId,
+    blocked: &HashSet<BlockId>,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![start];
+    while let Some(block) = pending.pop() {
+        if block == target {
+            return true;
+        }
+        if !blocked.contains(&block) && seen.insert(block) {
             pending.extend_from_slice(flow.successors(block));
         }
     }
@@ -377,16 +391,10 @@ type BindingValueMaps = (
     HashMap<ValueId, ValueId>,
 );
 
-/// Maps built by [`binding_value_maps`]: all reassign points per binding
-/// for debug place identity, the displacement-only subset for cleanup scheduling,
-/// VarDecl-init → declaring inst, and Assign-value → binding. Release builds
-/// leave the identity map empty because they do not run cleanup validation. The
-/// anchor-order suppression and the epilogue's binding-covering check
-/// need "is this binding reassigned AFTER some program point" (not just
-/// "reassigned somewhere") and "which binding's home slot aliases this
-/// owner's buffer" — a Free that lowers through codegen's binding-path
-/// redirect releases the slot's CURRENT content, so two frees resolving
-/// to the same binding can double-free even with distinct targets.
+/// Maps built by [`binding_value_maps`]: all reassign points per binding,
+/// the displacement-only subset, VarDecl-init → declaring inst, and
+/// Assign-value → binding. The full lineage drives current-home cleanup in
+/// every build mode; displacement records identify releases at stores.
 /// Grouping is by lexical binding (the walk-recorded
 /// `sidecar.assign_binding` / the declaring VarDecl), NOT by name: a
 /// same-named shadow's reassigns must not enter the outer binding's
@@ -398,10 +406,7 @@ pub(crate) fn binding_value_maps(
     sidecar: &FunctionSidecar,
     order: &[u32],
 ) -> BindingValueMaps {
-    #[cfg(debug_assertions)]
     let mut reassign_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    #[cfg(not(debug_assertions))]
-    let reassign_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     let mut displacement_orders: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     for (slot, bound) in sidecar.assign_binding.iter().enumerate() {
         let Some(binding) = *bound else { continue };
@@ -409,7 +414,6 @@ pub(crate) fn binding_value_maps(
         if regions.inst(r).tag != TirTag::Assign {
             continue;
         }
-        #[cfg(debug_assertions)]
         reassign_orders.entry(binding).or_default().push(r);
         if sidecar.free_on_reassign[slot].is_some() && order[r.index()] != 0 {
             displacement_orders.entry(binding).or_default().push(r);
@@ -543,8 +547,8 @@ fn suppress_exit_frees_covered_later(
     }
 }
 
-fn retarget_displaced_exit_frees(
-    regions: &FlowRegions,
+fn use_current_home_after_displacement(
+    flow: &Flow,
     order: &[u32],
     sidecar: &mut FunctionSidecar,
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -552,22 +556,7 @@ fn retarget_displaced_exit_frees(
     reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
     drop: &mut HashSet<usize>,
 ) {
-    // Pass 1b: an exit Free whose target was already released by a
-    // reassign displacement before the exit must target the binding's
-    // last write instead. This makes codegen release the slot's current
-    // content without freeing the displaced buffer twice.
     let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
-    let last_write_target = |binding: ValueId| -> Option<ValueId> {
-        if let Some(assigns) = reassign_orders.get(&binding)
-            && let Some(&slot) = assigns.last()
-        {
-            return Some(regions.assign_view(slot).value);
-        }
-        if regions.inst(binding).tag == TirTag::VarDecl {
-            return Some(regions.var_decl_view(binding).initializer);
-        }
-        None
-    };
     let displaced_targets: HashSet<ValueId> =
         sidecar.free_on_reassign.iter().flatten().copied().collect();
     for i in 0..sidecar.drops.len() {
@@ -575,101 +564,56 @@ fn retarget_displaced_exit_frees(
             continue;
         }
         let fp = &sidecar.drops[i];
-        // Block-start drops fire at block starts, not instruction anchors.
         let Some(anchor) = fp.position.anchor_inst() else {
             continue;
         };
-        // This scan also covers last-use Frees re-anchored to a branch.
-        if regions.inst(anchor).tag != TirTag::IfStmt {
-            continue;
-        }
         let Some(binding) = binding_of(fp.target) else {
             continue;
         };
         if !displaced_targets.contains(&fp.target) {
             continue;
         }
-        let after = drop_anchor(fp);
-        let displaced_before_exit = reassign_orders.get(&binding).is_some_and(|assigns| {
+        let displaced_before = reassign_orders.get(&binding).is_some_and(|assigns| {
             assigns
                 .iter()
-                .any(|&r| order[r.index()] < order[after.index()])
+                .any(|&r| order[r.index()] < order[anchor.index()])
         });
-        if !displaced_before_exit {
+        if !displaced_before {
             continue;
         }
-        let Some(last_write) = last_write_target(binding) else {
-            continue;
-        };
-        if last_write == fp.target {
-            continue;
-        }
-        // A same-binding Free at this anchor already covers these paths.
+        let home = flow.local_of_decl(binding).or_else(|| {
+            let index = binding.as_param_index()?;
+            flow.places
+                .iter()
+                .position(|place| {
+                    matches!(place, ryo_core::flow::Place::Param { index: candidate, .. } if *candidate == index)
+                })
+                .map(|index| ryo_core::flow::PlaceId(index as u32))
+        });
         let redundant_at_anchor = anchored_drops(sidecar).enumerate().any(|(j, fp2)| {
             j != i
                 && !drop.contains(&j)
-                && drop_anchor(fp2) == after
+                && drop_anchor(fp2) == anchor
                 && binding_of(fp2.target) == Some(binding)
         });
         if redundant_at_anchor {
             drop.insert(i);
-            continue;
-        }
-        let redirect_safe = anchored_drops(sidecar)
-            .filter(|fp2| fp2.target == last_write)
-            .all(|fp2| {
-                drop_anchor(fp2) == after
-                    || (regions.contains(after, drop_anchor(fp2))
-                        && matches!(
-                            regions.inst(drop_anchor(fp2)).tag,
-                            TirTag::Return | TirTag::ReturnVoid
-                        ))
-            });
-        if redirect_safe {
-            sidecar.drops[i].target = last_write;
+        } else if let Some(home) = home {
+            sidecar.drops[i].binding = Some(home);
         }
     }
 }
 
-/// Branch-exit Free redundancy suppression. When a `mut` binding
-/// declared before a branch is reseated inside one or more arms and the
-/// reseated regions are read only inside those arms, `last_use_anchor`
-/// re-anchors every such value's last-use Free to the branch exit, and
-/// codegen lowers each through the binding's home-slot redirect ("free
-/// whatever the slot currently holds"). But the slot holds exactly ONE
-/// buffer per path at the exit, so:
-///
-/// * N reseated regions across N arms mint N exit Frees that all release
-///   the same slot — N-1 of them are pure double-frees, and the ones
-///   whose target is not the binding's last write fail codegen's
-///   stale-target redirect filter and fall back to cached arm-local
-///   regions that do not dominate the merge block (Cranelift verifier
-///   error: "uses value from non-dominating inst").
-/// * A read of the binding AFTER the branch gives the merge-seated
-///   pre-branch owner its own last-use Free, anchored after that read —
-///   also slot-redirected — so it releases exactly the buffer the exit
-///   Frees would, on every path, later and once. Firing the exit Free
-///   additionally frees the slot before the post-branch read (UAF) or
-///   double-frees it with the later Free.
-///
-/// The same argument covers sequential branches (a later branch's exit
-/// Free releases the slot on every path that passed the earlier exit)
-/// and frees displaced meanwhile (`free_on_reassign` frees the displaced
-/// buffer at each reassign store). So an exit-anchored Free of a binding
-/// value is dropped when the same binding has another non-gated,
-/// non-terminator-anchored Free at-or-after the exit, anchored OUTSIDE
-/// the exit's subtree (an in-subtree anchor misses the not-taken /
-/// zero-iteration paths), or when several exit Frees share one (binding,
-/// exit) anchor — in that
-/// case exactly one survives, preferring the Free whose target IS the
-/// binding's last write so codegen's redirect filter
-/// (`last == target || !all_free_targets.contains(last)`) passes
-/// unconditionally. Runs after the last-use / anon-temp / dead-store
-/// passes and before the loop-exit / return-epilogue dedups so those
-/// passes see the final schedule.
+/// Suppress branch-exit releases covered by a later release of the same
+/// binding, and deduplicate releases sharing one binding and exit anchor.
+/// A later anchor must be outside the exit's subtree so it covers skipped
+/// arms and zero-iteration paths. Current-home canonicalization below
+/// selects the generation physically present at each exit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn suppress_redundant_exit_frees(
     regions: &FlowRegions,
     flow: &Flow,
+    own: &Ownership,
     sidecar: &mut FunctionSidecar,
     order: &[u32],
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -677,27 +621,12 @@ pub(crate) fn suppress_redundant_exit_frees(
     reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
 ) {
     let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
-    let _ = flow;
     let is_exit_anchor = |after: ValueId, target: ValueId| {
         matches!(
             regions.inst(after).tag,
-            TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange
+            TirTag::IfStmt | TirTag::Match | TirTag::WhileLoop | TirTag::ForRange
         ) && regions.contains(after, target)
     };
-    // The binding's program-order-last write: the last reseating
-    // Assign's value, or the declaring VarDecl's initializer.
-    let last_write_target = |binding: ValueId| -> Option<ValueId> {
-        if let Some(assigns) = reassign_orders.get(&binding)
-            && let Some(&slot) = assigns.last()
-        {
-            return Some(regions.assign_view(slot).value);
-        }
-        if regions.inst(binding).tag == TirTag::VarDecl {
-            return Some(regions.var_decl_view(binding).initializer);
-        }
-        None
-    };
-
     // Exit-anchored Frees of named binding regions, in schedule order.
     let candidates: Vec<(usize, ValueId, ValueId)> = anchored_drops(sidecar)
         .enumerate()
@@ -707,30 +636,11 @@ pub(crate) fn suppress_redundant_exit_frees(
 
     let mut drop: HashSet<usize> = HashSet::new();
     suppress_exit_frees_covered_later(regions, order, sidecar, &candidates, &binding_of, &mut drop);
-    // Pass 1b: an exit Free whose target was ALREADY released by
-    // a reassign displacement before the exit must not keep targeting
-    // that owner. Codegen's binding-path redirect filter
-    // (`last == target || !all_free_targets.contains(last)`) rejects
-    // the redirect for such a stale target, and the cached-value
-    // fallback frees the displacement-released buffer a second time on
-    // every path where the reassign ran (valgrind: Invalid free). The
-    // exit Free's job on every path is "release the slot's current
-    // content", which is exactly the redirect — so re-aim the Free at
-    // the binding's LAST WRITE, for which the filter passes
-    // unconditionally. On paths where the reassign ran the redirect
-    // frees the reseated buffer (which has no other Free on the
-    // fall-through), on the others it frees the pre-branch buffer.
-    //
-    // Conservative by construction: only branch exits (loop exits
-    // interact with break-anchored Frees), only when a displacing
-    // reassign precedes the exit, and only when every Free of the last
-    // write either shares THIS exit anchor (pass 2 dedups the pair) or
-    // is Return-anchored INSIDE the exit's subtree (those paths never
-    // reach the merge, so the redirect cannot double-free with them).
-    // Any other anchor could fire before the exit on a reaching path
-    // and make the redirect a double free — leave the schedule as-is.
-    retarget_displaced_exit_frees(
-        regions,
+    // A release whose target was displaced before the exit must release
+    // the home's current generation, unless a same-binding release at the
+    // same anchor already covers it.
+    use_current_home_after_displacement(
+        flow,
         order,
         sidecar,
         decl_of_init,
@@ -738,20 +648,229 @@ pub(crate) fn suppress_redundant_exit_frees(
         reassign_orders,
         &mut drop,
     );
-    deduplicate_exit_free_groups(order, sidecar, &candidates, &last_write_target, &mut drop);
+    deduplicate_exit_free_groups(sidecar, &candidates, &mut drop);
+    canonicalize_current_home_releases(
+        regions,
+        flow,
+        own,
+        order,
+        sidecar,
+        decl_of_init,
+        assign_value_of,
+        reassign_orders,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn canonicalize_current_home_releases(
+    regions: &FlowRegions,
+    flow: &Flow,
+    own: &Ownership,
+    order: &[u32],
+    sidecar: &mut FunctionSidecar,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
+    reassign_orders: &HashMap<ValueId, Vec<ValueId>>,
+) {
+    let binding_of = |target: ValueId| {
+        flow.local_of_decl(target)
+            .map(|_| target)
+            .or_else(|| decl_of_init.get(&target).copied())
+            .or_else(|| assign_value_of.get(&target).copied())
+    };
+    let home_of = |binding: ValueId| {
+        flow.local_of_decl(binding).or_else(|| {
+            let index = binding.as_param_index()?;
+            flow.places
+                .iter()
+                .position(|place| {
+                    matches!(place, ryo_core::flow::Place::Param { index: candidate, .. } if *candidate == index)
+                })
+                .map(|index| ryo_core::flow::PlaceId(index as u32))
+        })
+    };
+    let mut covered_jumps = HashSet::new();
+    for (index, drop) in sidecar.drops.iter().enumerate() {
+        let Some(anchor) = drop.position.anchor_inst() else {
+            continue;
+        };
+        if !matches!(regions.inst(anchor).tag, TirTag::Break | TirTag::Continue) {
+            continue;
+        }
+        let Some(binding) = binding_of(drop.target) else {
+            continue;
+        };
+        let Some(loop_inst) = regions.innermost_loop_of(anchor) else {
+            continue;
+        };
+        let covered = sidecar.drops.iter().any(|later| {
+            let Some(later_anchor) = later.position.anchor_inst() else {
+                return false;
+            };
+            binding_of(later.target) == Some(binding)
+                && !matches!(
+                    regions.inst(later_anchor).tag,
+                    TirTag::Break | TirTag::Continue
+                )
+                && !regions.contains(loop_inst, later_anchor)
+                && anchored_after(regions, order, later_anchor, anchor)
+        });
+        if covered {
+            covered_jumps.insert(index);
+        }
+    }
+    if !covered_jumps.is_empty() {
+        let mut index = 0;
+        sidecar.drops.retain(|_| {
+            let keep = !covered_jumps.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+    let mut groups: HashMap<(ValueId, ValueId), Vec<usize>> = HashMap::new();
+    for (index, drop) in sidecar.drops.iter().enumerate() {
+        let Some(anchor) = drop.position.anchor_inst() else {
+            continue;
+        };
+        if matches!(regions.inst(anchor).tag, TirTag::Break | TirTag::Continue) {
+            continue;
+        }
+        let Some(binding) = binding_of(drop.target) else {
+            continue;
+        };
+        let anchor_block = flow
+            .step_block_of(anchor)
+            .or_else(|| flow.term_block_of(anchor));
+        if !reassign_orders.get(&binding).is_some_and(|assigns| {
+            assigns.iter().any(|&assign| {
+                anchored_after(regions, order, anchor, assign)
+                    || flow.step_block_of(assign).is_some_and(|assign_block| {
+                        anchor_block.is_some_and(|anchor_block| {
+                            assign_block != anchor_block
+                                && return_block_reachable(flow, assign_block, anchor_block)
+                        })
+                    })
+            })
+        }) {
+            continue;
+        }
+        groups.entry((binding, anchor)).or_default().push(index);
+    }
+    let mut keys: Vec<_> = groups.keys().copied().collect();
+    keys.sort_by_key(|&(binding, anchor)| (binding.raw(), anchor.raw()));
+    let mut remove = HashSet::new();
+    for (binding, anchor) in keys {
+        let members = &groups[&(binding, anchor)];
+        let Some(home) = home_of(binding) else {
+            continue;
+        };
+        let returns_home = flow.values().inst(anchor).tag == TirTag::Return
+            && match flow.values().inst(anchor).data {
+                ryo_core::tir::TirData::UnOp(value) => flow
+                    .step_of(value)
+                    .and_then(|step| step.facts.read)
+                    .is_some_and(|read| read == home),
+                _ => false,
+            };
+        if returns_home {
+            continue;
+        }
+        let keep = members[0];
+        sidecar.drops[keep].binding = Some(home);
+        remove.extend(members.iter().skip(1).copied());
+    }
+    if !remove.is_empty() {
+        let mut index = 0;
+        sidecar.drops.retain(|_| {
+            let keep = !remove.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+
+    let mut additions = Vec::new();
+    for (&binding, assigns) in reassign_orders {
+        let Some(home) = home_of(binding) else {
+            continue;
+        };
+        if sidecar
+            .drops
+            .iter()
+            .any(|drop| binding_of(drop.target) == Some(binding))
+        {
+            continue;
+        }
+        let has_displacement = sidecar
+            .free_on_reassign
+            .iter()
+            .flatten()
+            .any(|&target| binding_of(target) == Some(binding));
+        if !has_displacement {
+            continue;
+        }
+        let last_read = flow
+            .steps
+            .iter()
+            .filter(|step| step.facts.read == Some(home))
+            .filter(|step| {
+                assigns.iter().any(|&assign| {
+                    anchored_after(regions, order, step.inst, assign)
+                        || flow.step_block_of(assign).is_some_and(|assign_block| {
+                            flow.step_block_of(step.inst).is_some_and(|read_block| {
+                                assign_block != read_block
+                                    && return_block_reachable(flow, assign_block, read_block)
+                            })
+                        })
+                })
+            })
+            .max_by_key(|step| order[step.inst.index()]);
+        let Some(last_read) = last_read else {
+            continue;
+        };
+        let start = flow.step_block_of(binding).unwrap_or(flow.entry);
+        let Some(read_block) = flow.step_block_of(last_read.inst) else {
+            continue;
+        };
+        let replaced_blocks: HashSet<_> = assigns
+            .iter()
+            .filter_map(|&assign| flow.step_block_of(assign))
+            .collect();
+        if !path_without_blocks(flow, start, read_block, &replaced_blocks) {
+            continue;
+        }
+        if matches!(
+            regions.inst(last_read.inst).tag,
+            TirTag::Return | TirTag::ReturnVoid
+        ) {
+            continue;
+        }
+        let transferred_after_read = own.owner_hazards.iter().any(|(owner, site, kind)| {
+            *kind == HazardKind::Move
+                && binding_of(owner.value(flow)) == Some(binding)
+                && anchored_after(regions, order, *site, last_read.inst)
+        });
+        if transferred_after_read {
+            continue;
+        }
+        additions.push(DropOp {
+            position: DropPosition::AfterStep {
+                inst: last_read.inst,
+            },
+            target: binding,
+            binding: Some(home),
+            span: regions.span(last_read.inst),
+        });
+    }
+    additions.sort_by_key(|drop| drop.target.raw());
+    sidecar.drops.extend(additions);
 }
 
 fn deduplicate_exit_free_groups(
-    order: &[u32],
     sidecar: &mut FunctionSidecar,
     candidates: &[(usize, ValueId, ValueId)],
-    last_write_target: &impl Fn(ValueId) -> Option<ValueId>,
     drop: &mut HashSet<usize>,
 ) {
-    // Pass 2: same (binding, exit) anchor — keep one Free, preferring
-    // the Free whose target is the binding's last write (codegen's
-    // redirect filter then passes unconditionally), then the
-    // latest-ranked target, then the latest schedule index.
+    // Keep the first scheduled release at each (binding, exit) anchor.
     let mut groups: HashMap<(ValueId, ValueId), Vec<usize>> = HashMap::new();
     for &(i, after, binding) in candidates {
         if !drop.contains(&i) {
@@ -765,21 +884,7 @@ fn deduplicate_exit_free_groups(
         if members.len() < 2 {
             continue;
         }
-        let binding = key.0;
-        let keep = last_write_target(binding)
-            .and_then(|lw| {
-                members
-                    .iter()
-                    .copied()
-                    .find(|&m| sidecar.drops[m].target == lw)
-            })
-            .unwrap_or_else(|| {
-                members
-                    .iter()
-                    .copied()
-                    .max_by_key(|&m| (order[sidecar.drops[m].target.index()], m))
-                    .expect("group has members")
-            });
+        let keep = members[0];
         for &m in &members {
             if m != keep {
                 drop.insert(m);

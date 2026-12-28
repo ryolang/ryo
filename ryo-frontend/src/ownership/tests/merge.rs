@@ -671,16 +671,14 @@ fn main():
 }
 
 #[test]
-fn reseat_fallthrough_exit_free_targets_last_write() {
+fn reseat_fallthrough_exit_free_uses_current_home() {
     // Pre-branch `mut` binding, conditional reseat, read inside a
     // LATER branch's arm, fall-through exit. The pre-branch owner's
     // last-use Free re-anchors to the later branch's exit, but the
     // owner was ALREADY released by the reassign's displacement Free on
-    // the taken paths — codegen's stale-target redirect filter then
-    // rejects the redirect and the cached-value fallback double-frees
-    // (valgrind: Invalid free). The exit Free must instead target the
-    // binding's LAST WRITE so the redirect filter passes and the slot's
-    // path-correct content is freed exactly once on every path.
+    // the taken paths. The exit Free must release the home's current
+    // generation: the replacement on taken paths and the original value
+    // on the others.
     let src = "\
 fn make(tag: int) -> str:
 \treturn int_to_str(tag) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
@@ -716,7 +714,7 @@ fn main():
             tir.inst(r).tag == ryo_core::tir::TirTag::Call && tir.call_view(r).name == make_name
         })
         .collect();
-    let [make0, make1] = calls.as_slice() else {
+    let [make0, _make1] = calls.as_slice() else {
         panic!("expected exactly 2 make calls, got {calls:?}");
     };
     let ifs: Vec<TirRef> = (1..tir.instructions.len())
@@ -734,20 +732,21 @@ fn main():
         sc.free_on_reassign
     );
 
-    // No Free may target the pre-branch owner anywhere: the taken paths
-    // released it at the reassign store, the not-taken paths release it
-    // through the exit Free's redirect (as the slot's current content).
+    let home = sc
+        .drops
+        .iter()
+        .find_map(|drop| drop.binding)
+        .expect("reseat cleanup selects the binding home");
     assert!(
-        sc.drops.iter().all(|fp| fp.target != *make0),
-        "pre-branch owner must not keep its own Free; schedule: {:?}",
+        sc.drops
+            .iter()
+            .all(|fp| fp.target != *make0 || fp.binding == Some(home)),
+        "an original-generation target may only release the current home: {:?}",
         sc.drops
     );
 
-    // Exactly one Free anchors at the later branch's exit, and it
-    // targets the binding's LAST WRITE (the reseated value), so
-    // codegen's redirect filter (`last == target`) passes and frees the
-    // slot's current content — the reseated buffer on taken paths, the
-    // pre-branch buffer otherwise.
+    // Exactly one Free anchors at the later branch's exit, releasing
+    // the slot's current content on either path.
     let exit_frees: Vec<_> = sc
         .drops
         .iter()
@@ -760,8 +759,9 @@ fn main():
         sc.drops
     );
     assert_eq!(
-        exit_frees[0].target, *make1,
-        "exit Free must target the binding's last write so the redirect passes"
+        exit_frees[0].binding,
+        Some(home),
+        "exit Free must release the binding's current home"
     );
     // The first branch (the reseat) keeps no exit Free of its own.
     assert!(

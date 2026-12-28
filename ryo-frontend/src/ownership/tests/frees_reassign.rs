@@ -3,7 +3,7 @@ use super::common::*;
 use ryo_core::flow::DropPosition;
 
 #[test]
-fn complete_reassign_index_is_debug_only() {
+fn complete_reassign_index_supports_current_home_cleanup_in_all_modes() {
     let src = r#"fn take(move value: str):
 	print(value)
 fn main():
@@ -52,16 +52,10 @@ fn main():
         .collect();
     let (complete, displacement, _, _) = binding_value_maps(&FlowRegions::new(&flow), &sc, &order);
 
-    #[cfg(debug_assertions)]
     assert_eq!(
         complete.get(&binding).map(Vec::as_slice),
         Some(reseats.as_slice()),
-        "debug cleanup validation needs every reseat"
-    );
-    #[cfg(not(debug_assertions))]
-    assert!(
-        complete.is_empty(),
-        "release must not retain the debug-only identity index"
+        "current-home cleanup needs every reseat in every build mode"
     );
     assert_eq!(
         displacement.get(&binding).map(Vec::as_slice),
@@ -418,4 +412,39 @@ fn main():
         sc.drops
     );
     let _ = inner_return;
+}
+
+#[test]
+fn self_assignment_preserves_home_generation_through_last_use() {
+    let sources = [
+        "fn main():\n\tmut s: str = int_to_str(42)\n\ts = s\n\tprint(s)\n",
+        "struct Person:\n\tname: str\n\nfn main():\n\tmut p = Person{name=int_to_str(42)}\n\tp = p\n\tprint(p.name)\n",
+    ];
+    for src in sources {
+        let (diags, sidecar, tirs, context) = check_src_full(src);
+        assert!(
+            diags
+                .iter()
+                .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+            "self-assignment must be valid: {diags:?}"
+        );
+        let pool = context.pool();
+        let tir = &tirs[0];
+        let flow = build_flow(tir, pool);
+        let cleanup = sidecar.function(tir.decl).expect("main cleanup");
+        let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
+            .expect("self-assignment cleanup must resolve");
+        let home = flow
+            .steps
+            .iter()
+            .find_map(|step| step.facts.write.map(|write| write.place))
+            .expect("self-assigned home");
+        assert!(
+            plan.releases.iter().any(|release| {
+                release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+            }),
+            "the last-use release must select the self-assigned home: {:?}",
+            plan.releases
+        );
+    }
 }

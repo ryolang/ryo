@@ -192,8 +192,8 @@ impl<M: Module> Codegen<M> {
         scope
             .into_iter()
             .filter(|&idx| {
-                let position = if idx >= ctx.sidecar.drops.len() {
-                    let promotion = idx - ctx.sidecar.drops.len();
+                let position = if idx >= ctx.cleanup_plan.releases.len() {
+                    let promotion = idx - ctx.cleanup_plan.releases.len();
                     if ctx.promo_freed_at[promotion] {
                         return false;
                     }
@@ -202,7 +202,7 @@ impl<M: Module> Codegen<M> {
                     if ctx.freed_at[idx] {
                         return false;
                     }
-                    ctx.sidecar.drops[idx].position
+                    ctx.cleanup_plan.releases[idx].position
                 };
                 match position.anchor_inst() {
                     // PreTerminator{block}: fires with the block's

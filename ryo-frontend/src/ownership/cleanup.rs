@@ -4,10 +4,10 @@ use super::FlowRegions;
 use super::{
     DeadStoreAnalysis, Dominators, HazardKind, Owner, OwnerState, Ownership, PromoCandidate,
     UNTRACKED_PLACE, anchored_after, body_may_return, branch_may_not_return,
-    convert_honored_reseat_drops, declared_before_stmt, enclosing_if_main_cond,
-    if_may_fall_through, inout_escape_owner, last_use_anchor, outermost_branch_of,
-    outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in, schedule_return_epilogue_frees,
-    suppress_redundant_exit_frees,
+    canonicalize_current_home_releases, convert_honored_reseat_drops, declared_before_stmt,
+    enclosing_if_main_cond, if_may_fall_through, inout_escape_owner, last_use_anchor,
+    outermost_branch_of, outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in,
+    schedule_return_epilogue_frees, suppress_redundant_exit_frees,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
@@ -33,7 +33,6 @@ pub(crate) struct CleanupContext<'a> {
     pub(super) reassign_targets: &'a HashSet<Owner>,
     pub(super) live_binding_owners: &'a HashSet<Owner>,
     pub(super) inout_escape_owners: &'a HashSet<Owner>,
-    #[cfg(debug_assertions)]
     pub(super) reassign_orders: &'a HashMap<ValueId, Vec<ValueId>>,
     pub(super) displacement_orders: &'a HashMap<ValueId, Vec<ValueId>>,
     pub(super) decl_of_init: &'a HashMap<ValueId, ValueId>,
@@ -124,14 +123,13 @@ fn covered_by_later_reassign(
     // reseat leaves the PRE-reassign owner seated), but
     // the binding is reassigned AFTER this anchor. The
     // reassign-Free then releases this exact buffer at
-    // the first store that displaces it, and codegen's
-    // binding-path redirect frees the slot's CURRENT
-    // content wherever a later Free targets this owner —
+    // the first store that displaces it, and a later
+    // current-home release frees the slot's content —
     // so scheduling a last-use Free here double-frees.
     // Whatever the binding holds after its last
     // reassign is released by that value's own final
     // Free (last-use / dead-store / loop-exit), which
-    // redirects to the same home slot. The reassign set
+    // uses the same home slot. The reassign set
     // is the owner's OWN binding (its declaring
     // VarDecl): a same-named shadow's reassigns target
     // a different binding and home slot, so they must
@@ -633,6 +631,7 @@ pub(crate) fn finalize_cleanup(
     suppress_redundant_exit_frees(
         ctx.regions,
         ctx.flow,
+        own,
         sidecar,
         ctx.order,
         ctx.decl_of_init,
@@ -662,6 +661,16 @@ pub(crate) fn finalize_cleanup(
         ctx.decl_of_init,
         ctx.assign_value_of,
         ctx.displacement_orders,
+    );
+    canonicalize_current_home_releases(
+        ctx.regions,
+        ctx.flow,
+        own,
+        ctx.order,
+        sidecar,
+        ctx.decl_of_init,
+        ctx.assign_value_of,
+        ctx.reassign_orders,
     );
 
     if !optional_optimizations {
@@ -817,9 +826,9 @@ pub(crate) fn collect_return_stmts(flow: &Flow, block_order: &[BlockId], out: &m
 /// subtree are also dropped: a value produced lexically later than the
 /// return cannot exist when it executes. Such owners only appear `Valid`
 /// here because loop convergence re-walks seed body-local owners from
-/// the backedge state (`merge_non_monotone`) — recording them would
-/// schedule a Free the return's path never needs (and codegen cannot
-/// lower, since the producer is never materialized on that path).
+/// the backedge state (`merge_non_monotone`). Unseated producers must
+/// dominate the return. A named home may carry an earlier iteration's
+/// generation, but its declaration must also dominate the return.
 pub(crate) fn record_return_epilogue(
     regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
@@ -843,6 +852,8 @@ pub(crate) fn record_return_epilogue(
     }
     let order = &own.order;
     let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
+    let return_block = flow.term_block_of(return_stmt);
+    let dominators = return_block.map(|_| Dominators::new(flow));
     // The return's operand subtree is contiguous in the build's
     // emission order, and the operand's own step is stamped LAST in
     // it — so the subtree's max rank is the value step's stamp. No
@@ -854,6 +865,38 @@ pub(crate) fn record_return_epilogue(
         _ => rank(return_stmt),
     };
 
+    let mut owner_homes = HashMap::new();
+    for (home, owner) in &own.current_owner {
+        owner_homes.insert(owner.value(flow), *home);
+    }
+    for step in &flow.steps {
+        let Some(write) = step.facts.write else {
+            continue;
+        };
+        let value = match flow.values().inst(step.inst).tag {
+            TirTag::VarDecl => flow.values().var_decl_view(step.inst).initializer,
+            TirTag::Assign => flow.values().assign_view(step.inst).value,
+            _ => continue,
+        };
+        owner_homes.entry(value).or_insert(write.place);
+    }
+    let home_dominates_return = |home: &ryo_core::flow::PlaceId| {
+        if matches!(flow.place(*home), ryo_core::flow::Place::Param { .. }) {
+            return true;
+        }
+        let declaration = Owner(*home).value(flow);
+        match (
+            flow.step_block_of(declaration)
+                .or_else(|| flow.term_block_of(declaration)),
+            return_block,
+            &dominators,
+        ) {
+            (Some(declaration), Some(return_block), Some(dominators)) => {
+                dominators.dominates(declaration, return_block)
+            }
+            _ => false,
+        }
+    };
     let mut live: Vec<Owner> = own
         .states
         .iter()
@@ -864,7 +907,24 @@ pub(crate) fn record_return_epilogue(
             match o.inst_value(flow) {
                 // Params predate every statement.
                 None => true,
-                Some(r) => rank(r) <= ret_rank,
+                Some(r) if rank(r) > ret_rank => false,
+                Some(_)
+                    if owner_homes.get(&o.value(flow)).is_some_and(|home| {
+                        own.current_owner.contains_key(home) && home_dominates_return(home)
+                    }) =>
+                {
+                    true
+                }
+                Some(r) => match (
+                    flow.step_block_of(r).or_else(|| flow.term_block_of(r)),
+                    return_block,
+                    &dominators,
+                ) {
+                    (Some(producer), Some(return_block), Some(dominators)) => {
+                        dominators.dominates(producer, return_block)
+                    }
+                    _ => true,
+                },
             }
         })
         .map(|(o, _)| *o)

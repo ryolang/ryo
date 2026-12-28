@@ -500,12 +500,11 @@ fn assert_move_str_home_storage(assignment: bool) {
     let plan = CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("destination-local cleanup must resolve");
     let target = ValueId::from_tir(target);
-    let releases: Vec<_> = sidecar
-        .drops
+    let releases: Vec<_> = plan
+        .releases
         .iter()
-        .zip(&plan.releases)
-        .filter(|(drop, _)| drop.target == target)
-        .map(|(_, storage)| *storage)
+        .filter(|release| sidecar.drops[release.drop].target == target)
+        .map(|release| release.storage)
         .collect();
     assert!(
         !releases.is_empty(),
@@ -659,12 +658,11 @@ fn conditional_direct_parameter_move_preserves_not_taken_parameter_storage() {
     let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("conditional parameter cleanup must resolve");
-    let releases: Vec<_> = sidecar
-        .drops
+    let releases: Vec<_> = plan
+        .releases
         .iter()
-        .zip(&plan.releases)
-        .filter(|(drop, _)| drop.target == ValueId::param(0))
-        .map(|(_, storage)| *storage)
+        .filter(|release| sidecar.drops[release.drop].target == ValueId::param(0))
+        .map(|release| release.storage)
         .collect();
     assert!(
         !releases.is_empty(),
@@ -712,12 +710,11 @@ fn conditional_direct_parameter_move_uses_path_destination_storage() {
             .expect("conditional destination cleanup must resolve");
         for (decl, home) in destinations {
             let target = ValueId::from_tir(decl);
-            let releases: Vec<_> = sidecar
-                .drops
+            let releases: Vec<_> = plan
+                .releases
                 .iter()
-                .zip(&plan.releases)
-                .filter(|(drop, _)| drop.target == target)
-                .map(|(_, storage)| *storage)
+                .filter(|release| sidecar.drops[release.drop].target == target)
+                .map(|release| release.storage)
                 .collect();
             assert!(
                 !releases.is_empty(),
@@ -996,5 +993,67 @@ fn direct_copy_parameter_inout_borrow_alias_reports_parameter_name() {
     assert_eq!(
         aliases[0].message,
         "cannot borrow `p` as immutable while it is mutably borrowed in the same call"
+    );
+}
+
+#[test]
+fn shared_producer_uses_arm_local_destination_storage() {
+    use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
+
+    let src = concat!(
+        "fn choose(first: bool):\n",
+        "\tsource = int_to_str(0) + \" shared heap payload that needs cleanup\"\n",
+        "\tmatch first:\n",
+        "\t\ttrue:\n",
+        "\t\t\tx = source\n",
+        "\t\t\tprint(x)\n",
+        "\t\tfalse:\n",
+        "\t\t\ty = source\n",
+        "\t\t\tprint(y)\n",
+    );
+    let (diags, sidecar, tirs, context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "disjoint moves of one producer must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = Flow::try_build(tir, pool).expect("checked shared-producer Flow");
+    let cleanup = sidecar.function(tir.decl).expect("choose cleanup");
+    let declaration = |name| {
+        let name = pool.find_str(name).expect("declaration name");
+        (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find_map(|value| {
+                (tir.inst(value).tag == TirTag::VarDecl)
+                    .then(|| (value, tir.var_decl_view(value)))
+                    .filter(|(_, view)| tir.binding_name(view.id) == name)
+            })
+            .expect("local declaration")
+    };
+    let source = ValueId::from_tir(declaration("source").0);
+    let x_home = flow.resolve(declaration("x").1.id).expect("x home");
+    let y_home = flow.resolve(declaration("y").1.id).expect("y home");
+    let plan = CleanupPlan::resolve(&flow, cleanup, pool).expect("shared-producer cleanup plan");
+    let logical: Vec<_> = cleanup
+        .drops
+        .iter()
+        .enumerate()
+        .filter(|(_, drop)| drop.target == source)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(logical.len(), 1, "one logical shared-generation release");
+    let shared: Vec<_> = plan.releases_for(logical[0]).collect();
+    assert_eq!(shared.len(), 2, "one planned choice per match arm");
+    let storages: Vec<_> = shared.iter().map(|release| release.storage).collect();
+    assert!(
+        storages.contains(&ReleaseStorage::Binding(x_home)),
+        "the x arm must release through x's home: {shared:?}"
+    );
+    assert!(
+        storages.contains(&ReleaseStorage::Binding(y_home)),
+        "the y arm must release through y's home: {shared:?}"
     );
 }

@@ -754,17 +754,17 @@ fn last_use_in_inline_assert_counts_as_use() {
             }
         })
         .expect("desugared assert if");
-    // The owner's Free is redundant with the same-binding Free
-    // also parked at the desugared if — a cached-fallback Free of the
-    // (possibly already displaced) buffer could double-free; the
-    // sibling's redirect frees the slot's path-correct content.
+    // The owner's Free must use current-home storage after the loop's
+    // reassignments, so it cannot release an already-displaced buffer.
     let schedule = &sidecar
         .function(tirs[0].decl)
         .expect("function cleanup artifact")
         .drops;
     assert!(
-        schedule.iter().all(|fp| fp.target != s_init),
-        "s's owner must be covered by the sibling same-binding Free; got: {schedule:?}"
+        schedule
+            .iter()
+            .all(|fp| fp.target != s_init || fp.binding.is_some()),
+        "s's owner may only release the current home after reassignment: {schedule:?}"
     );
     assert!(
         schedule

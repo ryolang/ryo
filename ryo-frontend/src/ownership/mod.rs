@@ -54,8 +54,8 @@ mod transfers;
 pub(crate) use transfers::*;
 mod exit_frees;
 use exit_frees::{
-    anchored_after, binding_value_maps, convert_honored_reseat_drops,
-    schedule_return_epilogue_frees, suppress_redundant_exit_frees,
+    anchored_after, binding_value_maps, canonicalize_current_home_releases,
+    convert_honored_reseat_drops, schedule_return_epilogue_frees, suppress_redundant_exit_frees,
 };
 #[cfg(debug_assertions)]
 mod cleanup_validation;
@@ -901,7 +901,6 @@ fn analyze_function(
         reassign_targets: &reassign_targets,
         live_binding_owners: &live_binding_owners,
         inout_escape_owners: &inout_escape_owners,
-        #[cfg(debug_assertions)]
         reassign_orders: &_reassign_orders,
         displacement_orders: &displacement_orders,
         decl_of_init: &decl_of_init,

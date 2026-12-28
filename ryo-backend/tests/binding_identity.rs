@@ -314,7 +314,11 @@ fn require_inner_loop_exit_cleanup(
                 cleanup.drops
             )
         })?;
-    if plan.releases.get(inner_drop) != Some(&ReleaseStorage::Binding(inner_place)) {
+    let inner: Vec<_> = plan
+        .releases_for(inner_drop)
+        .map(|release| release.storage)
+        .collect();
+    if inner != [ReleaseStorage::Binding(inner_place)] {
         return Err("inner loop-exit release resolves to the wrong binding".into());
     }
     let outer_drop = cleanup
@@ -328,7 +332,11 @@ fn require_inner_loop_exit_cleanup(
     if outer_drop == inner_drop {
         return Err("inner and outer cleanup entries are conflated".into());
     }
-    if plan.releases.get(outer_drop) != Some(&ReleaseStorage::Binding(outer_place)) {
+    let outer: Vec<_> = plan
+        .releases_for(outer_drop)
+        .map(|release| release.storage)
+        .collect();
+    if outer != [ReleaseStorage::Binding(outer_place)] {
         return Err("outer later release resolves to the wrong binding".into());
     }
     let final_read = tir
@@ -670,13 +678,11 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .iter()
             .find_map(|step| step.facts.write.map(|write| write.place))
             .expect("local binding home");
-        let edge_releases: Vec<_> = cleanup
-            .drops
+        let edge_releases: Vec<_> = plan
+            .releases
             .iter()
-            .zip(plan.releases)
-            .filter_map(|(drop, storage)| {
-                matches!(drop.position, DropPosition::PreTerminator { .. }).then_some(storage)
-            })
+            .filter(|release| matches!(release.position, DropPosition::PreTerminator { .. }))
+            .map(|release| release.storage)
             .collect();
         assert_eq!(edge_releases, [ReleaseStorage::Binding(home)]);
 
