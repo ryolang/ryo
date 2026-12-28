@@ -26,7 +26,7 @@ use super::{
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
-use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator, UseKind};
+use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator, UseKind, UseSite};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{BindingId, ParamMode, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
@@ -613,7 +613,7 @@ impl<'a> Walk<'a> {
                     let borrow_arg = !uses.is_empty()
                         && uses
                             .iter()
-                            .all(|site| self.borrow_only_union_coercion(r, operand, site.user));
+                            .all(|site| self.borrow_only_union_coercion(r, operand, site));
                     let span = self.regions.span(operand);
                     if borrow_arg {
                         check_use_moved(self.regions, self.pool, own, sink, operand, span);
@@ -1191,7 +1191,7 @@ impl<'a> Walk<'a> {
             }
             // P6': a view re-borrowed into a `str` arg (ViewAsOwner)
             // borrows the view's ROOT owner for the call's duration.
-            let owner = self.call_arg_owner(own, mode, arg, r);
+            let owner = self.call_arg_owner(own, mode, arg, r, i);
             if mode == ParamMode::Borrow {
                 check_use_moved(
                     self.regions,
@@ -1228,23 +1228,22 @@ impl<'a> Walk<'a> {
         &self,
         r: ValueId,
         operand: ValueId,
-        call: ValueId,
+        site: &UseSite,
     ) -> bool {
         if !self
             .pool
             .compatible(self.regions.inst(r).ty, self.regions.ty(operand))
-            || self.regions.inst(call).tag != TirTag::Call
+            || self.regions.inst(site.user).tag != TirTag::Call
         {
             return false;
         }
-        let view = self.regions.call_view(call);
-        view.callee.is_some()
-            && self.flow.uses_of(r).iter().any(|site| {
-                site.user == call
-                    && matches!(site.kind, UseKind::Operand { index }
-                        if view.args.get(index as usize) == Some(r)
-                            && view.modes.get(index as usize) == Some(ParamMode::Borrow))
-            })
+        let UseKind::Operand { index } = site.kind else {
+            return false;
+        };
+        let call = self.regions.call_view(site.user);
+        call.callee.is_some()
+            && call.args.get(index as usize) == Some(r)
+            && call.modes.get(index as usize) == Some(ParamMode::Borrow)
     }
 
     /// The owner an argument contributes to Rule-7 partition and aliasing
@@ -1257,6 +1256,7 @@ impl<'a> Walk<'a> {
         mode: ParamMode,
         arg: ValueId,
         call: ValueId,
+        index: usize,
     ) -> Owner {
         if mode == ParamMode::Borrow
             && !arg.is_param()
@@ -1271,7 +1271,13 @@ impl<'a> Walk<'a> {
             let TirData::UnOp(operand) = self.regions.inst(arg).data else {
                 unreachable!("ErrorUnionCoerce must carry an operand")
             };
-            if self.borrow_only_union_coercion(arg, operand, call) {
+            let site = UseSite {
+                user: call,
+                kind: UseKind::Operand {
+                    index: index as u32,
+                },
+            };
+            if self.borrow_only_union_coercion(arg, operand, &site) {
                 own.underlying_owner(operand)
             } else {
                 own.underlying_owner(arg)
@@ -1370,7 +1376,7 @@ impl<'a> Walk<'a> {
                 // FieldAccess step carries the chain's ROOT place), so
                 // alias resolution is uniform; ViewAsOwner args resolve
                 // through the projection chain.
-                let arg_owner = self.call_arg_owner(own, mode, arg, r);
+                let arg_owner = self.call_arg_owner(own, mode, arg, r, i);
                 if arg_owner == *owner {
                     match mode {
                         ParamMode::Borrow => borrow_span = Some(self.regions.span(arg)),

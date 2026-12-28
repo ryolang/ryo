@@ -808,11 +808,95 @@ fn union_coercion_classification_uses_the_specific_call_argument() {
     };
     assert_eq!(updated.uses_of(coercion).len(), 2);
 
+    let site_for = |call| {
+        *updated
+            .uses_of(coercion)
+            .iter()
+            .find(|site| site.user == ValueId::from_tir(call))
+            .expect("call argument use")
+    };
     let regions = crate::ownership::FlowRegions::new(&updated);
     let dead_stores = crate::ownership::DeadStoreAnalysis::default();
     let walk = crate::ownership::Walk::new(&regions, &updated, pool, &dead_stores, None);
-    assert!(walk.borrow_only_union_coercion(coercion, operand, ValueId::from_tir(read_call)));
-    assert!(!walk.borrow_only_union_coercion(coercion, operand, ValueId::from_tir(take_call)));
+    assert!(walk.borrow_only_union_coercion(coercion, operand, &site_for(read_call)));
+    assert!(!walk.borrow_only_union_coercion(coercion, operand, &site_for(take_call)));
+}
+
+#[test]
+fn same_call_duplicate_union_coercion_move_consumes_source() {
+    let src = concat!(
+        "errors G:\n",
+        "\tB(str)\n",
+        "fn check(borrowed: G!int, move moved: G!int):\n",
+        "\treturn\n",
+        "fn main():\n",
+        "\tx: G.B!int = G.B(\"heap\")\n",
+        "\ty: G!int = G.B(\"other\")\n",
+        "\tcheck(x, y)\n",
+    );
+    let (mut tirs, _flows, context) = ownership_fixture(src);
+    let pool = context.pool();
+    let main = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "main")
+        .expect("main body");
+    let (call, coercion) = {
+        let tir = &tirs[main];
+        let call = (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find(|&value| {
+                tir.inst(value).tag == TirTag::Call
+                    && pool.str(tir.call_view(value).name) == "check"
+            })
+            .expect("direct check call");
+        let coercion = tir.call_view(call).args.at(0);
+        assert_eq!(tir.inst(coercion).tag, TirTag::ErrorUnionCoerce);
+        (call, coercion)
+    };
+    let (callee, name) = {
+        let view = tirs[main].call_view(call);
+        (view.callee.expect("direct callee"), view.name)
+    };
+    let replacement = ryo_core::tir::call_extra::encode(
+        &mut tirs[main].extra,
+        callee,
+        name,
+        &[coercion, coercion],
+        &[
+            ryo_core::tir::ParamMode::Borrow,
+            ryo_core::tir::ParamMode::Move,
+        ],
+    );
+    let flow = Flow::try_build(&tirs[main], pool).expect("union call Flow");
+    let flow = flow
+        .transform()
+        .replace_value(ValueId::from_tir(call), TirData::Extra(replacement))
+        .finish(pool)
+        .expect("same-typed duplicate uses must publish");
+    let coercion = ValueId::from_tir(coercion);
+    let uses = flow.uses_of(coercion);
+    assert_eq!(uses.len(), 2);
+    assert!(uses.iter().any(|site| {
+        site.user == ValueId::from_tir(call)
+            && site.kind == ryo_core::flow::UseKind::Operand { index: 0 }
+    }));
+    assert!(uses.iter().any(|site| {
+        site.user == ValueId::from_tir(call)
+            && site.kind == ryo_core::flow::UseKind::Operand { index: 1 }
+    }));
+
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, pool, &mut sink);
+    let diags = sink.into_diags();
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[main].decl);
+    assert!(
+        sidecar
+            .transfers
+            .iter()
+            .any(|transfer| transfer.site == coercion),
+        "the move occurrence must consume the source at the coercion: {diags:?}; {:?}",
+        sidecar.transfers
+    );
 }
 
 fn direct_copy_call_fixture(aliasing: bool) -> (Flow, ryo_core::types::InternPool) {
