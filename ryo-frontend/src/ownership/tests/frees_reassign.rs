@@ -448,3 +448,87 @@ fn self_assignment_preserves_home_generation_through_last_use() {
         );
     }
 }
+
+#[test]
+fn unchanged_sibling_arms_each_release_original_generation() {
+    let control = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n";
+    let siblings = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+    for (src, expected_original_releases) in [(control, 1), (siblings, 2)] {
+        let (diags, sidecar, tirs, mut context) = check_src_full(src);
+        assert!(
+            diags
+                .iter()
+                .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+            "unchanged sibling reads must be valid: {diags:?}"
+        );
+        let pool = context.pool_mut();
+        let finish = tirs
+            .iter()
+            .find(|tir| pool.str(tir.name) == "finish")
+            .expect("finish body");
+        let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                cleanup.validation_outcome(),
+                ryo_core::ownership::ValidationOutcome::Complete,
+                "every unchanged path needs exactly one original release: {cleanup:?}"
+            );
+        }
+        let flow = build_flow(finish, pool);
+        let owned_name = pool.intern_str("owned");
+        let (declaration, original, replacement) = (1..finish.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find_map(|value| {
+                if finish.inst(value).tag == TirTag::VarDecl {
+                    let view = finish.var_decl_view(value);
+                    (finish.binding_name(view.id) == owned_name).then_some((
+                        value,
+                        view.initializer,
+                        view.initializer,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .map(|(declaration, original, _)| {
+                let replacement = (1..finish.instructions.len() as u32)
+                    .map(TirRef::from_raw)
+                    .find(|&value| finish.inst(value).tag == TirTag::Assign)
+                    .map(|value| finish.assign_view(value).value)
+                    .expect("replacement assignment");
+                (declaration, original, replacement)
+            })
+            .expect("owned declaration");
+        let home = flow.local_of_decl(declaration).expect("owned home");
+        let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
+            .expect("unchanged-arm cleanup must resolve");
+        let original_releases: Vec<_> = plan
+            .releases
+            .iter()
+            .filter(|release| {
+                (cleanup.drops[release.drop].target == original
+                    || cleanup.drops[release.drop].target == declaration)
+                    && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+            })
+            .collect();
+        assert_eq!(
+            original_releases.len(),
+            expected_original_releases,
+            "each unchanged arm needs one original release: {:?}",
+            plan.releases
+        );
+        let distinct_points: std::collections::BTreeSet<_> = original_releases
+            .iter()
+            .map(|release| release.point)
+            .collect();
+        assert_eq!(distinct_points.len(), expected_original_releases);
+        assert!(
+            !plan
+                .releases
+                .iter()
+                .any(|release| cleanup.drops[release.drop].target == replacement),
+            "the moved replacement must transfer to `take`, not release in `finish`: {:?}",
+            plan.releases
+        );
+    }
+}

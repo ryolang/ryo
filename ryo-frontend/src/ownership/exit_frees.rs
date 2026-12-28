@@ -14,7 +14,7 @@ use super::{
 };
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
-use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow};
+use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use std::collections::{HashMap, HashSet};
@@ -249,23 +249,34 @@ fn return_block_reachable(flow: &Flow, start: BlockId, target: BlockId) -> bool 
     false
 }
 
-fn path_without_blocks(
-    flow: &Flow,
-    start: BlockId,
-    target: BlockId,
-    blocked: &HashSet<BlockId>,
-) -> bool {
+fn exact_single_point(verdict: FireVerdict) -> Option<ryo_core::flow::fire_points::FirePoint> {
+    match verdict {
+        FireVerdict::Resolved(point) => Some(point),
+        FireVerdict::ResolvedPerArm(points) if points.len() == 1 => points.first().copied(),
+        _ => None,
+    }
+}
+
+fn every_return_path_passes_through(flow: &Flow, start: BlockId, target: BlockId) -> bool {
     let mut seen = HashSet::new();
     let mut pending = vec![start];
     while let Some(block) = pending.pop() {
-        if block == target {
-            return true;
+        if block == target || !seen.insert(block) {
+            continue;
         }
-        if !blocked.contains(&block) && seen.insert(block) {
-            pending.extend_from_slice(flow.successors(block));
+        let successors = flow.successors(block);
+        if successors.is_empty() {
+            if !matches!(
+                flow.term(block),
+                Terminator::Call { .. } | Terminator::Unreachable
+            ) {
+                return false;
+            }
+            continue;
         }
+        pending.extend_from_slice(successors);
     }
-    false
+    true
 }
 
 fn drop_precedes_return(
@@ -613,7 +624,6 @@ fn use_current_home_after_displacement(
 pub(crate) fn suppress_redundant_exit_frees(
     regions: &FlowRegions,
     flow: &Flow,
-    own: &Ownership,
     sidecar: &mut FunctionSidecar,
     order: &[u32],
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -652,7 +662,6 @@ pub(crate) fn suppress_redundant_exit_frees(
     canonicalize_current_home_releases(
         regions,
         flow,
-        own,
         order,
         sidecar,
         decl_of_init,
@@ -665,7 +674,6 @@ pub(crate) fn suppress_redundant_exit_frees(
 pub(crate) fn canonicalize_current_home_releases(
     regions: &FlowRegions,
     flow: &Flow,
-    own: &Ownership,
     order: &[u32],
     sidecar: &mut FunctionSidecar,
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -787,81 +795,124 @@ pub(crate) fn canonicalize_current_home_releases(
             keep
         });
     }
+}
 
+pub(crate) fn schedule_unchanged_reseat_frees(
+    regions: &FlowRegions,
+    flow: &Flow,
+    own: &Ownership,
+    order: &[u32],
+    sidecar: &mut FunctionSidecar,
+    decl_of_init: &HashMap<ValueId, ValueId>,
+    assign_value_of: &HashMap<ValueId, ValueId>,
+) {
+    let binding_of = |target: ValueId| {
+        flow.local_of_decl(target)
+            .map(|_| target)
+            .or_else(|| decl_of_init.get(&target).copied())
+            .or_else(|| assign_value_of.get(&target).copied())
+    };
     let mut additions = Vec::new();
-    for (&binding, assigns) in reassign_orders {
-        let Some(home) = home_of(binding) else {
+    let mut seen = HashSet::new();
+    let fire_points = FirePoints::new(flow);
+    for reseat in &own.reseat_drops {
+        let Some(binding) = binding_of(reseat.pre_owner.value(flow)) else {
             continue;
         };
-        if sidecar
-            .drops
-            .iter()
-            .any(|drop| binding_of(drop.target) == Some(binding))
-        {
-            continue;
-        }
-        let has_displacement = sidecar
+        let home = reseat.home;
+        if !sidecar
             .free_on_reassign
             .iter()
             .flatten()
-            .any(|&target| binding_of(target) == Some(binding));
-        if !has_displacement {
+            .any(|&target| binding_of(target) == Some(binding))
+        {
             continue;
         }
-        let last_read = flow
-            .steps
-            .iter()
-            .filter(|step| step.facts.read == Some(home))
-            .filter(|step| {
-                assigns.iter().any(|&assign| {
-                    anchored_after(regions, order, step.inst, assign)
-                        || flow.step_block_of(assign).is_some_and(|assign_block| {
-                            flow.step_block_of(step.inst).is_some_and(|read_block| {
-                                assign_block != read_block
-                                    && return_block_reachable(flow, assign_block, read_block)
-                            })
-                        })
+        for &exit in &reseat.unchanged_exits {
+            let last_read = flow
+                .steps
+                .iter()
+                .filter(|step| step.facts.read == Some(home))
+                .filter(|step| {
+                    Ownership::dense_get(&own.owner_at_read, step.inst) == Some(reseat.pre_owner)
                 })
-            })
-            .max_by_key(|step| order[step.inst.index()]);
-        let Some(last_read) = last_read else {
-            continue;
-        };
-        let start = flow.step_block_of(binding).unwrap_or(flow.entry);
-        let Some(read_block) = flow.step_block_of(last_read.inst) else {
-            continue;
-        };
-        let replaced_blocks: HashSet<_> = assigns
-            .iter()
-            .filter_map(|&assign| flow.step_block_of(assign))
-            .collect();
-        if !path_without_blocks(flow, start, read_block, &replaced_blocks) {
-            continue;
+                .filter(|step| {
+                    flow.step_block_of(step.inst)
+                        .is_some_and(|read_block| return_block_reachable(flow, exit, read_block))
+                })
+                .max_by_key(|step| order[step.inst.index()]);
+            let position = match last_read {
+                Some(read) => DropPosition::AfterStep { inst: read.inst },
+                None => DropPosition::PreTerminator { block: exit },
+            };
+            let FireVerdict::Resolved(point) = fire_points.resolve(position) else {
+                continue;
+            };
+            if !seen.insert((binding, point)) {
+                continue;
+            }
+            if sidecar.drops.iter().any(|drop| {
+                binding_of(drop.target) == Some(binding)
+                    && exact_single_point(fire_points.resolve(drop.position)) == Some(point)
+            }) {
+                continue;
+            }
+            let pre_value = reseat.pre_owner.value(flow);
+            let original_initializer = (pre_value == binding
+                && flow.local_of_decl(binding).is_some())
+            .then(|| regions.var_decl_view(binding).initializer);
+            let covered_later = sidecar.drops.iter().any(|drop| {
+                if drop.target != pre_value
+                    && Some(drop.target) != original_initializer
+                    && drop.binding != Some(home)
+                {
+                    return false;
+                }
+                let Some(existing) = exact_single_point(fire_points.resolve(drop.position)) else {
+                    return false;
+                };
+                if existing.block == point.block {
+                    return existing.ordinal > point.ordinal;
+                }
+                return_block_reachable(flow, point.block, existing.block)
+                    && every_return_path_passes_through(flow, point.block, existing.block)
+            });
+            if covered_later {
+                continue;
+            }
+            let transferred = own.owner_hazards.iter().any(|(owner, site, kind)| {
+                if *kind != HazardKind::Move || binding_of(owner.value(flow)) != Some(binding) {
+                    return false;
+                }
+                match last_read {
+                    Some(read) => anchored_after(regions, order, *site, read.inst),
+                    None => flow
+                        .step_block_of(*site)
+                        .is_some_and(|site_block| return_block_reachable(flow, exit, site_block)),
+                }
+            });
+            if transferred {
+                continue;
+            }
+            additions.push(DropOp {
+                position,
+                target: binding,
+                binding: Some(home),
+                span: last_read
+                    .map(|read| regions.span(read.inst))
+                    .unwrap_or_else(|| reseat.pre_owner.span(flow, regions)),
+            });
         }
-        if matches!(
-            regions.inst(last_read.inst).tag,
-            TirTag::Return | TirTag::ReturnVoid
-        ) {
-            continue;
-        }
-        let transferred_after_read = own.owner_hazards.iter().any(|(owner, site, kind)| {
-            *kind == HazardKind::Move
-                && binding_of(owner.value(flow)) == Some(binding)
-                && anchored_after(regions, order, *site, last_read.inst)
-        });
-        if transferred_after_read {
-            continue;
-        }
-        additions.push(DropOp {
-            position: DropPosition::AfterStep {
-                inst: last_read.inst,
-            },
-            target: binding,
-            binding: Some(home),
-            span: regions.span(last_read.inst),
-        });
     }
-    additions.sort_by_key(|drop| drop.target.raw());
+    additions.sort_by_key(|drop| {
+        (
+            drop.target.raw(),
+            drop.position
+                .anchor_inst()
+                .map(|inst| inst.raw())
+                .unwrap_or(0),
+        )
+    });
     sidecar.drops.extend(additions);
 }
 

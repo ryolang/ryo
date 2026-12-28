@@ -7,7 +7,7 @@ use super::{
     canonicalize_current_home_releases, convert_honored_reseat_drops, declared_before_stmt,
     enclosing_if_main_cond, if_may_fall_through, inout_escape_owner, last_use_anchor,
     outermost_branch_of, outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in,
-    schedule_return_epilogue_frees, suppress_redundant_exit_frees,
+    schedule_return_epilogue_frees, schedule_unchanged_reseat_frees, suppress_redundant_exit_frees,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
@@ -631,7 +631,6 @@ pub(crate) fn finalize_cleanup(
     suppress_redundant_exit_frees(
         ctx.regions,
         ctx.flow,
-        own,
         sidecar,
         ctx.order,
         ctx.decl_of_init,
@@ -665,12 +664,20 @@ pub(crate) fn finalize_cleanup(
     canonicalize_current_home_releases(
         ctx.regions,
         ctx.flow,
-        own,
         ctx.order,
         sidecar,
         ctx.decl_of_init,
         ctx.assign_value_of,
         ctx.reassign_orders,
+    );
+    schedule_unchanged_reseat_frees(
+        ctx.regions,
+        ctx.flow,
+        own,
+        ctx.order,
+        sidecar,
+        ctx.decl_of_init,
+        ctx.assign_value_of,
     );
 
     if !optional_optimizations {

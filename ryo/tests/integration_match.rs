@@ -1385,3 +1385,25 @@ fn replacement_sibling_return_and_join_read_aot() {
         REPLACEMENT_JOIN_OUTPUT,
     );
 }
+
+const UNCHANGED_SIBLING_ARMS: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const UNCHANGED_SIBLING_OUTPUT: &str = "7 replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage";
+
+#[test]
+fn unchanged_sibling_arms_preserve_original_cleanup_jit() {
+    assert_ryo_output(
+        "unchanged_sibling_arms.ryo",
+        UNCHANGED_SIBLING_ARMS,
+        UNCHANGED_SIBLING_OUTPUT,
+    );
+}
+
+#[test]
+fn unchanged_sibling_arms_preserve_original_cleanup_aot() {
+    assert_match_aot_output(
+        "unchanged_sibling_arms_aot.ryo",
+        UNCHANGED_SIBLING_ARMS,
+        UNCHANGED_SIBLING_OUTPUT,
+    );
+}

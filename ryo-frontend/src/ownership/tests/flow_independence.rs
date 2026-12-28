@@ -1057,3 +1057,44 @@ fn shared_producer_uses_arm_local_destination_storage() {
         "the y arm must release through y's home: {shared:?}"
     );
 }
+
+#[test]
+fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
+    let src = "fn nested(move p: str, outer: bool, inner: bool):\n\tmut x = \"x\"\n\tif outer:\n\t\tif inner:\n\t\t\tx = p\n\t\tprint(\"inner join\")\n\tprint(\"outer join\")\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "nested parameter move must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let flow = build_flow(tir, pool);
+    let outer_if = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| tir.inst(value).tag == TirTag::IfStmt)
+        .nth(1)
+        .expect("outer conditional");
+    let mut cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    cleanup.drops.push(ryo_core::flow::DropOp {
+        position: ryo_core::flow::DropPosition::AfterStep {
+            inst: outer_if.into(),
+        },
+        target: ValueId::param(0),
+        binding: None,
+        span: tir.span(outer_if),
+    });
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, pool)
+    }));
+    let resolution = result.expect("parameter conflict formatting must not panic");
+    let error = resolution
+        .err()
+        .expect("the later join has mixed parameter storage options");
+    assert!(
+        error.contains("noncanonical cleanup choices"),
+        "unexpected error: {error}"
+    );
+}

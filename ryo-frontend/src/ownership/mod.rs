@@ -55,7 +55,8 @@ pub(crate) use transfers::*;
 mod exit_frees;
 use exit_frees::{
     anchored_after, binding_value_maps, canonicalize_current_home_releases,
-    convert_honored_reseat_drops, schedule_return_epilogue_frees, suppress_redundant_exit_frees,
+    convert_honored_reseat_drops, schedule_return_epilogue_frees, schedule_unchanged_reseat_frees,
+    suppress_redundant_exit_frees,
 };
 #[cfg(debug_assertions)]
 mod cleanup_validation;
@@ -262,8 +263,9 @@ pub(crate) struct Ownership {
     /// the pre-branch owner. Monotone-accumulating (like
     /// `owner_at_read`) — loop convergence re-walks are deduped at push
     /// time. Consumed by the dead-store drain, which converts the
-    /// matching entries into arm-exit drops so the
-    /// pre-branch buffer is also freed on the untouched paths.
+    /// matching entries into arm-exit drops, and by final cleanup
+    /// scheduling for original-generation releases still missing on
+    /// untouched paths.
     pub reseat_drops: Vec<ReseatDrop>,
 
     /// Owners still `Valid` at each `Return`/`ReturnVoid`, snapshotted

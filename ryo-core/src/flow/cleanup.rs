@@ -155,10 +155,13 @@ fn plan_point(
                 .flatten()
                 .any(|storage| !storage.is_static_noop(flow.values()))
         {
+            let operation = match drop.target.as_param_index() {
+                Some(index) => format!("parameter {index}"),
+                None => format!("{:?}", flow.values().inst(drop.target).tag),
+            };
             return Err(format!(
-                "noncanonical cleanup choices for target {:?} ({:?}) at {point:?}: entry {options:?}, edge {edge:?} {edge_options:?}; {drop:?}",
-                drop.target,
-                flow.values().inst(drop.target).tag
+                "noncanonical cleanup choices for target {:?} ({operation}) at {point:?}: entry {options:?}, edge {edge:?} {edge_options:?}; {drop:?}",
+                drop.target
             ));
         }
         push_options(
