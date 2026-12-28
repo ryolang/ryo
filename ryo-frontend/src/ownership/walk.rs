@@ -26,7 +26,7 @@ use super::{
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
-use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator};
+use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator, UseKind};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{BindingId, ParamMode, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
@@ -195,9 +195,7 @@ pub(crate) struct Walk<'a> {
     /// The enclosing-statement inst per stepped instruction
     /// (promo-candidate anchors; replaces `Ownership::current_stmt`).
     stmt_of: Vec<Option<ValueId>>,
-    /// Step insts that stand alone as a statement (not an operand of any
-    /// stepped inst or terminator payload) — statement boundaries where
-    /// dying projections drain.
+    /// Explicit statement-root steps where dying projections drain.
     is_root: Vec<bool>,
 }
 
@@ -215,8 +213,7 @@ impl<'a> Walk<'a> {
         // candidates: any view-typed step, or a borrowed `str`/`bytes`
         // param (promotion only leaks through borrowed params — a move
         // param's buffer is callee-owned). Bodies without either skip
-        // the operand-marking precompute entirely (it walks every
-        // operand edge — the old recursion's cost — for nothing).
+        // the statement-metadata precompute entirely.
         let has_views = regions.params().iter().any(|p| {
             p.mode == ParamMode::Borrow
                 && matches!(pool.kind(p.ty), TypeKind::Str | TypeKind::Bytes)
@@ -225,39 +222,9 @@ impl<'a> Walk<'a> {
             .iter()
             .any(|step| pool.is_view(regions.inst(step.inst).ty));
         let (is_root, stmt_of) = if has_views {
-            // Statement roots: stepped insts that no stepped inst or
-            // terminator payload consumes as an operand. Operand
-            // marking covers conditions/scrutinees/bounds/return
-            // operands via the recorded terminator payloads
-            // (`term_payload`).
-            let mut is_operand = vec![false; len];
-            for b in flow.forward_order() {
-                for step in flow.block_steps(b) {
-                    regions
-                        .walk_child_operands(step.inst, &mut |child| {
-                            if !child.is_param() {
-                                is_operand[child.index()] = true;
-                            }
-                            Ok(())
-                        })
-                        .expect("verified Flow operands");
-                }
-                if let Some(p) = flow.term_payload(b) {
-                    regions
-                        .walk_child_operands(p, &mut |child| {
-                            if !child.is_param() {
-                                is_operand[child.index()] = true;
-                            }
-                            Ok(())
-                        })
-                        .expect("verified Flow operands");
-                }
-            }
             let mut is_root = vec![false; len];
-            for b in flow.forward_order() {
-                for step in flow.block_steps(b) {
-                    is_root[step.inst.index()] = !is_operand[step.inst.index()];
-                }
+            for step in &flow.steps {
+                is_root[step.inst.index()] = flow.is_statement_root(step.inst);
             }
             let mut stmt_of = vec![None; len];
             compute_stmt_of(flow, &is_root, &mut stmt_of);
@@ -642,7 +609,11 @@ impl<'a> Walk<'a> {
                 if let TirData::UnOp(operand) = inst.data
                     && needs_tracking(self.regions.ty(operand), self.pool)
                 {
-                    let borrow_arg = self.borrow_only_union_coercion(r, operand);
+                    let uses = self.flow.uses_of(r);
+                    let borrow_arg = !uses.is_empty()
+                        && uses
+                            .iter()
+                            .all(|site| self.borrow_only_union_coercion(r, operand, site.user));
                     let span = self.regions.span(operand);
                     if borrow_arg {
                         check_use_moved(self.regions, self.pool, own, sink, operand, span);
@@ -1220,7 +1191,7 @@ impl<'a> Walk<'a> {
             }
             // P6': a view re-borrowed into a `str` arg (ViewAsOwner)
             // borrows the view's ROOT owner for the call's duration.
-            let owner = self.call_arg_owner(own, mode, arg);
+            let owner = self.call_arg_owner(own, mode, arg, r);
             if mode == ParamMode::Borrow {
                 check_use_moved(
                     self.regions,
@@ -1253,30 +1224,40 @@ impl<'a> Walk<'a> {
         // binding's CURRENT `FatLocals`).
     }
 
-    fn borrow_only_union_coercion(&self, r: ValueId, operand: ValueId) -> bool {
+    pub(super) fn borrow_only_union_coercion(
+        &self,
+        r: ValueId,
+        operand: ValueId,
+        call: ValueId,
+    ) -> bool {
         if !self
             .pool
             .compatible(self.regions.inst(r).ty, self.regions.ty(operand))
+            || self.regions.inst(call).tag != TirTag::Call
         {
             return false;
         }
-        self.flow.parent_of(r).is_some_and(|parent| {
-            if self.regions.inst(parent).tag != TirTag::Call {
-                return false;
-            }
-            let call = self.regions.call_view(parent);
-            call.callee.is_some()
-                && call.args.iter().enumerate().any(|(index, arg)| {
-                    arg == r && call.modes.get(index) == Some(ParamMode::Borrow)
-                })
-        })
+        let view = self.regions.call_view(call);
+        view.callee.is_some()
+            && self.flow.uses_of(r).iter().any(|site| {
+                site.user == call
+                    && matches!(site.kind, UseKind::Operand { index }
+                        if view.args.get(index as usize) == Some(r)
+                            && view.modes.get(index as usize) == Some(ParamMode::Borrow))
+            })
     }
 
     /// The owner an argument contributes to Rule-7 partition and aliasing
     /// checks. For a borrow-mode `ViewAsOwner` re-borrow, this is the
     /// projection's root owner when one exists. A borrow-mode union coercion
     /// uses its source operand's owner. Other arguments use their underlying owner.
-    fn call_arg_owner(&self, own: &Ownership, mode: ParamMode, arg: ValueId) -> Owner {
+    fn call_arg_owner(
+        &self,
+        own: &Ownership,
+        mode: ParamMode,
+        arg: ValueId,
+        call: ValueId,
+    ) -> Owner {
         if mode == ParamMode::Borrow
             && !arg.is_param()
             && self.regions.inst(arg).tag == TirTag::ViewAsOwner
@@ -1290,7 +1271,7 @@ impl<'a> Walk<'a> {
             let TirData::UnOp(operand) = self.regions.inst(arg).data else {
                 unreachable!("ErrorUnionCoerce must carry an operand")
             };
-            if self.borrow_only_union_coercion(arg, operand) {
+            if self.borrow_only_union_coercion(arg, operand, call) {
                 own.underlying_owner(operand)
             } else {
                 own.underlying_owner(arg)
@@ -1389,7 +1370,7 @@ impl<'a> Walk<'a> {
                 // FieldAccess step carries the chain's ROOT place), so
                 // alias resolution is uniform; ViewAsOwner args resolve
                 // through the projection chain.
-                let arg_owner = self.call_arg_owner(own, mode, arg);
+                let arg_owner = self.call_arg_owner(own, mode, arg, r);
                 if arg_owner == *owner {
                     match mode {
                         ParamMode::Borrow => borrow_span = Some(self.regions.span(arg)),

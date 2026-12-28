@@ -1,7 +1,8 @@
 use super::super::*;
 use super::common::*;
 use ryo_core::compilation::CompilationContext;
-use ryo_core::flow::Flow;
+use ryo_core::flow::{DropPosition, Flow};
+use ryo_core::tir::TirData;
 
 fn ownership_fixture(src: &str) -> (Vec<Tir>, Vec<Flow>, CompilationContext) {
     let (_diags, _sidecar, tirs, context) = check_src_full(src);
@@ -67,6 +68,56 @@ fn nested_loops_and_jumps_match_without_tir() {
         "\t\ti += 1\n",
         "\tprint(v)\n",
     ));
+}
+
+#[test]
+fn nested_loop_drop_order_matches_source_contract() {
+    let src = concat!(
+        "fn main():\n",
+        "\touter = \"outer heap value 012345678901234567890123456789\" + \"!\"\n",
+        "\tmut i = 0\n",
+        "\twhile i < 1:\n",
+        "\t\tmut j = 0\n",
+        "\t\twhile j < 1:\n",
+        "\t\t\tinner = \"inner heap value 012345678901234567890123456789\" + \"!\"\n",
+        "\t\t\tif j == 0:\n",
+        "\t\t\t\tbreak\n",
+        "\t\t\tprint(inner)\n",
+        "\t\tafter_inner = \"after inner heap value 012345678901234567890\" + \"!\"\n",
+        "\t\tif i == 0:\n",
+        "\t\t\tbreak\n",
+        "\t\tprint(after_inner)\n",
+        "\t\ti += 1\n",
+        "\tprint(outer)\n",
+    );
+    let (diags, mut sidecar, tirs, _context) = check_src_full(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    let sidecar = take_function_sidecar(&mut sidecar, tirs[0].decl);
+    let actual: Vec<_> = sidecar
+        .drops
+        .iter()
+        .map(|drop| (drop.target.raw(), drop.position))
+        .collect();
+    let after = |inst| DropPosition::AfterStep {
+        inst: ValueId::from_raw(inst),
+    };
+    // Exact pre-migration source-order contract captured from d5e6e52.
+    assert_eq!(
+        actual,
+        vec![
+            (3, after(43)),
+            (17, after(24)),
+            (30, after(37)),
+            (1, after(3)),
+            (2, after(3)),
+            (15, after(17)),
+            (16, after(17)),
+            (28, after(30)),
+            (29, after(30)),
+            (17, after(22)),
+            (30, after(35)),
+        ]
+    );
 }
 
 #[test]
@@ -696,6 +747,72 @@ fn parameter_var_move_into_local_invalidates_later_parameter_read() {
         1,
         "moving a parameter through its Var read must invalidate the source: {diags:?}"
     );
+}
+
+#[test]
+fn union_coercion_classification_uses_the_specific_call_argument() {
+    let src = concat!(
+        "errors G:\n",
+        "\tB(str)\n",
+        "fn read_union(value: G!int):\n",
+        "\treturn\n",
+        "fn take_union(move value: G!int):\n",
+        "\treturn\n",
+        "fn main():\n",
+        "\tx: G.B!int = G.B(\"heap\")\n",
+        "\tread_union(x)\n",
+        "\ttake_union(x)\n",
+    );
+    let (mut tirs, _flows, context) = ownership_fixture(src);
+    let pool = context.pool();
+    let main = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "main")
+        .expect("main body");
+    let (read_call, take_call, coercion) = {
+        let tir = &tirs[main];
+        let find_call = |name| {
+            (1..tir.instructions.len() as u32)
+                .map(TirRef::from_raw)
+                .find(|&value| {
+                    tir.inst(value).tag == TirTag::Call
+                        && pool.str(tir.call_view(value).name) == name
+                })
+                .unwrap_or_else(|| panic!("missing {name} call"))
+        };
+        let read_call = find_call("read_union");
+        let take_call = find_call("take_union");
+        let coercion = tir.call_view(read_call).args.at(0);
+        (read_call, take_call, coercion)
+    };
+    let (callee, name) = {
+        let call = tirs[main].call_view(take_call);
+        (call.callee.expect("direct move call"), call.name)
+    };
+    let replacement = ryo_core::tir::call_extra::encode(
+        &mut tirs[main].extra,
+        callee,
+        name,
+        &[coercion],
+        &[ryo_core::tir::ParamMode::Move],
+    );
+    let flow = Flow::try_build(&tirs[main], pool).expect("union fixture Flow");
+    let updated = flow
+        .transform()
+        .replace_value(ValueId::from_tir(take_call), TirData::Extra(replacement))
+        .finish(pool)
+        .expect("shared coercion must remain available at both calls");
+    let coercion = ValueId::from_tir(coercion);
+    let TirData::UnOp(operand) = updated.values().inst(coercion).data else {
+        panic!("union coercion must retain its source operand")
+    };
+    assert_eq!(updated.uses_of(coercion).len(), 2);
+
+    let regions = crate::ownership::FlowRegions::new(&updated);
+    let dead_stores = crate::ownership::DeadStoreAnalysis::default();
+    let walk = crate::ownership::Walk::new(&regions, &updated, pool, &dead_stores, None);
+    assert!(walk.borrow_only_union_coercion(coercion, operand, ValueId::from_tir(read_call)));
+    assert!(!walk.borrow_only_union_coercion(coercion, operand, ValueId::from_tir(take_call)));
 }
 
 fn direct_copy_call_fixture(aliasing: bool) -> (Flow, ryo_core::types::InternPool) {

@@ -811,17 +811,24 @@ impl<M: Module> Codegen<M> {
             let Some(read) = step.facts.read else {
                 continue;
             };
-            let mut cursor = step.inst.source();
-            while let Some(parent) = flow.parent_of(cursor) {
-                if tir.inst(parent.source()).tag == TirTag::Assign
-                    && flow
-                        .facts_of(parent)
-                        .and_then(|f| f.write)
-                        .is_some_and(|w| w.place == read)
-                {
-                    aliases[parent.index()] = true;
+            let mut pending = vec![step.inst];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(cursor) = pending.pop() {
+                if !visited.insert(cursor) {
+                    continue;
                 }
-                cursor = parent.source();
+                for site in flow.uses_of(cursor) {
+                    let parent = site.user;
+                    if tir.inst(parent.source()).tag == TirTag::Assign
+                        && flow
+                            .facts_of(parent)
+                            .and_then(|f| f.write)
+                            .is_some_and(|w| w.place == read)
+                    {
+                        aliases[parent.index()] = true;
+                    }
+                    pending.push(parent);
+                }
             }
         }
         aliases

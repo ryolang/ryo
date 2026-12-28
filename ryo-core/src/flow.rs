@@ -1131,18 +1131,6 @@ impl Flow {
             .and_then(|m| m.loop_var)
     }
 
-    /// The first current consumer of `inst`. For compatibility with
-    /// single-parent callers, a consumerless non-root value falls back to
-    /// its enclosing statement; `uses_of` remains the exact consumer list.
-    pub fn parent_of(&self, inst: impl Into<ValueId>) -> Option<ValueId> {
-        let value = inst.into();
-        if let Some(site) = self.uses_of(value).first() {
-            return Some(site.user);
-        }
-        let root = self.statement_root(value)?;
-        (root != value).then_some(root)
-    }
-
     /// Every (match/destructure inst, its token places) pair — the
     /// build-time table behind [`Flow::token_places`]. Consumed by the
     /// ownership pass's one-time owner-place index.

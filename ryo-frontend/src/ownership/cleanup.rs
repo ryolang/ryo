@@ -240,7 +240,7 @@ pub(crate) fn schedule_anonymous_temp_frees(
     sidecar: &mut FunctionSidecar,
 ) {
     // Anonymous-temporary frees: temp_owners still Valid at function
-    // exit need their own Free anchored after their single consumer —
+    // exit need their own Free anchored after their latest consumer —
     // UNLESS the temp was ever a named binding's initializer/value, in
     // which case its Free is owned by the last-use / dead-store /
     // free_on_reassign / loop-exit pass and must be skipped here to
@@ -256,8 +256,7 @@ pub(crate) fn schedule_anonymous_temp_frees(
     // a spurious second Free). The static set is provably equivalent
     // to the old sticky set across all cases.
     let named_inits: HashSet<ValueId> = collect_named_inits(ctx.regions, ctx.flow);
-    let mut consumer_of: HashMap<ValueId, ValueId> = HashMap::new();
-    find_consumers(ctx.flow, ctx.regions.len(), &mut consumer_of);
+    let consumer_of = find_consumers(ctx.flow);
     let mut sorted_temps: Vec<Owner> = own.temp_owners.iter().copied().collect();
     sorted_temps.sort_by_key(owner_sort_key);
     for temp in sorted_temps {
@@ -274,7 +273,16 @@ pub(crate) fn schedule_anonymous_temp_frees(
             // Already moved (flowed into a `move` arg, return, etc.).
             continue;
         }
-        if let Some(&consumer) = consumer_of.get(&t) {
+        let consumer = consumer_of
+            .get(&t)
+            .and_then(|consumers| {
+                consumers
+                    .iter()
+                    .copied()
+                    .max_by_key(|consumer| ctx.order.get(consumer.index()).copied().unwrap_or(0))
+            })
+            .or_else(|| ctx.flow.statement_root(t).filter(|&root| root != t));
+        if let Some(consumer) = consumer {
             // P5 (final spec §3.2): a sliced temp stays alive until
             // the projection's last use (e.g. `v = (a + b)[0:1]` keeps
             // the concat buffer alive through reads of `v`).
@@ -328,9 +336,9 @@ pub(crate) fn schedule_anonymous_temp_frees(
                 span: ctx.regions.span(t),
             });
         }
-        // No consumer = unreachable from any body statement; can't
-        // happen in well-formed TIR. Don't emit (no consumer means
-        // codegen's inst_values won't have ptr/cap either).
+        // No consumer or enclosing statement = unreachable from any
+        // body statement. Don't emit (codegen's inst_values won't have
+        // ptr/cap either).
     }
 }
 
@@ -868,25 +876,20 @@ pub(crate) fn record_return_epilogue(
     }
 }
 
-/// Build a `child_ValueId → parent_ValueId` map from the Flow builder's
-/// single-parent stamps: `Flow::parent_of` records the consuming
-/// instruction of every operand while lowering — no TIR operand walk.
-/// Used by the anonymous-temporary-free pass to anchor each temp's
-/// Free after its single consumer. (Body-statement edges contribute
-/// nothing: `parent_of` stamps `Operand` kind only.)
-pub(crate) fn find_consumers(
-    flow: &Flow,
-    arena_len: usize,
-    consumer_of: &mut HashMap<ValueId, ValueId>,
-) {
-    // The Flow builder stamps the single consuming parent of every
-    // operand while lowering (`Flow::parent_of`) — the tree-shaped
-    // TIR gives each inst at most one parent, so this is the complete
-    // child → consumer map with no TIR operand recursion.
-    for i in 1..arena_len {
-        let r = ValueId::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
-        if let Some(parent) = flow.parent_of(r) {
-            consumer_of.entry(r).or_insert(parent);
+/// Build the complete reverse-use table, retaining every occurrence.
+pub(crate) fn find_consumers(flow: &Flow) -> HashMap<ValueId, Vec<ValueId>> {
+    let mut consumer_of: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for raw in 1..flow.values().len() as u32 {
+        let value = ValueId::from_raw(raw);
+        for site in flow.uses_of(value) {
+            consumer_of.entry(value).or_default().push(site.user);
         }
     }
+    for index in 0..flow.values().params().len() {
+        let value = ValueId::param(index);
+        for site in flow.uses_of(value) {
+            consumer_of.entry(value).or_default().push(site.user);
+        }
+    }
+    consumer_of
 }

@@ -356,3 +356,41 @@ fn parameters_have_no_statement_root() {
     let flow = Flow::build(&tir, &pool);
     assert_eq!(flow.statement_root(ValueId::param(0)), None);
 }
+
+#[test]
+fn nested_statements_restore_the_enclosing_statement_root() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let void = pool.void();
+    let mut b = TirBuilder::new(main, vec![], void, Span::EMPTY);
+    let cond = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let nested_value = b.int_const(1, pool.int(), Span::EMPTY);
+    let nested_stmt = b.unary(TirTag::ExprStmt, void, nested_value, Span::EMPTY);
+    let elif_cond = b.bool_const(false, pool.bool_(), Span::EMPTY);
+    let if_stmt = b.if_stmt(
+        cond,
+        &[nested_stmt],
+        &[(elif_cond, Vec::new())],
+        None,
+        void,
+        Span::EMPTY,
+    );
+    let tir = b.finish(&[if_stmt]);
+    let flow = Flow::build(&tir, &pool);
+    let if_stmt = ValueId::from_tir(if_stmt);
+    let nested_stmt = ValueId::from_tir(nested_stmt);
+
+    assert_eq!(flow.statement_root(ValueId::from_tir(cond)), Some(if_stmt));
+    assert_eq!(
+        flow.statement_root(ValueId::from_tir(elif_cond)),
+        Some(if_stmt)
+    );
+    assert_eq!(
+        flow.statement_root(ValueId::from_tir(nested_value)),
+        Some(nested_stmt)
+    );
+    assert_eq!(flow.statement_root(nested_stmt), Some(nested_stmt));
+    assert_eq!(flow.statement_root(if_stmt), Some(if_stmt));
+    assert!(flow.is_statement_root(nested_stmt));
+    assert!(!flow.is_statement_root(ValueId::from_tir(nested_value)));
+}

@@ -540,16 +540,9 @@ impl<'a> FlowRegions<'a> {
     }
 
     fn has_assignment_ancestor(&self, value: ValueId) -> bool {
-        let mut current = value;
-        loop {
-            let Some(parent) = self.flow.parent_of(current) else {
-                return false;
-            };
-            if self.tag(parent) == TirTag::Assign {
-                return true;
-            }
-            current = parent;
-        }
+        self.flow
+            .statement_root(value)
+            .is_some_and(|root| self.tag(root) == TirTag::Assign)
     }
 
     pub(crate) fn following_assignments(&self, loop_inst: ValueId) -> Vec<ValueId> {
@@ -563,10 +556,7 @@ impl<'a> FlowRegions<'a> {
                 break;
             }
             for step in self.flow.block_steps(block) {
-                let root = self.flow.parent_of(step.inst).is_none_or(|parent| {
-                    self.flow.step_of(parent).is_none() && self.flow.term_block_of(parent).is_none()
-                });
-                if !root {
+                if !self.flow.is_statement_root(step.inst) {
                     continue;
                 }
                 if self.tag(step.inst) == TirTag::Assign {
@@ -610,7 +600,7 @@ impl<'a> FlowRegions<'a> {
         (1..self.flow.values().len() as u32)
             .map(ValueId::from_raw)
             .filter(|&value| {
-                self.flow.parent_of(value).is_none()
+                self.flow.is_statement_root(value)
                     && !self.nested_values().contains(&value)
                     && (self.flow.step_of(value).is_some()
                         || self.flow.term_block_of(value).is_some())

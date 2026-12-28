@@ -134,6 +134,33 @@ fn uses_include_duplicate_and_independent_consumers_without_moving_roots() {
 }
 
 #[test]
+fn after_shared_value_fires_at_its_original_statement_boundary() {
+    let (flow, pool, sum, other, third) = dag_fixture();
+    let sum = ValueId::from_tir(sum);
+    let other = ValueId::from_tir(other);
+    let third = ValueId::from_tir(third);
+    let updated = flow
+        .transform()
+        .replace_value(other, TirData::BinOp { lhs: sum, rhs: sum })
+        .replace_value(
+            third,
+            TirData::BinOp {
+                lhs: sum,
+                rhs: other,
+            },
+        )
+        .finish(&pool)
+        .unwrap();
+    let points = fire_points::FirePoints::new(&updated);
+    let fire_points::AfterStepFire::StatementBoundary(point) = points.resolve_after_step(sum)
+    else {
+        panic!("shared value lost its statement boundary");
+    };
+    let root = updated.block_steps(point.block)[point.ordinal as usize - 1].inst;
+    assert_eq!(root, sum);
+}
+
+#[test]
 fn replaced_operands_keep_statement_compatibility_without_stale_uses() {
     let (flow, pool, sum, other, third) = dag_fixture();
     let other = ValueId::from_tir(other);
@@ -163,7 +190,6 @@ fn replaced_operands_keep_statement_compatibility_without_stale_uses() {
     for operand in replaced_operands {
         assert!(updated.uses_of(operand).is_empty());
         assert_eq!(updated.statement_root(operand), Some(other));
-        assert_eq!(updated.parent_of(operand), Some(other));
         assert!(!updated.is_statement_root(operand));
     }
 }
@@ -253,49 +279,14 @@ fn void_match_arm_values_retain_terminator_consumers() {
         user: match_,
         kind: UseKind::Terminator,
     }));
-    assert_eq!(flow.parent_of(body), Some(match_));
+    assert_eq!(
+        flow.statement_root(body),
+        Some(ValueId::from_tir(statement))
+    );
     assert!(matches!(
         fire_points::FirePoints::new(&flow).resolve_after_step(body),
         fire_points::AfterStepFire::BlockTerminator(_)
     ));
-}
-
-#[test]
-fn nested_statements_restore_the_enclosing_statement_root() {
-    let mut pool = InternPool::new();
-    let main = pool.intern_str("main");
-    let void = pool.void();
-    let mut b = TirBuilder::new(main, vec![], void, Span::EMPTY);
-    let cond = b.bool_const(true, pool.bool_(), Span::EMPTY);
-    let nested_value = b.int_const(1, pool.int(), Span::EMPTY);
-    let nested_stmt = b.unary(TirTag::ExprStmt, void, nested_value, Span::EMPTY);
-    let elif_cond = b.bool_const(false, pool.bool_(), Span::EMPTY);
-    let if_stmt = b.if_stmt(
-        cond,
-        &[nested_stmt],
-        &[(elif_cond, Vec::new())],
-        None,
-        void,
-        Span::EMPTY,
-    );
-    let tir = b.finish(&[if_stmt]);
-    let flow = Flow::build(&tir, &pool);
-    let if_stmt = ValueId::from_tir(if_stmt);
-    let nested_stmt = ValueId::from_tir(nested_stmt);
-
-    assert_eq!(flow.statement_root(ValueId::from_tir(cond)), Some(if_stmt));
-    assert_eq!(
-        flow.statement_root(ValueId::from_tir(elif_cond)),
-        Some(if_stmt)
-    );
-    assert_eq!(
-        flow.statement_root(ValueId::from_tir(nested_value)),
-        Some(nested_stmt)
-    );
-    assert_eq!(flow.statement_root(nested_stmt), Some(nested_stmt));
-    assert_eq!(flow.statement_root(if_stmt), Some(if_stmt));
-    assert!(flow.is_statement_root(nested_stmt));
-    assert!(!flow.is_statement_root(ValueId::from_tir(nested_value)));
 }
 
 #[test]

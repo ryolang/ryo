@@ -396,15 +396,17 @@ fn coerced_borrow_and_move_share_source_owner() {
                 continue;
             }
             let r = ryo_core::tir::TirRef::from_raw(index as u32);
-            let Some(parent) = flow.parent_of(r) else {
-                continue;
-            };
-            if main_tir.inst(parent).tag != TirTag::Call {
-                continue;
-            }
-            let call = main_tir.call_view(parent);
-            for (arg_index, arg) in call.args.iter().enumerate() {
-                if arg != r {
+            for site in flow.uses_of(ryo_core::flow::ValueId::from_tir(r)) {
+                let parent = site.user.source();
+                if main_tir.inst(parent).tag != TirTag::Call {
+                    continue;
+                }
+                let ryo_core::flow::UseKind::Operand { index } = site.kind else {
+                    continue;
+                };
+                let call = main_tir.call_view(parent);
+                let arg_index = index as usize;
+                if call.args.get(arg_index) != Some(r) {
                     continue;
                 }
                 let mode = call

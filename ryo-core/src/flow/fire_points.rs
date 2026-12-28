@@ -21,11 +21,10 @@
 //! - `AfterStep{inst}` on a stepped instruction → the ENCLOSING
 //!   STATEMENT boundary: the first statement-root step at/after the
 //!   anchor in its block, resolved to the point AFTER that root step. A
-//!   statement-root step is a stepped instruction that is not an
-//!   `Operand`-kind child of any other stepped instruction or
-//!   terminator payload (see [`Flow::parent_of`] and
-//!   [`Flow::term_block_of`]); the root table is computed once per body
-//!   at [`FirePoints::new`]. No root step at/after the anchor → the
+//!   statement-root step is identified by the statement metadata built
+//!   and transactionally rebuilt with the body (see
+//!   [`Flow::is_statement_root`]); the root table is computed once per
+//!   body at [`FirePoints::new`]. No root step at/after the anchor → the
 //!   block's terminator point.
 //! - `AfterStep{inst}` on a terminator payload → the
 //!   construct-completion point(s): an `IfStmt` resolves to EVERY
@@ -142,26 +141,19 @@ pub enum AfterStepFire {
 /// per call); cheap to pass around (`Copy`-free but small).
 pub struct FirePoints<'f> {
     flow: &'f Flow,
-    /// Per global step index: the step's instruction is a statement
-    /// root — not an `Operand`-kind child of any other stepped
-    /// instruction or terminator payload. Computed once in [`new`].
+    /// Per global step index: the step's instruction is its explicit
+    /// statement root. Computed once in [`new`].
     step_roots: Vec<bool>,
 }
 
 impl<'f> FirePoints<'f> {
-    /// Build the resolver for one body: stamp the root bit of every
-    /// step. A step is a root when its instruction has no parent, or a
-    /// parent that is neither stepped nor a terminator payload (a
-    /// hand-built statement shape is still its own boundary).
+    /// Build the resolver for one body from its explicit statement roots.
     pub fn new(flow: &'f Flow) -> Self {
-        let mut step_roots = Vec::with_capacity(flow.steps.len());
-        for s in &flow.steps {
-            let root = match flow.parent_of(s.inst) {
-                None => true,
-                Some(p) => flow.step_of(p).is_none() && flow.term_block_of(p).is_none(),
-            };
-            step_roots.push(root);
-        }
+        let step_roots = flow
+            .steps
+            .iter()
+            .map(|step| flow.is_statement_root(step.inst))
+            .collect();
         FirePoints { flow, step_roots }
     }
 

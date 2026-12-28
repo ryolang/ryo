@@ -10,7 +10,7 @@ use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) struct LoopExitCtx<'a> {
     inside_loop: HashSet<ValueId>,
@@ -72,29 +72,38 @@ pub(crate) fn schedule_loop_exit_frees_in(
     sidecar: &mut FunctionSidecar,
     doms: &OnceCell<Dominators>,
 ) {
-    let mut loops: Vec<_> = (1..regions.len() as u32)
+    let mut jumps: Vec<_> = (1..regions.len() as u32)
         .map(ValueId::from_raw)
         .filter(|&value| {
+            matches!(regions.inst(value).tag, TirTag::Break | TirTag::Continue)
+                && regions.innermost_loop_of(value).is_some()
+        })
+        .collect();
+    jumps.sort_by_key(|&value| flow.order_of(value).unwrap_or(0));
+    let mut contexts = HashMap::new();
+    for jump_inst in jumps {
+        for loop_inst in regions.ancestors(jump_inst).into_iter().filter(|&value| {
             matches!(
                 regions.inst(value).tag,
                 TirTag::WhileLoop | TirTag::ForRange
             )
-        })
-        .collect();
-    loops.sort_by_key(|&value| flow.order_of(value).unwrap_or(0));
-    for loop_inst in loops {
-        let ctx = LoopExitCtx::new(regions, doms, own, sidecar, loop_inst);
-        let mut jumps: Vec<_> = (1..regions.len() as u32)
-            .map(ValueId::from_raw)
-            .filter(|&value| {
-                matches!(regions.inst(value).tag, TirTag::Break | TirTag::Continue)
-                    && regions.innermost_loop_of(value) == Some(loop_inst)
-            })
-            .collect();
-        jumps.sort_by_key(|&value| flow.order_of(value).unwrap_or(0));
-        for jump_inst in jumps {
-            schedule_break_continue_frees(regions, flow, pool, own, sidecar, jump_inst, &ctx);
+        }) {
+            contexts
+                .entry(loop_inst)
+                .or_insert_with(|| LoopExitCtx::new(regions, doms, own, sidecar, loop_inst));
         }
+        let loop_inst = regions
+            .innermost_loop_of(jump_inst)
+            .expect("jump loop ancestry was checked");
+        schedule_break_continue_frees(
+            regions,
+            flow,
+            pool,
+            own,
+            sidecar,
+            jump_inst,
+            &contexts[&loop_inst],
+        );
     }
 }
 
