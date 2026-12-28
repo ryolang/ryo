@@ -20,6 +20,25 @@ fn sum_fixture() -> (Flow, InternPool, TirRef, TirRef) {
     (Flow::build(&tir, &pool), pool, sum, other)
 }
 
+fn dag_fixture() -> (Flow, InternPool, TirRef, TirRef, TirRef) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut b = TirBuilder::new(main, vec![], int, Span::EMPTY);
+    let one = b.int_const(1, int, Span::EMPTY);
+    let two = b.int_const(2, int, Span::EMPTY);
+    let sum = b.binary(TirTag::IAdd, int, one, two, Span::EMPTY);
+    let three = b.int_const(3, int, Span::EMPTY);
+    let four = b.int_const(4, int, Span::EMPTY);
+    let other = b.binary(TirTag::IAdd, int, three, four, Span::EMPTY);
+    let five = b.int_const(5, int, Span::EMPTY);
+    let six = b.int_const(6, int, Span::EMPTY);
+    let third = b.binary(TirTag::IAdd, int, five, six, Span::EMPTY);
+    let ret = b.unary(TirTag::Return, int, third, Span::EMPTY);
+    let tir = b.finish(&[sum, other, ret]);
+    (Flow::build(&tir, &pool), pool, sum, other, third)
+}
+
 fn join_fixture() -> (Flow, InternPool, TirRef, TirRef, TirRef) {
     join_fixture_with_params(Vec::new())
 }
@@ -80,6 +99,214 @@ fn multiple_uses_verify_when_value_dominates_use() {
 }
 
 #[test]
+fn uses_include_duplicate_and_independent_consumers_without_moving_roots() {
+    let (flow, pool, sum, other, third) = dag_fixture();
+    let sum = ValueId::from_tir(sum);
+    let other = ValueId::from_tir(other);
+    let third = ValueId::from_tir(third);
+    let original_root = flow.statement_root(sum);
+    let updated = flow
+        .transform()
+        .replace_value(other, TirData::BinOp { lhs: sum, rhs: sum })
+        .replace_value(
+            third,
+            TirData::BinOp {
+                lhs: sum,
+                rhs: other,
+            },
+        )
+        .finish(&pool)
+        .expect("available DAG consumers");
+    let uses = updated.uses_of(sum);
+    assert_eq!(uses.len(), 3);
+    assert_eq!(uses.iter().filter(|site| site.user == other).count(), 2);
+    assert_eq!(uses.iter().filter(|site| site.user == third).count(), 1);
+    assert!(
+        uses.iter()
+            .any(|site| site.kind == UseKind::Operand { index: 0 })
+    );
+    assert!(
+        uses.iter()
+            .any(|site| site.kind == UseKind::Operand { index: 1 })
+    );
+    assert_eq!(updated.statement_root(sum), original_root);
+    assert!(updated.is_statement_root(sum));
+}
+
+#[test]
+fn replaced_operands_keep_statement_compatibility_without_stale_uses() {
+    let (flow, pool, sum, other, third) = dag_fixture();
+    let other = ValueId::from_tir(other);
+    let replaced_operands = match flow.values.inst(other).data {
+        TirData::BinOp { lhs, rhs } => [lhs, rhs],
+        _ => unreachable!(),
+    };
+    let updated = flow
+        .transform()
+        .replace_value(
+            other,
+            TirData::BinOp {
+                lhs: ValueId::from_tir(sum),
+                rhs: ValueId::from_tir(sum),
+            },
+        )
+        .replace_value(
+            ValueId::from_tir(third),
+            TirData::BinOp {
+                lhs: ValueId::from_tir(sum),
+                rhs: other,
+            },
+        )
+        .finish(&pool)
+        .expect("available DAG consumers");
+
+    for operand in replaced_operands {
+        assert!(updated.uses_of(operand).is_empty());
+        assert_eq!(updated.statement_root(operand), Some(other));
+        assert_eq!(updated.parent_of(operand), Some(other));
+        assert!(!updated.is_statement_root(operand));
+    }
+}
+
+#[test]
+fn failed_transform_preserves_original_uses_and_statement_roots() {
+    let (flow, pool, sum, ..) = dag_fixture();
+    let sum = ValueId::from_tir(sum);
+    let before_uses = flow.uses_of(sum).to_vec();
+    let before_root = flow.statement_root(sum);
+    let error = flow
+        .transform()
+        .replace_value(sum, TirData::BinOp { lhs: sum, rhs: sum })
+        .finish(&pool)
+        .expect_err("self dependence is unavailable");
+    assert!(error.contains("unavailable"), "{error}");
+    assert_eq!(flow.uses_of(sum), before_uses);
+    assert_eq!(flow.statement_root(sum), before_root);
+    flow.require_available(&pool).unwrap();
+}
+
+#[test]
+fn uses_include_join_arguments_and_terminator_operands() {
+    let (flow, _, cond, one, two) = join_fixture();
+    let Terminator::Switch {
+        match_inst,
+        scrutinee,
+        ..
+    } = *flow.term(flow.entry)
+    else {
+        panic!("match fixture must dispatch with a switch")
+    };
+    let cond = ValueId::from_tir(cond);
+    assert_eq!(scrutinee, cond);
+    assert!(flow.uses_of(cond).contains(&UseSite {
+        user: match_inst,
+        kind: UseKind::Terminator,
+    }));
+
+    let join = flow
+        .joins
+        .iter()
+        .find(|join| join.result == match_inst)
+        .expect("match result join");
+    for value in [one, two] {
+        let value = ValueId::from_tir(value);
+        let argument = flow.join_args[join.args.start as usize..join.args.end as usize]
+            .iter()
+            .find(|argument| argument.value == value)
+            .expect("incoming value");
+        assert!(flow.uses_of(value).contains(&UseSite {
+            user: join.result,
+            kind: UseKind::JoinArgument {
+                source: argument.source,
+            },
+        }));
+    }
+}
+
+#[test]
+fn void_match_arm_values_retain_terminator_consumers() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let void = pool.void();
+    let mut b = TirBuilder::new(main, vec![], void, Span::EMPTY);
+    let cond = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let body = b.int_const(1, pool.int(), Span::EMPTY);
+    let match_ = b.match_expr(
+        cond,
+        void,
+        &[TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: TypedMatchBody::Expr(body),
+        }],
+        Span::EMPTY,
+    );
+    let statement = b.unary(TirTag::ExprStmt, void, match_, Span::EMPTY);
+    let tir = b.finish(&[statement]);
+    let flow = Flow::build(&tir, &pool);
+    let body = ValueId::from_tir(body);
+    let match_ = ValueId::from_tir(match_);
+
+    assert!(flow.uses_of(body).contains(&UseSite {
+        user: match_,
+        kind: UseKind::Terminator,
+    }));
+    assert_eq!(flow.parent_of(body), Some(match_));
+    assert!(matches!(
+        fire_points::FirePoints::new(&flow).resolve_after_step(body),
+        fire_points::AfterStepFire::BlockTerminator(_)
+    ));
+}
+
+#[test]
+fn nested_statements_restore_the_enclosing_statement_root() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let void = pool.void();
+    let mut b = TirBuilder::new(main, vec![], void, Span::EMPTY);
+    let cond = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let nested_value = b.int_const(1, pool.int(), Span::EMPTY);
+    let nested_stmt = b.unary(TirTag::ExprStmt, void, nested_value, Span::EMPTY);
+    let elif_cond = b.bool_const(false, pool.bool_(), Span::EMPTY);
+    let if_stmt = b.if_stmt(
+        cond,
+        &[nested_stmt],
+        &[(elif_cond, Vec::new())],
+        None,
+        void,
+        Span::EMPTY,
+    );
+    let tir = b.finish(&[if_stmt]);
+    let flow = Flow::build(&tir, &pool);
+    let if_stmt = ValueId::from_tir(if_stmt);
+    let nested_stmt = ValueId::from_tir(nested_stmt);
+
+    assert_eq!(flow.statement_root(ValueId::from_tir(cond)), Some(if_stmt));
+    assert_eq!(
+        flow.statement_root(ValueId::from_tir(elif_cond)),
+        Some(if_stmt)
+    );
+    assert_eq!(
+        flow.statement_root(ValueId::from_tir(nested_value)),
+        Some(nested_stmt)
+    );
+    assert_eq!(flow.statement_root(nested_stmt), Some(nested_stmt));
+    assert_eq!(flow.statement_root(if_stmt), Some(if_stmt));
+    assert!(flow.is_statement_root(nested_stmt));
+    assert!(!flow.is_statement_root(ValueId::from_tir(nested_value)));
+}
+
+#[test]
+fn parameters_have_no_statement_root() {
+    let mut pool = InternPool::new();
+    let param = int_parameter(&mut pool);
+    let (flow, ..) = join_fixture_with_params(vec![param]);
+    assert_eq!(flow.statement_root(ValueId::param(0)), None);
+}
+
+#[test]
 fn self_dependent_replacement_preserves_previous_body() {
     let (flow, pool, sum, _) = sum_fixture();
     let sum_id = ValueId::from_tir(sum);
@@ -136,7 +363,11 @@ fn join_argument_must_match_the_result_type() {
 
 #[test]
 fn renumbered_blocks_preserve_availability() {
-    let (flow, pool, ..) = join_fixture();
+    let (flow, pool, cond, one, two) = join_fixture();
+    let match_inst = match flow.term(flow.entry) {
+        Terminator::Switch { match_inst, .. } => *match_inst,
+        _ => panic!("match fixture must dispatch with a switch"),
+    };
     let renumbered = flow
         .transform()
         .renumber_blocks(&[2, 0, 1, 3])
@@ -144,6 +375,19 @@ fn renumbered_blocks_preserve_availability() {
         .expect("block renumbering preserves executable identity");
     renumbered.require_available(&pool).unwrap();
     flow.require_available(&pool).unwrap();
+
+    let old_to_new = [1, 2, 0, 3];
+    for value in [cond, one, two].map(ValueId::from_tir) {
+        let expected = flow
+            .step_block_of(value)
+            .map(|block| BlockId(old_to_new[block.0 as usize]));
+        assert_eq!(renumbered.step_block_of(value), expected);
+        assert_eq!(renumbered.statement_root(value), flow.statement_root(value));
+    }
+    assert_eq!(
+        renumbered.term_block_of(match_inst),
+        Some(BlockId(old_to_new[flow.entry.0 as usize]))
+    );
 }
 
 #[test]
@@ -447,7 +691,7 @@ fn field_projection_checks_the_selected_field() {
 }
 
 #[test]
-fn assignment_write_identity_is_checked() {
+fn assignment_writes_and_place_indexes_follow_the_current_operation() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let int = pool.int();
@@ -472,15 +716,38 @@ fn assignment_write_identity_is_checked() {
     let tir = b.finish(&[first_decl, second_decl, first_assign, second_assign]);
     let flow = Flow::build(&tir, &pool);
 
-    let error = flow
+    let first_place = flow.resolve(crate::tir::BindingId::from_index(0)).unwrap();
+    let second_place = flow.resolve(crate::tir::BindingId::from_index(1)).unwrap();
+    let updated = flow
         .transform()
         .replace_value(
             ValueId::from_tir(second_assign),
             flow.values.inst(ValueId::from_tir(first_assign)).data,
         )
         .finish(&pool)
-        .expect_err("the assignment target must match its write fact");
-    assert!(error.contains("write"), "{error}");
+        .expect("the rewritten assignment and its derived writes are available");
+    assert_eq!(
+        updated
+            .facts_of(second_assign)
+            .and_then(|facts| facts.write),
+        Some(PlaceWrite {
+            place: first_place,
+            kind: WriteKind::Replace,
+        })
+    );
+    assert_eq!(
+        updated.place_writes(first_place),
+        &[
+            ValueId::from_tir(first_decl),
+            ValueId::from_tir(first_assign),
+            ValueId::from_tir(second_assign),
+        ]
+    );
+    assert_eq!(
+        updated.place_writes(second_place),
+        &[ValueId::from_tir(second_decl)]
+    );
+    updated.require_available(&pool).unwrap();
 }
 
 #[test]
@@ -1320,6 +1587,51 @@ fn unreachable_short_circuit_join_is_accepted_without_live_arguments() {
 }
 
 #[test]
+fn unreachable_logical_joins_can_share_rewritten_operands() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut b = TirBuilder::new(main, vec![], int, Span::EMPTY);
+    let zero = b.int_const(0, int, Span::EMPTY);
+    let ret = b.unary(TirTag::Return, int, zero, Span::EMPTY);
+    let first_lhs = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let first_rhs = b.bool_const(false, pool.bool_(), Span::EMPTY);
+    let first = b.binary(
+        TirTag::BoolAnd,
+        pool.bool_(),
+        first_lhs,
+        first_rhs,
+        Span::EMPTY,
+    );
+    let first_stmt = b.unary(TirTag::ExprStmt, pool.void(), first, Span::EMPTY);
+    let second_lhs = b.bool_const(false, pool.bool_(), Span::EMPTY);
+    let second_rhs = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let second = b.binary(
+        TirTag::BoolAnd,
+        pool.bool_(),
+        second_lhs,
+        second_rhs,
+        Span::EMPTY,
+    );
+    let second_stmt = b.unary(TirTag::ExprStmt, pool.void(), second, Span::EMPTY);
+    let tir = b
+        .with_layout_context(&pool)
+        .finish(&[ret, first_stmt, second_stmt]);
+    let flow = Flow::try_build(&tir, &pool).expect("unreachable logical joins");
+
+    flow.transform()
+        .replace_value(
+            ValueId::from_tir(second),
+            TirData::BinOp {
+                lhs: ValueId::from_tir(first_lhs),
+                rhs: ValueId::from_tir(second_rhs),
+            },
+        )
+        .finish(&pool)
+        .expect("unreachable consumers may share an available operand");
+}
+
+#[test]
 fn binary_operands_retain_opcode_types() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
@@ -1679,292 +1991,4 @@ fn copy_match_binding_cannot_be_rebound_across_arms() {
         .finish(&pool)
         .expect_err("match rewrites must preserve Copy binding definitions");
     assert!(error.contains("binding availability"), "{error}");
-}
-
-#[test]
-fn debug_repr_rejects_non_renderable_operand() {
-    let mut pool = InternPool::new();
-    let main = pool.intern_str("main");
-    let int = pool.int();
-    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-    let value = b.int_const(1, int, Span::EMPTY);
-    let debug = b.push_typed(
-        TirTag::DebugRepr,
-        TirData::UnOp(value),
-        pool.str_(),
-        Span::EMPTY,
-    );
-    let debug_stmt = b.unary(TirTag::ExprStmt, pool.void(), debug, Span::EMPTY);
-    let text = pool.intern_str("text");
-    let text = b.str_const(text, pool.str_(), Span::EMPTY);
-    let text_stmt = b.unary(TirTag::ExprStmt, pool.void(), text, Span::EMPTY);
-    let tir = b.finish(&[text_stmt, debug_stmt]);
-    let flow = Flow::build(&tir, &pool);
-
-    let error = flow
-        .transform()
-        .replace_value(
-            ValueId::from_tir(debug),
-            TirData::UnOp(ValueId::from_tir(text)),
-        )
-        .finish(&pool)
-        .expect_err("strings are not DebugRepr operands");
-    assert!(error.contains("type"), "{error}");
-}
-
-#[test]
-fn unary_operands_retain_opcode_types() {
-    for tag in [TirTag::INeg, TirTag::FNeg, TirTag::BoolNot] {
-        let mut pool = InternPool::new();
-        let main = pool.intern_str("main");
-        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-        let valid = match tag {
-            TirTag::INeg => b.int_const(1, pool.int(), Span::EMPTY),
-            TirTag::FNeg => b.float_const(1.0, pool.float(), Span::EMPTY),
-            TirTag::BoolNot => b.bool_const(true, pool.bool_(), Span::EMPTY),
-            _ => unreachable!(),
-        };
-        let result_ty = b.ty_of(valid);
-        let operation = b.unary(tag, result_ty, valid, Span::EMPTY);
-        let operation_stmt = b.unary(TirTag::ExprStmt, pool.void(), operation, Span::EMPTY);
-        let invalid = match tag {
-            TirTag::BoolNot => b.int_const(1, pool.int(), Span::EMPTY),
-            _ => b.bool_const(true, pool.bool_(), Span::EMPTY),
-        };
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
-        let tir = b.finish(&[invalid_stmt, operation_stmt]);
-        let flow = Flow::build(&tir, &pool);
-
-        let error = flow
-            .transform()
-            .replace_value(
-                ValueId::from_tir(operation),
-                TirData::UnOp(ValueId::from_tir(invalid)),
-            )
-            .finish(&pool)
-            .expect_err("unary operand types must match their opcode");
-        assert!(error.contains("type"), "{tag:?}: {error}");
-    }
-}
-
-#[test]
-fn unary_conversion_operands_retain_opcode_types() {
-    for tag in [TirTag::StrLen, TirTag::ErrorUnionCoerce] {
-        let mut pool = InternPool::new();
-        let main = pool.intern_str("main");
-        let int = pool.int();
-        let result_ty = match tag {
-            TirTag::StrLen => int,
-            TirTag::ErrorUnionCoerce => {
-                let name = pool.intern_str("Problem");
-                let member = pool.declare_error(crate::declaration::DeclId::synthetic(0), name);
-                pool.define_error(
-                    member,
-                    crate::types::EnumVariantDef {
-                        name,
-                        kind: crate::types::VariantKind::Unit,
-                        fields: Vec::new(),
-                    },
-                );
-                pool.error_union(member, int)
-            }
-            _ => unreachable!(),
-        };
-        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-        let valid = match tag {
-            TirTag::StrLen => {
-                let text = pool.intern_str("text");
-                b.str_const(text, pool.str_(), Span::EMPTY)
-            }
-            TirTag::ErrorUnionCoerce => b.int_const(1, int, Span::EMPTY),
-            _ => unreachable!(),
-        };
-        let operation = b.push_typed(tag, TirData::UnOp(valid), result_ty, Span::EMPTY);
-        let operation_stmt = b.unary(TirTag::ExprStmt, pool.void(), operation, Span::EMPTY);
-        let invalid = match tag {
-            TirTag::StrLen => b.int_const(1, int, Span::EMPTY),
-            TirTag::ErrorUnionCoerce => b.bool_const(true, pool.bool_(), Span::EMPTY),
-            _ => unreachable!(),
-        };
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid, Span::EMPTY);
-        let tir = b.finish(&[invalid_stmt, operation_stmt]);
-        let flow = Flow::build(&tir, &pool);
-
-        let error = flow
-            .transform()
-            .replace_value(
-                ValueId::from_tir(operation),
-                TirData::UnOp(ValueId::from_tir(invalid)),
-            )
-            .finish(&pool)
-            .expect_err("conversion operand types must match their opcode");
-        assert!(error.contains("type"), "{tag:?}: {error}");
-    }
-}
-
-#[test]
-fn struct_payload_types_are_checked() {
-    let mut pool = InternPool::new();
-    let main = pool.intern_str("main");
-    let field = pool.intern_str("field");
-    let int_shape = pool.anon_struct(&[(field, pool.int())]);
-    let bool_shape = pool.anon_struct(&[(field, pool.bool_())]);
-    let (flow, target, other, error_encoded) = {
-        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
-        let target = b.struct_lit(int_shape, &[(0, target_value)], Span::EMPTY);
-        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let other_value = b.bool_const(true, pool.bool_(), Span::EMPTY);
-        let other = b.struct_lit(bool_shape, &[(0, other_value)], Span::EMPTY);
-        let other_stmt = b.unary(TirTag::ExprStmt, pool.void(), other, Span::EMPTY);
-        let error_encoded = b.struct_lit(pool.error_type(), &[(0, target_value)], Span::EMPTY);
-        let tir = b.finish(&[other_stmt, target_stmt]);
-        (Flow::build(&tir, &pool), target, other, error_encoded)
-    };
-    for replacement in [other, error_encoded] {
-        let error = flow
-            .transform()
-            .replace_value(
-                ValueId::from_tir(target),
-                flow.values.inst(ValueId::from_tir(replacement)).data,
-            )
-            .finish(&pool)
-            .expect_err("the encoded struct type must match the operation type");
-        assert!(error.contains("encoded type"), "{error}");
-        assert!(
-            error.contains(&format!("{:?}", ValueId::from_tir(target))),
-            "{error}"
-        );
-    }
-
-    let (flow, target, invalid) = {
-        let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-        let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid_value, Span::EMPTY);
-        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
-        let target = b.struct_lit(int_shape, &[(0, target_value)], Span::EMPTY);
-        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let invalid = b.struct_lit(int_shape, &[(0, invalid_value)], Span::EMPTY);
-        let mut tir = b.finish(&[invalid_stmt, target_stmt]);
-        tir.instructions[invalid.index()].ty = pool.error_type();
-        (Flow::build(&tir, &pool), target, invalid)
-    };
-    flow.require_available(&pool)
-        .expect("the baseline must be valid before the replacement");
-    let error = flow
-        .transform()
-        .replace_value(
-            ValueId::from_tir(target),
-            flow.values.inst(ValueId::from_tir(invalid)).data,
-        )
-        .finish(&pool)
-        .expect_err("struct field values must match their declared types");
-    assert!(error.contains("field 0"), "{error}");
-    assert!(
-        error.contains(&format!("{:?}", ValueId::from_tir(target))),
-        "{error}"
-    );
-}
-
-#[test]
-fn enum_payload_types_are_checked() {
-    let mut pool = InternPool::new();
-    let main = pool.intern_str("main");
-    let variant = pool.intern_str("Value");
-    let field = pool.intern_str("0");
-    let int_name = pool.intern_str("IntChoice");
-    let int_type = pool.declare_enum(crate::declaration::DeclId::synthetic(0), int_name);
-    pool.define_enum(
-        int_type,
-        int_name,
-        &[crate::types::EnumVariantDef {
-            name: variant,
-            kind: crate::types::VariantKind::Tuple,
-            fields: vec![(field, pool.int())],
-        }],
-        crate::types::StructFlags::default(),
-    );
-    let bool_name = pool.intern_str("BoolChoice");
-    let bool_type = pool.declare_enum(crate::declaration::DeclId::synthetic(1), bool_name);
-    pool.define_enum(
-        bool_type,
-        bool_name,
-        &[crate::types::EnumVariantDef {
-            name: variant,
-            kind: crate::types::VariantKind::Tuple,
-            fields: vec![(field, pool.bool_())],
-        }],
-        crate::types::StructFlags::default(),
-    );
-    let (flow, target, other, error_encoded) = {
-        let mut b =
-            TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
-        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
-        let target = b.enum_lit(int_type, 0, true, &[(0, target_value)], Span::EMPTY);
-        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let other_value = b.bool_const(true, pool.bool_(), Span::EMPTY);
-        let other = b.enum_lit(bool_type, 0, true, &[(0, other_value)], Span::EMPTY);
-        let other_stmt = b.unary(TirTag::ExprStmt, pool.void(), other, Span::EMPTY);
-        let error_encoded = b.enum_lit(pool.error_type(), 0, false, &[], Span::EMPTY);
-        let tir = b.finish(&[other_stmt, target_stmt]);
-        (Flow::build(&tir, &pool), target, other, error_encoded)
-    };
-    for replacement in [other, error_encoded] {
-        let error = flow
-            .transform()
-            .replace_value(
-                ValueId::from_tir(target),
-                flow.values.inst(ValueId::from_tir(replacement)).data,
-            )
-            .finish(&pool)
-            .expect_err("the encoded enum type must match the operation type");
-        assert!(error.contains("encoded type"), "{error}");
-        assert!(
-            error.contains(&format!("{:?}", ValueId::from_tir(target))),
-            "{error}"
-        );
-    }
-
-    let (flow, target, invalid) = {
-        let mut b =
-            TirBuilder::new(main, vec![], pool.void(), Span::EMPTY).with_layout_context(&pool);
-        let invalid_value = b.bool_const(false, pool.bool_(), Span::EMPTY);
-        let invalid_stmt = b.unary(TirTag::ExprStmt, pool.void(), invalid_value, Span::EMPTY);
-        let target_value = b.int_const(1, pool.int(), Span::EMPTY);
-        let target = b.enum_lit(int_type, 0, true, &[(0, target_value)], Span::EMPTY);
-        let target_stmt = b.unary(TirTag::ExprStmt, pool.void(), target, Span::EMPTY);
-        let invalid = b.enum_lit(int_type, 0, true, &[(0, invalid_value)], Span::EMPTY);
-        let mut tir = b.finish(&[invalid_stmt, target_stmt]);
-        tir.instructions[invalid.index()].ty = pool.error_type();
-        (Flow::build(&tir, &pool), target, invalid)
-    };
-    flow.require_available(&pool)
-        .expect("the baseline must be valid before the replacement");
-    let error = flow
-        .transform()
-        .replace_value(
-            ValueId::from_tir(target),
-            flow.values.inst(ValueId::from_tir(invalid)).data,
-        )
-        .finish(&pool)
-        .expect_err("enum payload values must match their declared types");
-    assert!(error.contains("field 0"), "{error}");
-    assert!(
-        error.contains(&format!("{:?}", ValueId::from_tir(target))),
-        "{error}"
-    );
-}
-
-#[test]
-fn inferred_union_enum_literal_is_rejected_without_panicking() {
-    let mut pool = InternPool::new();
-    let main = pool.intern_str("main");
-    let inferred = pool.inferred_error_union(pool.int());
-    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
-    let literal = b.enum_lit(inferred, 0, false, &[], Span::EMPTY);
-    let statement = b.unary(TirTag::ExprStmt, pool.void(), literal, Span::EMPTY);
-    let tir = b.with_layout_context(&pool).finish(&[statement]);
-
-    let error = Flow::try_build(&tir, &pool).expect_err("inferred unions are not literal layouts");
-    assert!(error.contains("type"), "{error}");
 }

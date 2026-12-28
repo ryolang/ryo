@@ -114,7 +114,7 @@ fn call_signatures_allow_same_typed_replacements() {
 }
 
 #[test]
-fn inout_call_replacement_rejects_stale_mutation_storage() {
+fn inout_call_replacement_rebuilds_mutation_storage() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let int = pool.int();
@@ -161,13 +161,24 @@ fn inout_call_replacement_rejects_stale_mutation_storage() {
     let tir = b.finish(&[first_decl, second_decl, other_stmt, target_stmt]);
     let flow = Flow::build(&tir, &pool);
 
-    let error = flow
+    let first_place = flow.resolve(crate::tir::BindingId::from_index(0)).unwrap();
+    let second_place = flow.resolve(crate::tir::BindingId::from_index(1)).unwrap();
+    let updated = flow
         .transform()
         .replace_value(
             ValueId::from_tir(target),
             flow.values.inst(ValueId::from_tir(other)).data,
         )
         .finish(&pool)
-        .expect_err("mutation facts must match the replacement argument's storage");
-    assert!(error.contains("mutation"), "{error}");
+        .expect("the rewritten inout argument has available storage");
+    let target_step = updated.step_of(target).expect("rewritten call step");
+    assert_eq!(
+        updated.mutations(&target_step.facts).collect::<Vec<_>>(),
+        vec![second_place]
+    );
+    let original_step = flow.step_of(target).expect("original call step");
+    assert_eq!(
+        flow.mutations(&original_step.facts).collect::<Vec<_>>(),
+        vec![first_place]
+    );
 }

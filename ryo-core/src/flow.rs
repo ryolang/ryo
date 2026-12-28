@@ -554,6 +554,7 @@ pub struct Flow {
     /// step index, emission order, terminator block, and the
     /// place-table lookups consumers use.
     inst_meta: Vec<InstMeta>,
+    uses: UseTable,
     token_places: HashMap<ValueId, Box<[PlaceId]>>,
     /// If/elif/else arm blocks recorded while lowering each `IfStmt`
     /// (see [`BranchArms`]). Consumers never reconstruct the cascade:
@@ -579,10 +580,9 @@ struct InstMeta {
     step: Option<u32>,
     order: Option<u32>,
     term_block: Option<u32>,
-    /// The instruction that consumes this one as an operand (the
-    /// parent step in the single-parent TIR tree). Stamped at build;
-    /// `None` for roots and non-stepped instructions.
-    parent: Option<u32>,
+    /// The innermost lexical statement containing this instruction.
+    /// Parameters and virtual values have no metadata slot.
+    statement: Option<u32>,
     /// The block containing this instruction's step (stamped at
     /// `push_step`; `None` for non-stepped instructions). Dense
     /// replacement for scanning `blocks` in `step_block_of`.
@@ -595,9 +595,12 @@ struct InstMeta {
 
 mod availability;
 pub mod cleanup;
+mod facts;
 mod inspect;
 mod transform;
+mod uses;
 mod values;
+pub use uses::{UseKind, UseSite, UseTable};
 pub use values::{ValueId, ValueTable};
 #[cfg(test)]
 mod value_tests;
@@ -1107,15 +1110,16 @@ impl Flow {
             .and_then(|m| m.loop_var)
     }
 
-    /// The instruction that consumes `inst` as an operand — the parent
-    /// step in the TIR's single-parent tree. `None` for statement
-    /// roots and non-stepped instructions. Consumers of Flow facts
-    /// use this instead of re-walking TIR operand trees.
+    /// The first current consumer of `inst`. For compatibility with
+    /// single-parent callers, a consumerless non-root value falls back to
+    /// its enclosing statement; `uses_of` remains the exact consumer list.
     pub fn parent_of(&self, inst: impl Into<ValueId>) -> Option<ValueId> {
-        self.inst_meta
-            .get(inst.into().index())
-            .and_then(|m| m.parent)
-            .map(ValueId::from_raw)
+        let value = inst.into();
+        if let Some(site) = self.uses_of(value).first() {
+            return Some(site.user);
+        }
+        let root = self.statement_root(value)?;
+        (root != value).then_some(root)
     }
 
     /// Every (match/destructure inst, its token places) pair — the
@@ -1167,6 +1171,8 @@ impl Flow {
 
 #[cfg(test)]
 mod availability_tests;
+#[cfg(test)]
+mod availability_type_tests;
 pub mod build;
 #[cfg(test)]
 mod call_tests;

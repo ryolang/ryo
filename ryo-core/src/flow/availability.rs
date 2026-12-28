@@ -100,6 +100,86 @@ pub(super) fn refresh_graph(flow: &mut Flow) -> Result<(), String> {
     Ok(())
 }
 
+impl Flow {
+    pub(crate) fn rebuild_derived(&mut self) -> Result<(), String> {
+        refresh_graph(self)?;
+        self.rebuild_instruction_locations()?;
+        self.uses = self.build_use_table()?;
+        self.rebuild_step_facts()?;
+        self.rebuild_place_writes()?;
+        Ok(())
+    }
+
+    fn rebuild_instruction_locations(&mut self) -> Result<(), String> {
+        for meta in &mut self.inst_meta {
+            meta.step = None;
+            meta.block = None;
+            meta.term_block = None;
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            let value = step.inst;
+            let meta = self
+                .inst_meta
+                .get_mut(value.index())
+                .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+            if meta.step.replace(index as u32).is_some() {
+                return Err(format!("Flow value {value:?} has multiple step locations"));
+            }
+        }
+        for (index, header) in self.blocks.iter().enumerate() {
+            if header.steps_len == 0 {
+                continue;
+            }
+            let start = header.steps_start as usize;
+            let end = start
+                .checked_add(header.steps_len as usize)
+                .ok_or_else(|| "Flow step range overflows".to_string())?;
+            if end > self.steps.len() {
+                return Err(format!(
+                    "Flow block {:?} has an invalid step range",
+                    BlockId(index as u32)
+                ));
+            }
+            for step in start..end {
+                let value = self.steps[step].inst;
+                let meta = self
+                    .inst_meta
+                    .get_mut(value.index())
+                    .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+                if meta.block.replace(index as u32).is_some() {
+                    return Err(format!("Flow value {value:?} has multiple block locations"));
+                }
+            }
+        }
+        for (index, meta) in self.inst_meta.iter().enumerate() {
+            if meta.step.is_some() && meta.block.is_none() {
+                return Err(format!(
+                    "Flow step {:?} has no containing block",
+                    ValueId::from_raw(index as u32)
+                ));
+            }
+        }
+        if self.term_payload.len() != self.blocks.len() {
+            return Err("Flow terminator payload metadata has the wrong length".into());
+        }
+        for (block, payload) in self.term_payload.iter().copied().enumerate() {
+            let Some(value) = payload else {
+                continue;
+            };
+            let meta = self
+                .inst_meta
+                .get_mut(value.index())
+                .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+            if meta.term_block.replace(block as u32).is_some() {
+                return Err(format!(
+                    "Flow value {value:?} has multiple terminator locations"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn steps_for(flow: &Flow, block: BlockId) -> Result<&[Step], String> {
     let header = &flow.blocks[block.0 as usize];
     if header.steps_len == 0 {
