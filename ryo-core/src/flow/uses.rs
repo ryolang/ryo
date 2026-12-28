@@ -17,15 +17,24 @@ pub struct UseSite {
 #[derive(Clone, Debug, Default)]
 pub struct UseTable {
     by_value: Vec<Vec<UseSite>>,
+    by_param: Vec<Vec<UseSite>>,
 }
 
 impl UseTable {
     pub fn get(&self, value: ValueId) -> &[UseSite] {
+        if let Some(index) = value.as_param_index() {
+            return self.by_param.get(index as usize).map_or(&[], Vec::as_slice);
+        }
         self.by_value.get(value.index()).map_or(&[], Vec::as_slice)
     }
 
     fn push(&mut self, value: ValueId, site: UseSite) -> Result<(), String> {
-        if value.is_param() {
+        if let Some(index) = value.as_param_index() {
+            let uses = self
+                .by_param
+                .get_mut(index as usize)
+                .ok_or_else(|| format!("Flow parameter index {index} is out of bounds"))?;
+            uses.push(site);
             return Ok(());
         }
         let uses = self
@@ -56,6 +65,7 @@ impl Flow {
     pub(super) fn build_use_table(&self) -> Result<UseTable, String> {
         let mut uses = UseTable {
             by_value: vec![Vec::new(); self.values.instructions.len()],
+            by_param: vec![Vec::new(); self.values.params().len()],
         };
         for step in &self.steps {
             self.record_operation_uses(&mut uses, step.inst)?;
@@ -65,16 +75,20 @@ impl Flow {
             let block = BlockId(index as u32);
             match *term {
                 super::Terminator::Branch { cond, .. } => {
-                    let user = branch_users[index].ok_or_else(|| {
-                        format!("Flow branch terminator at {block:?} has no consuming operation")
-                    })?;
-                    uses.push(
-                        cond,
-                        UseSite {
-                            user,
-                            kind: UseKind::Terminator,
-                        },
-                    )?;
+                    if branch_users[index].is_empty() {
+                        return Err(format!(
+                            "Flow branch terminator at {block:?} has no consuming operation"
+                        ));
+                    }
+                    for user in &branch_users[index] {
+                        uses.push(
+                            cond,
+                            UseSite {
+                                user: *user,
+                                kind: UseKind::Terminator,
+                            },
+                        )?;
+                    }
                 }
                 super::Terminator::Switch {
                     match_inst,
@@ -202,7 +216,7 @@ impl Flow {
             .ok_or_else(|| format!("Flow range {loop_inst:?} has no start operand"))
     }
 
-    fn branch_users(&self) -> Result<Vec<Option<ValueId>>, String> {
+    fn branch_users(&self) -> Result<Vec<Vec<ValueId>>, String> {
         let mut elif_users = vec![None; self.blocks.len()];
         for (user, arms) in &self.branch_arms {
             for block in &arms.elif_blocks {
@@ -215,8 +229,8 @@ impl Flow {
             }
         }
 
-        let mut source_users = vec![None; self.blocks.len()];
-        let mut target_users = vec![None; self.blocks.len()];
+        let mut source_users = vec![Vec::new(); self.blocks.len()];
+        let mut target_users = vec![Vec::new(); self.blocks.len()];
         for join in &self.joins {
             if !self
                 .values
@@ -225,15 +239,8 @@ impl Flow {
             {
                 continue;
             }
-            if let Some(slot) = target_users.get_mut(join.target.0 as usize)
-                && slot
-                    .replace(join.result)
-                    .is_some_and(|previous| previous != join.result)
-            {
-                return Err(format!(
-                    "Flow logical join target {:?} has multiple consumers",
-                    join.target
-                ));
+            if let Some(users) = target_users.get_mut(join.target.0 as usize) {
+                users.push(join.result);
             }
             let range = join.args.start as usize..join.args.end as usize;
             let args = self
@@ -241,44 +248,31 @@ impl Flow {
                 .get(range)
                 .ok_or_else(|| "Flow join argument range is out of bounds".to_string())?;
             for arg in args {
-                if let Some(slot) = source_users.get_mut(arg.source.0 as usize)
-                    && slot
-                        .replace(join.result)
-                        .is_some_and(|previous| previous != join.result)
-                {
-                    return Err(format!(
-                        "Flow logical join source {:?} has multiple consumers",
-                        arg.source
-                    ));
+                if let Some(users) = source_users.get_mut(arg.source.0 as usize) {
+                    users.push(join.result);
                 }
             }
         }
 
-        let mut users = vec![None; self.blocks.len()];
+        let mut users = vec![Vec::new(); self.blocks.len()];
         for (index, term) in self.terms.iter().enumerate() {
             let super::Terminator::Branch { then_, else_, .. } = *term else {
                 continue;
             };
             let block = BlockId(index as u32);
             if let Some(user) = self.term_payload(block).or(elif_users[index]) {
-                users[index] = Some(user);
+                users[index].push(user);
                 continue;
             }
-            if let Some(user) = source_users[index] {
-                users[index] = Some(user);
-                continue;
-            }
-            let then_user = target_users.get(then_.0 as usize).copied().flatten();
-            let else_user = target_users.get(else_.0 as usize).copied().flatten();
-            users[index] = match (then_user, else_user) {
-                (Some(first), Some(second)) if first != second => {
-                    return Err(format!(
-                        "Flow branch terminator at {block:?} has multiple consuming operations"
-                    ));
+            for user in source_users[index]
+                .iter()
+                .chain(target_users.get(then_.0 as usize).into_iter().flatten())
+                .chain(target_users.get(else_.0 as usize).into_iter().flatten())
+            {
+                if !users[index].contains(user) {
+                    users[index].push(*user);
                 }
-                (Some(user), _) | (_, Some(user)) => Some(user),
-                (None, None) => None,
-            };
+            }
         }
         Ok(users)
     }

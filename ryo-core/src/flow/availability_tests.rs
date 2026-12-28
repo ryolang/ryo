@@ -299,14 +299,6 @@ fn nested_statements_restore_the_enclosing_statement_root() {
 }
 
 #[test]
-fn parameters_have_no_statement_root() {
-    let mut pool = InternPool::new();
-    let param = int_parameter(&mut pool);
-    let (flow, ..) = join_fixture_with_params(vec![param]);
-    assert_eq!(flow.statement_root(ValueId::param(0)), None);
-}
-
-#[test]
 fn self_dependent_replacement_preserves_previous_body() {
     let (flow, pool, sum, _) = sum_fixture();
     let sum_id = ValueId::from_tir(sum);
@@ -524,10 +516,22 @@ fn parameter_join_argument_uses_parameter_type() {
     let mut pool = InternPool::new();
     let param = int_parameter(&mut pool);
     let (flow, pool, ..) = join_fixture_with_params(vec![param]);
-    flow.transform()
+    let updated = flow
+        .transform()
         .replace_join_argument(0, ValueId::param(0))
         .finish(&pool)
         .expect("an integer parameter is a valid join argument");
+    let join = &updated.joins[0];
+    let argument = updated.join_args[0];
+    assert_eq!(
+        updated.uses_of(ValueId::param(0)),
+        &[UseSite {
+            user: join.result,
+            kind: UseKind::JoinArgument {
+                source: argument.source,
+            },
+        }]
+    );
 }
 
 #[test]

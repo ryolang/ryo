@@ -13,7 +13,7 @@ impl Flow {
                 return Err(format!("Flow value {value:?} has no operation"));
             }
             let read = self.operation_read_place(value);
-            let write = self.operation_write(value);
+            let write = self.operation_write(value)?;
             let view = views[value.index()];
             let mutations = self.rebuild_mutations(index)?;
             self.steps[index].facts = StepFacts {
@@ -62,8 +62,29 @@ impl Flow {
             }
             return Ok(None);
         };
+        let extra_range = range
+            .try_as_range()
+            .ok_or_else(|| format!("Flow call {value:?} mutation range overflows"))?;
+        let target_len = self
+            .extra
+            .get(extra_range.clone())
+            .ok_or_else(|| format!("Flow call {value:?} mutation range is out of bounds"))?
+            .len();
         let push = range.len as usize > inout_count;
-        let mut places = Vec::with_capacity(range.len as usize);
+        let required_count = call
+            .args
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                call.modes.get(*index) == Some(ParamMode::Inout) || (push && *index == 0)
+            })
+            .count();
+        if required_count != target_len {
+            return Err(format!(
+                "Flow call {value:?} mutation places do not match required argument storage"
+            ));
+        }
+        let mut places = Vec::with_capacity(target_len);
         for (index, arg) in call.args.iter().enumerate() {
             if call.modes.get(index) == Some(ParamMode::Inout) || (push && index == 0) {
                 let place = self.view_base_place(&self.values, arg).ok_or_else(|| {
@@ -75,14 +96,6 @@ impl Flow {
                 places.push(place.0);
             }
         }
-        if places.len() != range.len as usize {
-            return Err(format!(
-                "Flow call {value:?} mutation places do not match required argument storage"
-            ));
-        }
-        let extra_range = range
-            .try_as_range()
-            .ok_or_else(|| format!("Flow call {value:?} mutation range overflows"))?;
         let target = self
             .extra
             .get_mut(extra_range)

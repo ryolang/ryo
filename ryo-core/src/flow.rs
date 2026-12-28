@@ -711,32 +711,53 @@ impl Flow {
         }
     }
 
-    pub(super) fn operation_write(&self, value: ValueId) -> Option<PlaceWrite> {
-        let inst = *self.values.get(value)?;
-        let crate::tir::TirData::Extra(range) = inst.data else {
-            return None;
-        };
+    pub(super) fn operation_write(&self, value: ValueId) -> Result<Option<PlaceWrite>, String> {
+        let inst = *self
+            .values
+            .get(value)
+            .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
         let kind = match inst.tag {
             crate::tir::TirTag::VarDecl => WriteKind::Init,
             crate::tir::TirTag::Assign => WriteKind::Replace,
             crate::tir::TirTag::CompoundAssign => WriteKind::Mutate,
             crate::tir::TirTag::FieldAssign | crate::tir::TirTag::CompoundFieldAssign => {
-                let target = self.values.extra_value_at(range, 0)?;
-                let target_inst = self.values.get(target)?;
-                let crate::tir::TirData::FieldAccess { field_index, .. } = target_inst.data else {
-                    return None;
+                let crate::tir::TirData::Extra(range) = inst.data else {
+                    return Err(format!(
+                        "Flow field write {value:?} has a malformed payload"
+                    ));
                 };
-                let base = self.view_base_place(&self.values, target)?;
-                return Some(PlaceWrite {
+                let target = self
+                    .values
+                    .extra_value_at(range, 0)
+                    .ok_or_else(|| format!("Flow field write {value:?} has an invalid target"))?;
+                let target_inst = self
+                    .values
+                    .get(target)
+                    .ok_or_else(|| format!("Flow field write {value:?} has an invalid target"))?;
+                let crate::tir::TirData::FieldAccess { field_index, .. } = target_inst.data else {
+                    return Err(format!("Flow field write {value:?} has an invalid target"));
+                };
+                let base = self
+                    .view_base_place(&self.values, target)
+                    .ok_or_else(|| format!("Flow field write {value:?} has no base place"))?;
+                return Ok(Some(PlaceWrite {
                     place: base,
                     kind: WriteKind::FieldReplace { field: field_index },
-                });
+                }));
             }
-            _ => return None,
+            _ => return Ok(None),
         };
-        let binding = self.values.extra_binding_at(range, 0)?;
-        let place = self.resolve(binding)?;
-        Some(PlaceWrite { place, kind })
+        let crate::tir::TirData::Extra(range) = inst.data else {
+            return Err(format!("Flow write {value:?} has a malformed payload"));
+        };
+        let binding = self
+            .values
+            .extra_binding_at(range, 0)
+            .ok_or_else(|| format!("Flow write {value:?} has no binding"))?;
+        let place = self
+            .resolve(binding)
+            .ok_or_else(|| format!("Flow write {value:?} has no Flow place for write"))?;
+        Ok(Some(PlaceWrite { place, kind }))
     }
 
     pub(super) fn operation_view_base(&self, value: ValueId) -> Option<(PlaceId, TypeId)> {
@@ -1181,6 +1202,8 @@ pub mod fire_points;
 mod invariants;
 #[cfg(test)]
 mod match_tests;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

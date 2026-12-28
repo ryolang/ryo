@@ -1383,7 +1383,7 @@ impl Flow {
                 {
                     continue;
                 }
-                let required_write = self.operation_write(value);
+                let required_write = self.operation_write(value)?;
                 if step.facts.write != required_write {
                     return Err(format!(
                         "Flow step {value:?} write facts do not match its operation"
