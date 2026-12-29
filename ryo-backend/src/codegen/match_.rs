@@ -301,7 +301,13 @@ impl<M: Module> Codegen<M> {
         let mut arm_entry = Vec::with_capacity(rng.as_range().len());
         for i in rng.as_range() {
             let arm = ryo_core::flow::BlockId(ctx.flow.extra[i]);
-            arm_entry.push(Some(Self::after_edge_target(builder, ctx, sw_block, arm)?));
+            arm_entry.push(Some(Self::after_edge_target(
+                builder,
+                ctx,
+                sw_block,
+                arm,
+                &[],
+            )?));
         }
         match scrut {
             ScrutineeHome::Slot(addr) if is_enum_type(scrut_ty, ctx.pool) => {

@@ -89,7 +89,7 @@ impl CleanupPlan {
                 let FireVerdict::Resolved(point) = points.resolve(drop.position) else {
                     return Err(format!("unresolved cleanup position {:?}", drop.position));
                 };
-                plan_point(
+                plan_exact_point(
                     flow,
                     &analysis,
                     index,
@@ -145,6 +145,27 @@ impl CleanupPlan {
     }
 }
 
+fn plan_exact_point(
+    flow: &Flow,
+    analysis: &super::seats::SeatAnalysis,
+    index: usize,
+    drop: &super::DropOp,
+    point: FirePoint,
+    position: DropPosition,
+    releases: &mut Vec<PlannedRelease>,
+) -> Result<(), String> {
+    let options = analysis.storage_options_at(point, drop)?;
+    push_options(
+        flow.values(),
+        index,
+        drop,
+        point,
+        position,
+        options,
+        releases,
+    )
+}
+
 fn plan_point(
     flow: &Flow,
     analysis: &super::seats::SeatAnalysis,
@@ -166,7 +187,6 @@ fn plan_point(
             releases,
         );
     }
-
     for predecessor in flow.predecessors(point.block) {
         let edge = FirePoint {
             block: *predecessor,
@@ -770,6 +790,83 @@ mod tests {
             .err()
             .expect("mixed parameter storage at the later join must be rejected");
         assert!(error.contains("noncanonical cleanup choices"), "{error}");
+    }
+
+    #[test]
+    fn explicit_after_edge_from_empty_block_does_not_relocate_to_other_successor() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let param = TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        );
+        let mut builder = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, true);
+        let initial = builder.str_const(pool.intern_str("initial"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(local, true, str_ty, initial, Span::EMPTY);
+        let replacement_value =
+            builder.str_const(pool.intern_str("replacement"), str_ty, Span::EMPTY);
+        let assign = builder.assign(local, str_ty, replacement_value, Span::EMPTY);
+        let replacement = builder.assign(local, str_ty, TirRef::param(0), Span::EMPTY);
+        let int_ty = pool.int();
+        let start = builder.int_const(0, int_ty, Span::EMPTY);
+        let end = builder.int_const(3, int_ty, Span::EMPTY);
+        let induction =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("i"), int_ty, false);
+        let loop_inst =
+            builder.for_range(induction, start, end, &[assign], pool.void(), Span::EMPTY);
+        let tir = builder.finish(&[decl, loop_inst]);
+        let flow = Flow::build(&tir, &pool);
+        let transformed = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(assign),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect("loop-carried direct parameter move must publish");
+        let param_home = transformed
+            .places
+            .iter()
+            .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
+            .map(|index| PlaceId(index as u32))
+            .expect("parameter home");
+        let mut cleanup = checked_cleanup_for(&transformed, &pool);
+        cleanup.transfers.push(crate::ownership::StorageTransfer {
+            source: param_home,
+            target: ValueId::param(0),
+            site: ValueId::from_tir(assign),
+        });
+        let from = match transformed.term(transformed.entry) {
+            crate::flow::Terminator::For { header, .. } => *header,
+            other => panic!("entry must enter the for header: {other:?}"),
+        };
+        assert!(transformed.block_steps(from).is_empty());
+        assert_eq!(transformed.predecessors(from).len(), 2);
+        assert_eq!(transformed.successors(from).len(), 2);
+        let to = transformed.successors(from)[0];
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterEdge { from, to },
+            target: ValueId::param(0),
+            binding: None,
+            span: Span::EMPTY,
+        });
+        cleanup.seal();
+
+        let error = CleanupPlan::resolve(&transformed, &cleanup, &pool)
+            .err()
+            .expect("mixed storage on the explicit edge must be rejected");
+        assert!(error.contains("noncanonical cleanup choices"), "{error}");
+        assert!(
+            error.contains(&format!("FirePoint {{ block: {from:?}, ordinal: 0 }}")),
+            "the error must remain on the requested edge: {error}"
+        );
+        assert_ne!(to, transformed.successors(from)[1]);
     }
 
     #[test]

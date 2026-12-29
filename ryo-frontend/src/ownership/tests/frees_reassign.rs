@@ -110,9 +110,19 @@ fn run(flag: bool):
     let new_owner = tir.assign_view(reseat).value;
     assert!(sc.free_on_reassign[reseat.index()].is_none());
 
-    assert!(sc.drops.iter().any(|drop| {
-        drop.target == pre_owner && matches!(drop.position, DropPosition::PreTerminator { .. })
-    }));
+    let untouched_releases: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.target == pre_owner && matches!(drop.position, DropPosition::PreTerminator { .. })
+        })
+        .collect();
+    assert_eq!(
+        untouched_releases.len(),
+        1,
+        "the untouched path must release the original exactly once: {:?}",
+        sc.drops
+    );
     assert!(sc.drops.iter().any(|drop| {
         drop.target == new_owner
             && drop.position
@@ -820,6 +830,53 @@ fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
         second_releases.len(),
         1,
         "the live second replacement must be released once on return: {:?}",
+        plan.releases
+    );
+}
+
+#[test]
+fn unchanged_reseat_with_conditional_read_false_covers_cleanup() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int, read: bool):\n\tmut owned = make(0)\n\tif choice == 0:\n\t\towned = make(1)\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif read:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0, false)\n\tfinish(0, true)\n\tfinish(1, false)\n\tfinish(1, true)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "all conditional-read outcomes must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let flow = &flows[tirs
+        .iter()
+        .position(|candidate| candidate.decl == tir.decl)
+        .expect("finish Flow")];
+    let cleanup = sidecar.function(tir.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the skipped read must not suppress cleanup: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("conditional-read cleanup plan");
+    let owned_name = pool.find_str("owned").expect("owned name");
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| {
+            tir.inst(r).tag == TirTag::VarDecl
+                && tir.binding_name(tir.var_decl_view(r).id) == owned_name
+        })
+        .expect("owned declaration");
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    assert!(
+        plan.releases.iter().any(|release| {
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        }),
+        "the unchanged original must have a release even when the conditional read is skipped: {:?}",
         plan.releases
     );
 }

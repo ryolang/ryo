@@ -1527,6 +1527,39 @@ fn after_edge_loop_entries_emit_cleanup() {
 }
 
 #[test]
+fn tail_recursive_after_edge_cleanup_does_not_block_return_call() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn count(n: int) -> int:\n\tmut source = \"recursive heap payload that needs cleanup\" + \"!\"\n\tif n == 0:\n\t\treturn 0\n\tmatch n:\n\t\t1:\n\t\t\tx = source\n\t\t\tprint(x)\n\t\t_:\n\t\t\ty = source\n\t\t\tprint(y)\n\treturn count(n - 1)\n\nfn main():\n\tprint(count(2))\n";
+    let (tirs, flows, context, sidecar) = analyze(src);
+    let pool = context.pool();
+    let count = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "count")
+        .expect("count body");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        &flows[count],
+        sidecar.function(tirs[count].decl).expect("count cleanup"),
+        pool,
+    )
+    .expect("count cleanup plan");
+    assert!(
+        plan.releases.iter().any(|release| {
+            matches!(
+                release.position,
+                ryo_core::flow::DropPosition::AfterEdge { .. }
+            )
+        }),
+        "the natural recursive source must produce edge cleanup: {:?}",
+        plan.releases
+    );
+    let clif = clif_of(src);
+    let count = clif_function(&clif, "function u0:0(i64) -> i64");
+    assert!(
+        count.contains("return_call"),
+        "an unreachable sibling edge must not block the recursive tail call: {count}"
+    );
+}
+
+#[test]
 fn coalescing_preserves_owned_match_cleanup_positions() {
     assert_jit_succeeds(
         "enum Opt:\n\tSome(str)\n\tNone\nfn main():\n\tpad = \"0123456789012345678901234567890123456789\"\n\to = Opt.Some(pad + \"!\")\n\tx = match true:\n\t\ttrue: match o:\n\t\t\tSome(v): v\n\t\t\tNone: \"none\"\n\t\tfalse: \"other\"\n\tassert(x == pad + \"!\", \"moved match result\")\n\to2 = Opt.Some(pad + \"?\")\n\ty = match true:\n\t\ttrue: match o2:\n\t\t\tSome(_): \"selected\"\n\t\t\tNone: \"none\"\n\t\tfalse: \"other\"\n\tassert(y == \"selected\", \"arm payload drop\")\n",

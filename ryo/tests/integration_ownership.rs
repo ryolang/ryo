@@ -1406,6 +1406,27 @@ fn reseat_fallthrough_skipped_read_arm_runs_clean() {
 }
 
 #[test]
+fn conditional_move_then_dead_reseat_cleanup_jit() {
+    let source = r#"fn take(move value: str):
+	print(value)
+fn run(flag: bool):
+	mut s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "b"
+	if flag:
+		take(s)
+		s = "cccccccccccccccccccccccccccccccccccccccc" + "d"
+	print("end")
+fn main():
+	run(false)
+	run(true)
+"#;
+    assert_ryo_output(
+        "conditional_move_dead_reseat.ryo",
+        source,
+        "endaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabend",
+    );
+}
+
+#[test]
 fn moved_alias_and_replacement_cleanup_jit() {
     assert_ryo_output(
         "moved_alias_replacement.ryo",

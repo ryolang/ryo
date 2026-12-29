@@ -635,8 +635,8 @@ pub(crate) fn convert_honored_reseat_drops(
     honored.sort_unstable();
     // Honored records take over cleanup on every path: untouched arms receive
     // drops before they jump to the join. Reseated arms consume or displace
-    // the old value and clean up the new value independently. Remove all merge-anchored
-    // old-value frees in one stable pass before appending their replacements.
+    // the old value and clean up the new value independently. Remove overlapping
+    // merge and untouched-arm releases before appending their replacements.
     let superseded_merge_drops: HashSet<(ValueId, ValueId)> = honored
         .iter()
         .map(|&idx| {
@@ -644,8 +644,22 @@ pub(crate) fn convert_honored_reseat_drops(
             (drop.pre_owner.value(flow), drop.if_stmt)
         })
         .collect();
+    let superseded_untouched_drops: HashSet<(ValueId, DropPosition)> = honored
+        .iter()
+        .flat_map(|&idx| {
+            let drop = &own.reseat_drops[idx];
+            drop.unchanged_exits.iter().map(move |&block| {
+                (
+                    drop.pre_owner.value(flow),
+                    DropPosition::PreTerminator { block },
+                )
+            })
+        })
+        .collect();
     sidecar.drops.retain(|existing| {
         !matches!(existing.position, DropPosition::AfterStep { inst } if superseded_merge_drops.contains(&(existing.target, inst)))
+            && !superseded_untouched_drops
+                .contains(&(existing.target, existing.position))
     });
     for idx in honored {
         let drop = &own.reseat_drops[idx];

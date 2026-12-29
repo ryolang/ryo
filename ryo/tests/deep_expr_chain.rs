@@ -38,6 +38,47 @@ fn statement_chain(statements: usize) -> String {
     src
 }
 
+fn owned_statement_chain(statements: usize) -> String {
+    let mut src = String::from("fn main():\n");
+    for i in 0..statements {
+        src.push_str(&format!(
+            "\tx{i} = \"heap payload {i:06} 012345678901234567890123456789\" + \"!\"\n\tprint(x{i})\n\tprint(\"\\n\")\n"
+        ));
+    }
+    src
+}
+
+#[test]
+fn deep_owned_statement_chain_completes_within_scaling_budget() {
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let test_file = create_test_file(
+        temp_dir.path(),
+        "deep_owned_statement_chain.ryo",
+        &owned_statement_chain(1_000),
+    );
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_ryo"))
+        .arg("ir")
+        .arg("--emit=clif")
+        .arg(&test_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("Failed to run ryo ir command");
+    let elapsed = started.elapsed();
+
+    assert!(
+        output.status.success(),
+        "deep owned statement chain analysis failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "1000 owned statement chain took {elapsed:?}, exceeding the 30 second budget"
+    );
+}
+
 #[test]
 fn deep_statement_chain_completes_within_scaling_budget() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");

@@ -1112,7 +1112,7 @@ impl<M: Module> Codegen<M> {
                 Self::fire_at_terminator(builder, ctx, b)?;
                 match *term {
                     FlowTerm::While { header, .. } => {
-                        let hb = Self::after_edge_target(builder, ctx, b, header)?;
+                        let hb = Self::after_edge_target(builder, ctx, b, header, &[])?;
                         builder.ins().jump(hb, &[]);
                         Self::emit_after_edge(builder, ctx, b, header, hb, &[])?;
                         Ok(())
@@ -1124,8 +1124,8 @@ impl<M: Module> Codegen<M> {
                         cond, body, exit, ..
                     } => {
                         let cond_val = Self::eval_inst(builder, ctx, cond.source())?;
-                        let bb = Self::after_edge_target(builder, ctx, b, body)?;
-                        let eb = Self::after_edge_target(builder, ctx, b, exit)?;
+                        let bb = Self::after_edge_target(builder, ctx, b, body, &[])?;
+                        let eb = Self::after_edge_target(builder, ctx, b, exit, &[])?;
                         builder.ins().brif(cond_val, bb, &[], eb, &[]);
                         Self::emit_after_edge(builder, ctx, b, body, bb, &[])?;
                         Self::emit_after_edge(builder, ctx, b, exit, eb, &[])?;
@@ -1182,17 +1182,20 @@ impl<M: Module> Codegen<M> {
         ctx: &mut FunctionContext<'_, M>,
         from: BlockId,
         to: BlockId,
+        args: &[BlockArg],
     ) -> Result<Block, String> {
         let target = ctx.flow_blocks[to.0 as usize];
         if ctx.fire_at_edge.contains_key(&(from, to)) {
             let edge = builder.create_block();
-            let param_types: Vec<_> = builder
-                .block_params(target)
-                .iter()
-                .map(|&param| builder.func.dfg.value_type(param))
-                .collect();
-            for ty in param_types {
-                builder.append_block_param(edge, ty);
+            if !args.is_empty() {
+                let param_types: Vec<_> = builder
+                    .block_params(target)
+                    .iter()
+                    .map(|&param| builder.func.dfg.value_type(param))
+                    .collect();
+                for ty in param_types {
+                    builder.append_block_param(edge, ty);
+                }
             }
             Ok(edge)
         } else {
@@ -1220,12 +1223,15 @@ impl<M: Module> Codegen<M> {
         builder.switch_to_block(edge);
         ctx.freed_targets.clear();
         Self::fire_bucket(builder, ctx, &indices)?;
-        debug_assert_eq!(builder.block_params(edge).len(), args.len());
-        let forwarded: Vec<_> = builder
-            .block_params(edge)
-            .iter()
-            .map(|&param| BlockArg::Value(param))
-            .collect();
+        let forwarded: Vec<_> = if args.is_empty() {
+            Vec::new()
+        } else {
+            builder
+                .block_params(edge)
+                .iter()
+                .map(|&param| BlockArg::Value(param))
+                .collect()
+        };
         builder.ins().jump(target, &forwarded);
         builder.seal_block(edge);
         Ok(())
@@ -1238,7 +1244,7 @@ impl<M: Module> Codegen<M> {
         target: BlockId,
     ) -> Result<(), String> {
         let from_block = ctx.flow_blocks[from.0 as usize];
-        let target_block = Self::after_edge_target(builder, ctx, from, target)?;
+        let target_block = Self::after_edge_target(builder, ctx, from, target, &[])?;
         if from_block != target_block {
             builder.ins().jump(target_block, &[]);
         }
@@ -1287,7 +1293,8 @@ impl<M: Module> Codegen<M> {
             if ctx.flow.step_block_of(rhs) == Some(from) || match_join == Some(from) {
                 let v = Self::eval_inst(builder, ctx, rhs)?;
                 Self::fire_at_terminator(builder, ctx, from)?;
-                let jb = Self::after_edge_target(builder, ctx, from, target)?;
+                let jb =
+                    Self::after_edge_target(builder, ctx, from, target, &[BlockArg::Value(v)])?;
                 builder.ins().jump(jb, &[BlockArg::Value(v)]);
                 Self::emit_after_edge(builder, ctx, from, target, jb, &[BlockArg::Value(v)])?;
                 return Ok(());
@@ -1363,8 +1370,8 @@ impl<M: Module> Codegen<M> {
                 .negated_conds
                 .push(cond);
         }
-        let tb = Self::after_edge_target(builder, ctx, b, then_)?;
-        let eb = Self::after_edge_target(builder, ctx, b, else_)?;
+        let tb = Self::after_edge_target(builder, ctx, b, then_, &then_args)?;
+        let eb = Self::after_edge_target(builder, ctx, b, else_, &else_args)?;
         builder.ins().brif(cond_val, tb, &then_args, eb, &else_args);
         Self::emit_after_edge(builder, ctx, b, then_, tb, &then_args)?;
         Self::emit_after_edge(builder, ctx, b, else_, eb, &else_args)?;
@@ -1395,7 +1402,7 @@ impl<M: Module> Codegen<M> {
                 saved_fact: None,
             }),
         );
-        let hb = Self::after_edge_target(builder, ctx, b, header)?;
+        let hb = Self::after_edge_target(builder, ctx, b, header, &[])?;
         builder.ins().jump(hb, &[]);
         Self::emit_after_edge(builder, ctx, b, header, hb, &[])?;
         Ok(())
@@ -1423,8 +1430,8 @@ impl<M: Module> Codegen<M> {
         let i = builder.use_var(counter);
         let end_val = Self::eval_inst(builder, ctx, end)?;
         let cond = builder.ins().icmp(IntCC::SignedLessThan, i, end_val);
-        let bb = Self::after_edge_target(builder, ctx, b, body)?;
-        let eb = Self::after_edge_target(builder, ctx, b, exit)?;
+        let bb = Self::after_edge_target(builder, ctx, b, body, &[])?;
+        let eb = Self::after_edge_target(builder, ctx, b, exit, &[])?;
         builder.ins().brif(cond, bb, &[], eb, &[]);
         Self::emit_after_edge(builder, ctx, b, body, bb, &[])?;
         Self::emit_after_edge(builder, ctx, b, exit, eb, &[])?;
@@ -1461,7 +1468,7 @@ impl<M: Module> Codegen<M> {
             let i_next = builder.ins().iadd(i_current, one);
             builder.def_var(counter, i_next);
         }
-        let hb = Self::after_edge_target(builder, ctx, b, to)?;
+        let hb = Self::after_edge_target(builder, ctx, b, to, &[])?;
         builder.ins().jump(hb, &[]);
         Self::emit_after_edge(builder, ctx, b, to, hb, &[])?;
         Ok(())
@@ -1482,7 +1489,7 @@ impl<M: Module> Codegen<M> {
             .expect("break carries its instruction");
         Self::fire_payload(builder, ctx, payload.source())?;
         Self::fire_at_terminator(builder, ctx, b)?;
-        let tb = Self::after_edge_target(builder, ctx, b, target)?;
+        let tb = Self::after_edge_target(builder, ctx, b, target, &[])?;
         builder.ins().jump(tb, &[]);
         Self::emit_after_edge(builder, ctx, b, target, tb, &[])?;
         Ok(())
@@ -1520,7 +1527,7 @@ impl<M: Module> Codegen<M> {
             let i_next = builder.ins().iadd(i_current, one);
             builder.def_var(counter, i_next);
         }
-        let tb = Self::after_edge_target(builder, ctx, b, target)?;
+        let tb = Self::after_edge_target(builder, ctx, b, target, &[])?;
         builder.ins().jump(tb, &[]);
         Self::emit_after_edge(builder, ctx, b, target, tb, &[])?;
         Ok(())
