@@ -1451,3 +1451,25 @@ fn unchanged_anchor_preserves_later_view_use_aot() {
         UNCHANGED_VIEW_OUTPUT,
     );
 }
+
+const RETURN_WITH_LIVE_REPLACEMENT: &str = "fn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\tprint(owned)\n\t\treturn\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const RETURN_WITH_LIVE_REPLACEMENT_OUTPUT: &str = "7 first replacement payload that needs heap storage7 first replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage8 second replacement payload that needs heap storage";
+
+#[test]
+fn return_with_live_replacement_preserves_cleanup_jit() {
+    assert_ryo_output(
+        "return_with_live_replacement.ryo",
+        RETURN_WITH_LIVE_REPLACEMENT,
+        RETURN_WITH_LIVE_REPLACEMENT_OUTPUT,
+    );
+}
+
+#[test]
+fn return_with_live_replacement_preserves_cleanup_aot() {
+    assert_match_aot_output(
+        "return_with_live_replacement_aot.ryo",
+        RETURN_WITH_LIVE_REPLACEMENT,
+        RETURN_WITH_LIVE_REPLACEMENT_OUTPUT,
+    );
+}

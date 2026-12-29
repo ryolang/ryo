@@ -720,3 +720,90 @@ fn unchanged_exit_without_direct_read_keeps_preterminator() {
         cleanup.drops
     );
 }
+
+#[test]
+fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
+    let src = "fn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\tprint(owned)\n\t\treturn\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "return with a live replacement must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let finish = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "every return path must release each live generation exactly once: {cleanup:?}"
+        );
+    }
+    let flow = build_flow(finish, pool);
+    let owned_name = pool.intern_str("owned");
+    let declaration = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| {
+            finish.inst(value).tag == TirTag::VarDecl
+                && finish.binding_name(finish.var_decl_view(value).id) == owned_name
+        })
+        .expect("owned declaration");
+    let original = finish.var_decl_view(declaration).initializer;
+    let replacements: Vec<_> = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| finish.inst(value).tag == TirTag::Assign)
+        .map(|value| finish.assign_view(value).value)
+        .collect();
+    let [first, second] = replacements.as_slice() else {
+        panic!("expected two replacements: {replacements:?}");
+    };
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
+        .expect("return cleanup must resolve");
+    let original_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| {
+            (cleanup.drops[release.drop].target == original
+                || cleanup.drops[release.drop].target == declaration)
+                && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        })
+        .collect();
+    assert_eq!(
+        original_releases.len(),
+        1,
+        "the unchanged original and first-replacement paths need one current-home release: {:?}",
+        plan.releases
+    );
+    let original_release = original_releases[0];
+    let seats =
+        ryo_core::flow::SeatAnalysis::analyze(&flow, cleanup).expect("return seat analysis");
+    let covered = seats
+        .release_generations_at(
+            original_release.point,
+            home,
+            &cleanup.drops[original_release.drop],
+        )
+        .expect("covered generations");
+    assert!(
+        covered.contains(&ValueId::from_tir(original))
+            && covered.contains(&ValueId::from_tir(*first)),
+        "the coalesced release must cover the original and first replacement: {covered:?}"
+    );
+    let second_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == *second)
+        .collect();
+    assert_eq!(
+        second_releases.len(),
+        1,
+        "the live second replacement must be released once on return: {:?}",
+        plan.releases
+    );
+}

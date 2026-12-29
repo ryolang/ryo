@@ -17,7 +17,7 @@ use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, SeatAnalysis, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 /// Return epilogue: destroy locals still live at an early return.
 /// Runs LAST so every other Free pass has populated the `drops`
 /// schedule and we can dedup against it — a value is skipped when another
@@ -304,6 +304,7 @@ fn candidate_covers_prior_on_all_paths(
     seats: &SeatAnalysis,
     existing: FirePoint,
     point: FirePoint,
+    prior_generations: &BTreeSet<ValueId>,
     candidate: &DropOp,
 ) -> Result<bool, String> {
     if existing.block == point.block {
@@ -327,12 +328,19 @@ fn candidate_covers_prior_on_all_paths(
                     flow.term(successor),
                     Terminator::Return { .. } | Terminator::ReturnVoid
                 ) {
-                    let edge = FirePoint {
-                        block,
-                        ordinal: flow.block_steps(block).len() as u32,
+                    let edge = if flow.predecessors(successor).len() == 1 {
+                        FirePoint {
+                            block: successor,
+                            ordinal: flow.block_steps(successor).len() as u32,
+                        }
+                    } else {
+                        FirePoint {
+                            block,
+                            ordinal: flow.block_steps(block).len() as u32,
+                        }
                     };
                     let generations = seats.current_generations_at(edge, home)?;
-                    if !generations.is_empty() {
+                    if !generations.is_disjoint(prior_generations) {
                         return Ok(false);
                     }
                 }
@@ -377,7 +385,9 @@ fn prior_release_coverage(
         if released != candidate_generations {
             continue;
         }
-        let replace = candidate_covers_prior_on_all_paths(flow, seats, existing, point, candidate)?;
+        let replace = candidate_covers_prior_on_all_paths(
+            flow, seats, existing, point, &released, candidate,
+        )?;
         if replace {
             return Ok(PriorCoverage::Replace(index));
         }
@@ -489,6 +499,7 @@ fn return_owner_was_superseded(
         reassign_orders.get(&binding).is_some_and(|assigns| {
             assigns.iter().any(|&assign| {
                 order[assign.index()] < order[return_stmt.index()]
+                    && (owner.is_param() || order[owner.index()] < order[assign.index()])
                     && can_reach_return(assign)
                     && flow.values().assign_view(assign).value != owner
             })
@@ -991,26 +1002,6 @@ pub(crate) fn schedule_unchanged_reseat_frees(
             }) {
                 continue;
             }
-            let mut replace_prior = None;
-            if !sidecar.drops.is_empty() {
-                let analysis = match &seats {
-                    Some(analysis) => analysis,
-                    None => seats.insert(SeatAnalysis::analyze(flow, sidecar)?),
-                };
-                match prior_release_coverage(
-                    flow,
-                    &fire_points,
-                    analysis,
-                    exit,
-                    point,
-                    &sidecar.drops,
-                    &candidate,
-                )? {
-                    PriorCoverage::Uncovered => {}
-                    PriorCoverage::SkipCandidate => continue,
-                    PriorCoverage::Replace(index) => replace_prior = Some(index),
-                }
-            }
             let pre_value = reseat.pre_owner.value(flow);
             let original_initializer = (pre_value == binding
                 && flow.local_of_decl(binding).is_some())
@@ -1047,6 +1038,26 @@ pub(crate) fn schedule_unchanged_reseat_frees(
             });
             if transferred {
                 continue;
+            }
+            let mut replace_prior = None;
+            if !sidecar.drops.is_empty() {
+                let analysis = match &seats {
+                    Some(analysis) => analysis,
+                    None => seats.insert(SeatAnalysis::analyze(flow, sidecar)?),
+                };
+                match prior_release_coverage(
+                    flow,
+                    &fire_points,
+                    analysis,
+                    exit,
+                    point,
+                    &sidecar.drops,
+                    &candidate,
+                )? {
+                    PriorCoverage::Uncovered => {}
+                    PriorCoverage::SkipCandidate => continue,
+                    PriorCoverage::Replace(index) => replace_prior = Some(index),
+                }
             }
             if let Some(index) = replace_prior {
                 sidecar.drops[index] = candidate;
