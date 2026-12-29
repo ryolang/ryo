@@ -969,6 +969,71 @@ fn path_coverage_flags_return_path_drop_removed() {
     run_path_checks(&tirs, pool, &flow, &own, &sc, false);
 }
 
+/// Positive pin: same-target releases on distinct successor edges are
+/// independent events. An exact duplicate of one edge remains a no-op.
+#[test]
+fn path_checks_accept_same_target_releases_on_distinct_edges() {
+    let src = "fn run(choice: bool):\n\towned = \"original heap payload that needs cleanup\" + \"!\"\n\tif choice:\n\t\t0\n\telse:\n\t\t0\n\nfn main():\n\trun(false)\n\trun(true)\n";
+    let (tirs, context, _main, flow, own, mut sc) = path_check_harness(src, "run");
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
+        .expect("owned declaration");
+    let if_stmt = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("if statement");
+    let home = flow
+        .local_of_decl(ValueId::from_tir(declaration))
+        .expect("owned home");
+    let from = flow
+        .term_block_of(ValueId::from_tir(if_stmt))
+        .expect("if branch");
+    let successors = flow.successors(from).to_vec();
+    assert_eq!(successors.len(), 2, "{successors:?}");
+    sc.drops.clear();
+    for to in successors {
+        sc.drops.push(DropOp {
+            position: DropPosition::AfterEdge { from, to },
+            target: ValueId::from_tir(declaration),
+            binding: Some(home),
+            span: ryo_core::span::Span::EMPTY,
+        });
+    }
+    sc.drops.push(sc.drops[0]);
+    sc.seal();
+
+    let summary = cv::validate_cleanup(
+        &FlowRegions::new(&flow),
+        &flow,
+        pool,
+        &own,
+        &sc,
+        &reassign_orders_for(tir, &flow, &sc),
+        true,
+    );
+    assert!(
+        summary.proof_complete(),
+        "both edge events must be validated, with exact duplicates tolerated: {summary:?}"
+    );
+    let regions = FlowRegions::new(&flow);
+    let places = cv::TargetPlaces::build(&regions, &flow, pool);
+    let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
+    let events = cv::collect_events(&regions, &places, &flow, &fire_points, &sc, &own, pool);
+    let edge_events: Vec<_> = events
+        .values()
+        .flatten()
+        .filter(|event| matches!(event.pos, DropPosition::AfterEdge { .. }))
+        .collect();
+    assert_eq!(
+        edge_events.len(),
+        2,
+        "different successor edges must not collapse, but exact duplicates must: {edge_events:?}"
+    );
+}
+
 /// Positive pin: sibling-arm one-drop-per-arm and conditional events on
 /// disjoint paths are NOT flagged.
 #[test]

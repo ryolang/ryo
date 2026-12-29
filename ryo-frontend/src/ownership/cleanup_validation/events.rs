@@ -171,11 +171,26 @@ impl EventCollector<'_> {
     fn push(&mut self, place: PlaceId, event: Event) {
         let list = self.out.entry(place).or_default();
         // Same (point, target, kind) twins collapse (the designed
-        // double-anchor is one obligation at one point).
-        if !list
-            .iter()
-            .any(|e| e.point == event.point && e.target == event.target && e.kind == event.kind)
-        {
+        // double-anchor is one obligation at one point). AfterEdge
+        // events also need their exact edge: one predecessor terminator
+        // can release the same target on different successors.
+        if !list.iter().any(|e| {
+            let same_position = match (e.pos, event.pos) {
+                (
+                    DropPosition::AfterEdge {
+                        from: existing_from,
+                        to: existing_to,
+                    },
+                    DropPosition::AfterEdge { from, to },
+                ) => existing_from == from && existing_to == to,
+                (DropPosition::AfterEdge { .. }, _) | (_, DropPosition::AfterEdge { .. }) => false,
+                _ => true,
+            };
+            same_position
+                && e.point == event.point
+                && e.target == event.target
+                && e.kind == event.kind
+        }) {
             list.push(event);
         }
     }

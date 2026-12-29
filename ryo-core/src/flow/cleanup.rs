@@ -85,15 +85,9 @@ impl CleanupPlan {
         }
         for (index, drop) in cleanup.drops.iter().enumerate() {
             payloads.push(payload_release(flow, pool, &payload_arms, drop));
-            if let super::DropPosition::AfterEdge { from, to } = drop.position {
-                if !flow.successors(from).contains(&to) {
-                    return Err(format!(
-                        "cleanup edge {from:?} -> {to:?} is not a CFG successor"
-                    ));
-                }
-                let point = super::fire_points::FirePoint {
-                    block: from,
-                    ordinal: flow.block_steps(from).len() as u32,
+            if let super::DropPosition::AfterEdge { .. } = drop.position {
+                let FireVerdict::Resolved(point) = points.resolve(drop.position) else {
+                    return Err(format!("unresolved cleanup position {:?}", drop.position));
                 };
                 plan_point(
                     flow,
@@ -658,6 +652,28 @@ mod tests {
         assert_eq!(storages(0), [ReleaseStorage::Binding(home)]);
         assert_eq!(storages(1), [ReleaseStorage::Value(first)]);
         assert_eq!(storages(2), [ReleaseStorage::Binding(home)]);
+    }
+
+    #[test]
+    fn after_edge_with_out_of_range_source_returns_error() {
+        let (flow, pool, mut cleanup, _param_home, _local_home, _decl) =
+            direct_parameter_move_fixture();
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterEdge {
+                from: crate::flow::BlockId(u32::MAX),
+                to: flow.entry,
+            },
+            target: ValueId::param(0),
+            binding: None,
+            span: Span::EMPTY,
+        });
+        cleanup.seal();
+
+        let error = match CleanupPlan::resolve(&flow, &cleanup, &pool) {
+            Ok(_) => panic!("an out-of-range edge source must not resolve"),
+            Err(error) => error,
+        };
+        assert!(error.contains("unresolved cleanup position"), "{error}");
     }
 
     #[test]
