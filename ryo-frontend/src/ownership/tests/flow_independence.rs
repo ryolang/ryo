@@ -1011,7 +1011,7 @@ fn shared_producer_uses_arm_local_destination_storage() {
         "\t\t\ty = source\n",
         "\t\t\tprint(y)\n",
     );
-    let (diags, sidecar, tirs, context) = check_src_full(src);
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
     assert!(
         diags
             .iter()
@@ -1020,7 +1020,7 @@ fn shared_producer_uses_arm_local_destination_storage() {
     );
     let pool = context.pool();
     let tir = &tirs[0];
-    let flow = Flow::try_build(tir, pool).expect("checked shared-producer Flow");
+    let flow = flows[0].clone();
     let cleanup = sidecar.function(tir.decl).expect("choose cleanup");
     let declaration = |name| {
         let name = pool.find_str(name).expect("declaration name");
@@ -1061,7 +1061,7 @@ fn shared_producer_uses_arm_local_destination_storage() {
 #[test]
 fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
     let src = "fn nested(move p: str, outer: bool, inner: bool):\n\tmut x = \"x\"\n\tif outer:\n\t\tif inner:\n\t\t\tx = p\n\t\tprint(\"inner join\")\n\tprint(\"outer join\")\n";
-    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let (diags, mut sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
     assert!(
         diags
             .iter()
@@ -1070,7 +1070,7 @@ fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
     );
     let pool = context.pool_mut();
     let tir = &tirs[0];
-    let flow = build_flow(tir, pool);
+    let flow = flows[0].clone();
     let outer_if = (1..tir.instructions.len() as u32)
         .map(TirRef::from_raw)
         .filter(|&value| tir.inst(value).tag == TirTag::IfStmt)
@@ -1085,6 +1085,7 @@ fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
         binding: None,
         span: tir.span(outer_if),
     });
+    cleanup.seal();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, pool)

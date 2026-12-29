@@ -50,6 +50,9 @@ Arena storage is compatible with explicit control flow and ownership contracts.
 | Linking | Objects, symbols, relocations, and native artifacts |
 
 Each verified Flow version is immutable and uses cleanup sidecars. Flow owns typed operations and `ValueId` operands, explicit `Join`/`JoinArg` records, and source provenance. Availability uses dominator-tree intervals and step order rather than TIR's single-parent forest. `Flow::try_build` verifies availability before publication. Transformations build a new version and publish it only after operand, edge, join, read, and mutation validation succeeds; failed transformations leave the previous verified version usable. Ownership analyzes verified Flow through `ValueId` operation views and places. Cleanup `DropOp` targets and positions use `ValueId`s. Backend still consumes TIR and rejects changed execution until its Flow migration, rather than emitting the original TIR.
+
+Each value has a complete use-site table. `UseSite` records each operand occurrence, terminator use, and join argument. Repeated uses by one consumer remain distinct entries. `statement_root` maps each value to its enclosing statement. Construction and every successful transform rebuild these tables with the graph, instruction locations, and read/write facts. Publication fails as one transaction. A failed transform leaves the original tables and verified Flow available.
+
 That implementation does not restrict the target to immutable executable bodies.
 Inlining, specialization, and cleanup elaboration need explicit clone and mutation contracts.
 Cloning a complete body can preserve local indices, but external identities and
@@ -281,7 +284,9 @@ flag is computed after this check and the ownership diagnostics, and `require_ba
 rejects artifacts when it is false. Sema retains divergence queries used during expression typing,
 but final return validation uses this Flow fact rather than another TIR traversal.
 
-Cleanup records its Flow identity. Backend preparation checks these associations in every build
+Cleanup records its Flow identity. `FunctionSidecar::require_analysis` checks the Flow layout and content before cleanup indexing. It also checks the cleanup seal, exact Flow identity, and all four dense table lengths. Ownership seals each candidate before debug validation so plan resolution accepts the candidate. The validator attaches its summary and seals the candidate again. Analysis publishes the candidate only after these steps succeed. A failed candidate stays local, and previous artifacts remain usable.
+
+Backend preparation checks these associations in every build
 and resolves every TIR body and direct user-call ID through the context's declaration table.
 Each declaration must match its compatibility name by resolved text. Producer-bound TIR and every
 Flow must match the context-owned pool's layout context, and every body span must carry the same
@@ -311,8 +316,13 @@ does not independently establish declaration identity for arbitrary raw artifact
 backend tests intentionally call `Codegen::compile` with raw artifacts to test mechanical emission,
 bypassing declaration and source-currency validation rather than exercising publication guarantees.
 
-[`CleanupPlan`](../../../ryo-core/src/flow/cleanup.rs) selects each release's storage before emission.
-A binding release names a Flow place. A displaced value release names its producer.
+`SeatAnalysis` tracks path-local generations through homes, displacement, transfers, and joins.
+[`CleanupPlan`](../../../ryo-core/src/flow/cleanup.rs) resolves each logical drop into `PlannedRelease` values before emission.
+Each planned release records the logical drop index, actual `DropPosition`, resolved `FirePoint`, and `ReleaseStorage`.
+`DropOp.binding = Some(place)` requests a current-home release from that exact declaring place.
+`None` requests an exact-generation release. This intent covers displaced producers and original parameters.
+Unrelated homes are errors. The resolver splits a join into predecessor-edge releases when each edge has one storage choice.
+It rejects noncanonical choices instead of selecting storage from active names or register caches.
 The backend retains declaring-binding storage after lexical name restoration.
 Physical fat-value representations also record their declaring binding, which emission checks before destruction.
 Aggregate and payload storage follows the same declaring-binding identities.
@@ -329,7 +339,8 @@ scoped slots and range facts remains. Direct backend input validation repeats TI
 artifact, and direct-call/runtime-dispatch checks before Cranelift emission.
 
 The concrete loop-carried declaration-rank scan is keyed by `BindingId`. The broader ownership-pass
-split remains I-287. This body-local slice does not complete I-286 self-contained Flow.
+split remains I-287. Complete use sites, statement roots, Flow-only ownership, and generation-aware cleanup are implemented.
+I-286 remains open only for the backend migration. Codegen still reads TIR operations and restores lexical slots at joins.
 
 [`LoweredAbi`](../../../ryo-backend/src/codegen/abi.rs) records parameter modes and expansions,
 hidden result storage, result convention, target triple, pointer type, and layout context.

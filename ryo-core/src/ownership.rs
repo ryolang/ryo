@@ -271,6 +271,28 @@ impl FunctionSidecar {
         Ok(result)
     }
 
+    /// Check Flow-only compatibility before any cleanup indices are consumed.
+    pub fn require_analysis(
+        &self,
+        flow: &crate::flow::Flow,
+        pool: &crate::types::InternPool,
+    ) -> Result<(), String> {
+        flow.require_analysis(pool)?;
+        self.require_unchanged()?;
+        if self.flow_identity != Some(flow.identity()) {
+            return Err("cleanup belongs to a different Flow version".into());
+        }
+        let arena_len = flow.values().len();
+        if self.free_on_reassign.len() != arena_len
+            || self.assign_binding.len() != arena_len
+            || self.consumed_concat_lhs.len() != arena_len
+            || self.field_free_on_reassign.len() != arena_len
+        {
+            return Err("cleanup dense tables belong to a different value arena".into());
+        }
+        Ok(())
+    }
+
     /// Check representation compatibility before any cleanup indices are consumed.
     pub fn require_flow(
         &self,

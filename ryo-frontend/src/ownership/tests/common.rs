@@ -1,5 +1,13 @@
 use super::super::*;
 
+type CheckedSource = (
+    Vec<Diag>,
+    Result<OwnershipSidecar, OwnershipError>,
+    Vec<ryo_core::tir::Tir>,
+    Vec<ryo_core::flow::Flow>,
+    ryo_core::compilation::CompilationContext,
+);
+
 /// Build an all-`Borrow` modes slice matching the length of an
 /// argument list. The ownership pass reads `view.modes` directly,
 /// so test/builtin call sites pass all-`Borrow` to avoid
@@ -142,7 +150,7 @@ pub(in crate::ownership) fn check_src_full(
     Vec<ryo_core::tir::Tir>,
     ryo_core::compilation::CompilationContext,
 ) {
-    let (diags, sidecar, tirs, context) = check_src_full_with_loop_budget(input, None);
+    let (diags, sidecar, tirs, _flows, context) = check_src_full_with_loop_budget(input, None);
     (
         diags,
         sidecar.expect("ownership analysis failed"),
@@ -151,11 +159,30 @@ pub(in crate::ownership) fn check_src_full(
     )
 }
 
+pub(in crate::ownership) fn check_src_full_with_flows(
+    input: &str,
+) -> (
+    Vec<Diag>,
+    OwnershipSidecar,
+    Vec<ryo_core::tir::Tir>,
+    Vec<ryo_core::flow::Flow>,
+    ryo_core::compilation::CompilationContext,
+) {
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_loop_budget(input, None);
+    (
+        diags,
+        sidecar.expect("ownership analysis failed"),
+        tirs,
+        flows,
+        context,
+    )
+}
+
 pub(super) fn try_check_src_with_loop_budget(
     input: &str,
     budget: usize,
 ) -> (Vec<Diag>, Result<OwnershipSidecar, OwnershipError>) {
-    let (diags, sidecar, _tirs, _pool) =
+    let (diags, sidecar, _tirs, _flows, _pool) =
         check_src_full_with_loop_budget(input, Some(LoopHeightCapOverride::Uniform(budget)));
     (diags, sidecar)
 }
@@ -164,7 +191,7 @@ pub(super) fn try_check_src_with_loop_budget_sequence(
     input: &str,
     budgets: &[Option<usize>],
 ) -> (Vec<Diag>, Result<OwnershipSidecar, OwnershipError>) {
-    let (diags, sidecar, _tirs, _pool) = check_src_full_with_loop_budget(
+    let (diags, sidecar, _tirs, _flows, _pool) = check_src_full_with_loop_budget(
         input,
         Some(LoopHeightCapOverride::Sequence(
             budgets.iter().copied().collect(),
@@ -176,12 +203,7 @@ pub(super) fn try_check_src_with_loop_budget_sequence(
 fn check_src_full_with_loop_budget(
     input: &str,
     loop_budget: Option<LoopHeightCapOverride>,
-) -> (
-    Vec<Diag>,
-    Result<OwnershipSidecar, OwnershipError>,
-    Vec<ryo_core::tir::Tir>,
-    ryo_core::compilation::CompilationContext,
-) {
+) -> CheckedSource {
     use crate::grammar::ParseState;
     use chumsky::Parser as _;
     use chumsky::input::Input as _;
@@ -230,7 +252,7 @@ fn check_src_full_with_loop_budget(
             sink.emit(d);
         }
     }
-    (sink.into_diags(), sidecar, tirs, context)
+    (sink.into_diags(), sidecar, tirs, flows, context)
 }
 
 pub(super) fn w0003_count(diags: &[Diag]) -> usize {

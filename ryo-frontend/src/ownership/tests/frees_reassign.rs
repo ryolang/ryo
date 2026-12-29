@@ -421,7 +421,7 @@ fn self_assignment_preserves_home_generation_through_last_use() {
         "struct Person:\n\tname: str\n\nfn main():\n\tmut p = Person{name=int_to_str(42)}\n\tp = p\n\tprint(p.name)\n",
     ];
     for src in sources {
-        let (diags, sidecar, tirs, context) = check_src_full(src);
+        let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
         assert!(
             diags
                 .iter()
@@ -430,7 +430,7 @@ fn self_assignment_preserves_home_generation_through_last_use() {
         );
         let pool = context.pool();
         let tir = &tirs[0];
-        let flow = build_flow(tir, pool);
+        let flow = flows[0].clone();
         let cleanup = sidecar.function(tir.decl).expect("main cleanup");
         let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
             .expect("self-assignment cleanup must resolve");
@@ -454,7 +454,7 @@ fn unchanged_sibling_arms_each_release_original_generation() {
     let control = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n";
     let siblings = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
     for (src, expected_original_releases) in [(control, 1), (siblings, 2)] {
-        let (diags, sidecar, tirs, mut context) = check_src_full(src);
+        let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
         assert!(
             diags
                 .iter()
@@ -474,7 +474,11 @@ fn unchanged_sibling_arms_each_release_original_generation() {
                 "every unchanged path needs exactly one original release: {cleanup:?}"
             );
         }
-        let flow = build_flow(finish, pool);
+        let flow = flows[tirs
+            .iter()
+            .position(|candidate| candidate.decl == finish.decl)
+            .expect("finish Flow")]
+        .clone();
         let owned_name = pool.intern_str("owned");
         let (declaration, original, replacement) = (1..finish.instructions.len() as u32)
             .map(TirRef::from_raw)
@@ -536,7 +540,7 @@ fn unchanged_sibling_arms_each_release_original_generation() {
 #[test]
 fn repeated_reseats_release_each_generation_once_per_path() {
     let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
-    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
     assert!(
         diags
             .iter()
@@ -556,7 +560,11 @@ fn repeated_reseats_release_each_generation_once_per_path() {
             "every choice must release each live generation exactly once: {cleanup:?}"
         );
     }
-    let flow = build_flow(finish, pool);
+    let flow = flows[tirs
+        .iter()
+        .position(|candidate| candidate.decl == finish.decl)
+        .expect("finish Flow")]
+    .clone();
     let owned_name = pool.intern_str("owned");
     let declaration = (1..finish.instructions.len() as u32)
         .map(TirRef::from_raw)
@@ -620,7 +628,7 @@ fn repeated_reseats_release_each_generation_once_per_path() {
 #[test]
 fn unchanged_anchor_defers_to_later_view_use() {
     let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tview = owned[0:2]\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\t\tprint(view)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
-    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
     assert!(
         diags
             .iter()
@@ -640,7 +648,11 @@ fn unchanged_anchor_defers_to_later_view_use() {
             "the original must remain alive through the view read: {cleanup:?}"
         );
     }
-    let flow = build_flow(finish, pool);
+    let flow = flows[tirs
+        .iter()
+        .position(|candidate| candidate.decl == finish.decl)
+        .expect("finish Flow")]
+    .clone();
     let owned_name = pool.intern_str("owned");
     let view_name = pool.intern_str("view");
     let declaration = (1..finish.instructions.len() as u32)
@@ -724,7 +736,7 @@ fn unchanged_exit_without_direct_read_keeps_preterminator() {
 #[test]
 fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
     let src = "fn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\tprint(owned)\n\t\treturn\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
-    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
     assert!(
         diags
             .iter()
@@ -744,7 +756,11 @@ fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
             "every return path must release each live generation exactly once: {cleanup:?}"
         );
     }
-    let flow = build_flow(finish, pool);
+    let flow = flows[tirs
+        .iter()
+        .position(|candidate| candidate.decl == finish.decl)
+        .expect("finish Flow")]
+    .clone();
     let owned_name = pool.intern_str("owned");
     let declaration = (1..finish.instructions.len() as u32)
         .map(TirRef::from_raw)

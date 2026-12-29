@@ -700,6 +700,7 @@ pub(crate) fn finalize_cleanup(
         ctx.assign_value_of,
     )?;
 
+    sidecar.seal();
     // backend validators: debug-only cleanup-schedule completeness validator (see
     // `cleanup_validation`). Runs after every scheduling pass so the sidecar is
     // final; any broken invariant is a compiler bug, so panic. The path

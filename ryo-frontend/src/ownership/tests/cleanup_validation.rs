@@ -323,7 +323,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
 // ─── Path-aware obligation validation (P2a) ─────────────────────────────
 
 /// Test helper: run `check` on `src`, then hand the caller the captured
-/// final ownership state, the rebuilt flow, and the extracted sidecar
+/// final ownership state, the analyzed flow, and the extracted sidecar
 /// for `name` — `corrupt` mutates the sidecar before the path checks.
 fn path_check_harness(
     src: &str,
@@ -336,7 +336,7 @@ fn path_check_harness(
     Ownership,
     FunctionSidecar,
 ) {
-    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let (diags, mut sidecar, tirs, flows, context) = check_src_full_with_flows(src);
     let pool = context.pool();
     assert!(
         diags
@@ -350,7 +350,7 @@ fn path_check_harness(
         .expect("fixture function exists");
     let own = cv::take_test_ownership(tirs[idx].name).expect("captured ownership");
     let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
-    let flow = build_flow(&tirs[idx], pool);
+    let flow = flows[idx].clone();
     let main_ref = tirs[idx]
         .body_stmts()
         .get(0)
@@ -612,6 +612,9 @@ fn run_path_checks(
     sc: &FunctionSidecar,
     no_escapes: bool,
 ) -> cv::ValidationSummary {
+    let mut candidate = sc.clone();
+    candidate.seal();
+    let sc = &candidate;
     let tir = tirs
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
@@ -994,7 +997,12 @@ fn path_checks_accept_by_design_double_anchor() {
     let tir = tb.finish(&[ret]);
     let mut sink = DiagSink::new();
     let flow = build_flow(&tir, &pool);
-    let mut sidecar = check(std::slice::from_ref(&tir), &[flow], &pool, &mut sink);
+    let mut sidecar = check(
+        std::slice::from_ref(&tir),
+        std::slice::from_ref(&flow),
+        &pool,
+        &mut sink,
+    );
     let diags = sink.into_diags();
     assert_eq!(diags.len(), 1, "got {diags:?}");
     assert_eq!(diags[0].code, DiagCode::DeadStore);
@@ -1007,7 +1015,6 @@ fn path_checks_accept_by_design_double_anchor() {
         .find(|drop| drop.target == ryo_core::tir::TirRef::param(0))
         .expect("unconsumed move parameter cleanup");
     sc.drops.push(param_drop);
-    let flow = build_flow(&tir, &pool);
     run_path_checks(std::slice::from_ref(&tir), &pool, &flow, &own, &sc, false);
 }
 
@@ -1101,38 +1108,31 @@ fn view_protection_flags_release_before_view_use() {
     );
 }
 
-/// Verdict-honesty pin: a genuinely unresolvable
-/// position — the loop's test terminator destroyed in a hand-corrupted
-/// Flow, so the payload anchor's matching test is unreachable and the
-/// resolver keeps its NON-exact fallback — yields NOT PROVED accounting
-/// (counted in the summary), never a violation assertion: an estimated
-/// lower bound cannot prove a hazard.
+/// An edited Flow cannot reach cleanup validation. The original artifacts
+/// remain compatible and usable after the candidate is rejected.
 #[test]
-fn view_protection_non_exact_release_counts_not_proved() {
+fn edited_flow_is_rejected_before_view_validation() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
     let (tirs, context, _main, mut flow, own, sc) = path_check_harness(src, "main");
     let pool = context.pool();
-    // The intact compound-condition schedule resolves exactly and
-    // passes with every check proved.
     let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert_eq!(
         summary.views_not_proved, 0,
         "the intact compound-condition schedule proves its view checks: {summary:?}"
     );
-    // Corrupt the Flow: the loop's test block no longer holds the
-    // matching WhileTest — the loop-completion position stays NON-exact.
+    let original = flow.clone();
     let test_block = flow
         .forward_order()
         .find(|&b| matches!(flow.term(b), ryo_core::flow::Terminator::WhileTest { .. }))
         .expect("the compound loop's test block");
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
-    // The corrupted schedule must NOT panic; the non-exact release is
-    // counted as NOT PROVED (the only honest verdict for an estimate).
-    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
-    assert!(
-        summary.views_not_proved > 0,
-        "a non-exact release position must yield NOT PROVED accounting: {summary:?}"
-    );
+
+    let error = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sc, pool)
+        .err()
+        .expect("an edited Flow must be rejected before validation");
+    assert!(error.contains("Flow changed after publication"), "{error}");
+    ryo_core::flow::cleanup::CleanupPlan::resolve(&original, &sc, pool)
+        .expect("the original Flow and cleanup remain usable");
 }
 
 #[test]
@@ -1400,6 +1400,9 @@ fn run_view_protection_only(
     own: &Ownership,
     sc: &FunctionSidecar,
 ) {
+    let mut candidate = sc.clone();
+    candidate.seal();
+    let sc = &candidate;
     let tir = tirs
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
@@ -1564,20 +1567,13 @@ fn view_protection_accepts_zero_iteration_path() {
 
 // ─── Proof accounting (three outcomes everywhere) ────────────────────────
 
-/// Item-5 pin: a NON-exact promotion release yields NOT PROVED
-/// accounting — counted in `promo_pairings_not_proved`, never treated
-/// as Proven. Constructed by corrupting the Flow (the loop's test
-/// terminator destroyed) so the loop-anchored promo frees resolve to
-/// the resolver's NonExact fallback.
+/// An edited Flow cannot reach promotion validation. The original artifacts
+/// remain compatible and usable after the candidate is rejected.
 #[test]
-fn promo_non_exact_release_counts_not_proved() {
-    // A borrowed-param view whose promotion free is loop-anchored (the
-    // view's last use is inside the loop; the freeze machinery defers
-    // the free to the loop exit).
+fn edited_flow_is_rejected_before_promotion_validation() {
     let src = "fn scan(s: str):\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n\nfn main():\n\tscan(\"0123456789012345678901234567890123456789\")\n";
     let (tirs, context, _m, mut flow, own, sc) = path_check_harness(src, "scan");
     let pool = context.pool();
-    // Intact: the loop-deferred promo schedule proves out.
     let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert!(
         summary.promo_pairings > 0,
@@ -1587,27 +1583,21 @@ fn promo_non_exact_release_counts_not_proved() {
         summary.proof_complete(),
         "the intact promo schedule proves out: {summary:?}"
     );
-    // Corrupt the Flow: the compound-condition loop's test terminator
-    // destroyed — the loop-anchored promo frees turn NonExact (the
-    // resolver's unresolvable-loop fallback) while staying on the
-    // covering path (the alloc's pre-header block terminator).
+    let original = flow.clone();
     let test_block = flow
         .forward_order()
         .find(|&b| matches!(flow.term(b), ryo_core::flow::Terminator::WhileTest { .. }))
         .expect("the while loop's test block");
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
-    // No check may assert from an estimated position — and the pairing
-    // must be accounted as NOT PROVED.
-    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
-    assert!(
-        summary.promo_pairings_not_proved > 0,
-        "a non-exact promo release must yield NOT PROVED accounting: {summary:?}"
-    );
-    assert!(
-        !summary.proof_complete(),
-        "an unproved supported shape must keep the proof-completeness predicate false"
-    );
+
+    let error = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sc, pool)
+        .err()
+        .expect("an edited Flow must be rejected before validation");
+    assert!(error.contains("Flow changed after publication"), "{error}");
+    ryo_core::flow::cleanup::CleanupPlan::resolve(&original, &sc, pool)
+        .expect("the original Flow and cleanup remain usable");
 }
+
 /// Item-5 pin: unreachable events create no false obligations — a
 /// release parked in a dead join block (Unreachable terminator) is
 /// excluded and COUNTED (`events_unreachable`), never mistaken for
@@ -1720,10 +1710,10 @@ fn validator_corpus_satisfies_proof_completeness() {
 fn skipped_validation_does_not_prove_completeness() {
     assert!(!cv::ValidationSummary::default().proof_complete());
     let src = "fn main():\n\tprint(1)\n";
-    let (_, mut sidecar, tirs, context) = check_src_full(src);
+    let (_, mut sidecar, tirs, flows, context) = check_src_full_with_flows(src);
     let pool = context.pool();
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
-    let flow = build_flow(&tirs[0], pool);
+    let flow = flows[0].clone();
     let own = cv::take_test_ownership(tirs[0].name).expect("ownership recorded");
     let summary = cv::validate_cleanup(
         &FlowRegions::new(&flow),

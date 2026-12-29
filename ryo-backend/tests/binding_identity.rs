@@ -447,6 +447,7 @@ fn outer_cleanup_assertion_rejects_release_before_final_read() {
             .position = DropPosition::BeforeStep {
             inst: ValueId::from_tir(final_read),
         };
+        cleanup.function_mut(tirs[main].decl).unwrap().seal();
         let error = require_inner_loop_exit_cleanup(&tirs, &flows, pool, &cleanup)
             .expect_err("predicate accepted a release before the final outer read");
         assert!(error.contains("after final outer read"), "{error}");
@@ -693,6 +694,7 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .find(|drop| matches!(drop.position, DropPosition::PreTerminator { .. }))
             .expect("branch exit drop");
         edge.binding = Some(flag);
+        cleanup.seal();
         let error = CleanupPlan::resolve(flow, cleanup, pool)
             .err()
             .expect("a drop may not point to a different binding");

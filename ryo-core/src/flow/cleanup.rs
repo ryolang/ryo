@@ -61,6 +61,7 @@ impl CleanupPlan {
         cleanup: &FunctionSidecar,
         pool: &InternPool,
     ) -> Result<Self, String> {
+        cleanup.require_analysis(flow, pool)?;
         let analysis = super::seats::SeatAnalysis::analyze(flow, cleanup)?;
         let points = FirePoints::new(flow);
         let mut releases = Vec::new();
@@ -262,7 +263,89 @@ mod tests {
     use super::*;
     use crate::flow::DropOp;
     use crate::span::Span;
-    use crate::tir::{BindingId, ParamMode, TirBuilder, TirParam, TirRef};
+    use crate::tir::{BindingId, ParamMode, TirBuilder, TirData, TirParam, TirRef};
+
+    fn checked_cleanup_for(flow: &Flow, pool: &InternPool) -> FunctionSidecar {
+        let mut cleanup = FunctionSidecar::for_analysis(flow, pool).expect("analysis cleanup");
+        cleanup.seal();
+        cleanup
+    }
+
+    fn sum_fixture() -> (Flow, InternPool, TirRef, TirRef) {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let int = pool.int();
+        let mut builder = TirBuilder::new(main, vec![], int, Span::EMPTY);
+        let one = builder.int_const(1, int, Span::EMPTY);
+        let two = builder.int_const(2, int, Span::EMPTY);
+        let sum = builder.binary(TirTag::IAdd, int, one, two, Span::EMPTY);
+        let three = builder.int_const(3, int, Span::EMPTY);
+        let four = builder.int_const(4, int, Span::EMPTY);
+        let other = builder.binary(TirTag::IAdd, int, three, four, Span::EMPTY);
+        let ret = builder.unary(TirTag::Return, int, other, Span::EMPTY);
+        let tir = builder.finish(&[sum, ret]);
+        (Flow::build(&tir, &pool), pool, sum, other)
+    }
+
+    #[test]
+    fn cleanup_rejects_a_different_flow_version_and_preserves_the_original() {
+        let (flow, pool, sum, other) = sum_fixture();
+        let cleanup = checked_cleanup_for(&flow, &pool);
+        let sum = ValueId::from_tir(sum);
+        let updated = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(other),
+                TirData::BinOp { lhs: sum, rhs: sum },
+            )
+            .finish(&pool)
+            .expect("valid replacement");
+        let error = CleanupPlan::resolve(&updated, &cleanup, &pool)
+            .err()
+            .expect("old cleanup cannot serve a new Flow identity");
+        assert!(error.contains("different Flow version"), "{error}");
+        CleanupPlan::resolve(&flow, &cleanup, &pool).expect("original cleanup remains usable");
+    }
+
+    #[test]
+    fn unsealed_or_edited_cleanup_is_rejected_before_dense_indexing() {
+        let (flow, pool, ..) = sum_fixture();
+        let unsealed = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
+        let error = CleanupPlan::resolve(&flow, &unsealed, &pool)
+            .err()
+            .expect("unsealed cleanup must be rejected");
+        assert!(error.contains("changed after publication"), "{error}");
+
+        let mut cleanup = checked_cleanup_for(&flow, &pool);
+        cleanup.free_on_reassign.pop();
+        let error = CleanupPlan::resolve(&flow, &cleanup, &pool)
+            .err()
+            .expect("edited cleanup must be rejected");
+        assert!(error.contains("changed after publication"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_rejects_each_dense_table_length_mismatch() {
+        let (flow, pool, ..) = sum_fixture();
+        for table in 0..4 {
+            let mut cleanup = checked_cleanup_for(&flow, &pool);
+            match table {
+                0 => cleanup.free_on_reassign.pop(),
+                1 => cleanup.assign_binding.pop(),
+                2 => cleanup.consumed_concat_lhs.pop(),
+                3 => cleanup.field_free_on_reassign.pop(),
+                _ => unreachable!(),
+            };
+            cleanup.seal();
+            let error = CleanupPlan::resolve(&flow, &cleanup, &pool)
+                .err()
+                .expect("a resealed table with the wrong arena length must be rejected");
+            assert!(
+                error.contains("dense tables belong to a different value arena"),
+                "table {table}: {error}"
+            );
+        }
+    }
 
     fn int_parameter(pool: &mut InternPool) -> TirParam {
         TirParam::new(
@@ -296,7 +379,7 @@ mod tests {
             )
             .finish(&pool)
             .expect("a parameter initializer is availability-valid");
-        let cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        let cleanup = checked_cleanup_for(&transformed, &pool);
 
         let plan = CleanupPlan::resolve(&transformed, &cleanup, &pool)
             .expect("parameter operands must not index the instruction arena");
@@ -328,7 +411,7 @@ mod tests {
             )
             .finish(&pool)
             .expect("a parameter assignment is availability-valid");
-        let mut cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        let mut cleanup = checked_cleanup_for(&transformed, &pool);
         cleanup.drops.push(DropOp {
             position: DropPosition::AfterStep {
                 inst: ValueId::from_tir(assign),
@@ -337,6 +420,7 @@ mod tests {
             binding: None,
             span: Span::EMPTY,
         });
+        cleanup.seal();
 
         let plan = CleanupPlan::resolve(&transformed, &cleanup, &pool)
             .expect("parameter operands must not index the instruction arena");
@@ -382,7 +466,7 @@ mod tests {
             .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
             .map(|index| PlaceId(index as u32))
             .expect("parameter place");
-        let cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        let cleanup = checked_cleanup_for(&transformed, &pool);
         (
             transformed,
             pool,
@@ -403,6 +487,7 @@ mod tests {
             binding: None,
             span: Span::EMPTY,
         });
+        cleanup.seal();
 
         let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("original release resolves");
         let storages: Vec<_> = plan
@@ -422,6 +507,7 @@ mod tests {
             binding: Some(local_home),
             span: Span::EMPTY,
         });
+        cleanup.seal();
 
         let error = match CleanupPlan::resolve(&flow, &cleanup, &pool) {
             Ok(_) => panic!("a parameter release must not alias an unrelated local"),
@@ -455,7 +541,7 @@ mod tests {
             .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
             .map(|index| PlaceId(index as u32))
             .expect("parameter place");
-        let mut cleanup = FunctionSidecar::new(main, tir.instructions.len());
+        let mut cleanup = checked_cleanup_for(&flow, &pool);
         cleanup.drops.push(DropOp {
             position: DropPosition::AfterStep {
                 inst: ValueId::from_tir(decl),
@@ -464,6 +550,7 @@ mod tests {
             binding: None,
             span: Span::EMPTY,
         });
+        cleanup.seal();
 
         let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("original release resolves");
         let storages: Vec<_> = plan
@@ -471,6 +558,172 @@ mod tests {
             .map(|release| release.storage)
             .collect();
         assert_eq!(storages, [ReleaseStorage::Binding(param_home)]);
+    }
+
+    #[test]
+    fn local_release_rejects_unrelated_parameter_binding() {
+        let (flow, pool, mut cleanup, param_home, _local_home, decl) =
+            direct_parameter_move_fixture();
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterStep { inst: decl },
+            target: decl,
+            binding: Some(param_home),
+            span: Span::EMPTY,
+        });
+        cleanup.seal();
+
+        let error = CleanupPlan::resolve(&flow, &cleanup, &pool)
+            .err()
+            .expect("a local release must not alias an unrelated parameter");
+        assert!(error.contains("does not belong"), "{error}");
+    }
+
+    #[test]
+    fn explicit_binding_intent_distinguishes_current_home_from_displaced_producer() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let mut builder = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, true);
+        let first = builder.str_const(pool.intern_str("first"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(local, true, str_ty, first, Span::EMPTY);
+        let second = builder.str_const(pool.intern_str("second"), str_ty, Span::EMPTY);
+        let assign = builder.assign(local, str_ty, second, Span::EMPTY);
+        let tir = builder.finish(&[decl, assign]);
+        let flow = Flow::build(&tir, &pool);
+        let home = flow.resolve(local).expect("local home");
+        let decl = ValueId::from_tir(decl);
+        let first = ValueId::from_tir(first);
+        let assign = ValueId::from_tir(assign);
+        let mut cleanup = checked_cleanup_for(&flow, &pool);
+        cleanup.drops.extend([
+            DropOp {
+                position: DropPosition::BeforeStep { inst: assign },
+                target: decl,
+                binding: Some(home),
+                span: Span::EMPTY,
+            },
+            DropOp {
+                position: DropPosition::AfterStep { inst: assign },
+                target: first,
+                binding: None,
+                span: Span::EMPTY,
+            },
+            DropOp {
+                position: DropPosition::AfterStep { inst: assign },
+                target: decl,
+                binding: Some(home),
+                span: Span::EMPTY,
+            },
+        ]);
+        cleanup.seal();
+
+        let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("release intent resolves");
+        let storages = |drop| {
+            plan.releases_for(drop)
+                .map(|release| release.storage)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(storages(0), [ReleaseStorage::Binding(home)]);
+        assert_eq!(storages(1), [ReleaseStorage::Value(first)]);
+        assert_eq!(storages(2), [ReleaseStorage::Binding(home)]);
+    }
+
+    #[test]
+    fn noncanonical_join_schedule_is_rejected_without_panicking() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let bool_ty = pool.bool_();
+        let params = vec![
+            TirParam::new(
+                BindingId::from_index(0),
+                pool.intern_str("p"),
+                str_ty,
+                ParamMode::Move,
+                Span::EMPTY,
+            ),
+            TirParam::new(
+                BindingId::from_index(1),
+                pool.intern_str("outer"),
+                bool_ty,
+                ParamMode::Borrow,
+                Span::EMPTY,
+            ),
+            TirParam::new(
+                BindingId::from_index(2),
+                pool.intern_str("inner"),
+                bool_ty,
+                ParamMode::Borrow,
+                Span::EMPTY,
+            ),
+        ];
+        let mut builder = TirBuilder::new(main, params, pool.void(), Span::EMPTY);
+        let local =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, true);
+        let initial = builder.str_const(pool.intern_str("initial"), str_ty, Span::EMPTY);
+        let decl = builder.var_decl(local, true, str_ty, initial, Span::EMPTY);
+        let replacement_value =
+            builder.str_const(pool.intern_str("replacement"), str_ty, Span::EMPTY);
+        let assign = builder.assign(local, str_ty, replacement_value, Span::EMPTY);
+        let replacement = builder.assign(local, str_ty, TirRef::param(0), Span::EMPTY);
+        let inner_condition = builder.var(BindingId::from_index(2), bool_ty, Span::EMPTY);
+        let inner_if = builder.if_stmt(
+            inner_condition,
+            &[assign],
+            &[],
+            None,
+            pool.void(),
+            Span::EMPTY,
+        );
+        let marker = builder.str_const(pool.intern_str("marker"), str_ty, Span::EMPTY);
+        let marker_stmt = builder.unary(TirTag::ExprStmt, pool.void(), marker, Span::EMPTY);
+        let outer_condition = builder.var(BindingId::from_index(1), bool_ty, Span::EMPTY);
+        let outer_if = builder.if_stmt(
+            outer_condition,
+            &[inner_if, marker_stmt],
+            &[],
+            None,
+            pool.void(),
+            Span::EMPTY,
+        );
+        let tir = builder.finish(&[decl, outer_if]);
+        let flow = Flow::build(&tir, &pool);
+        let transformed = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(assign),
+                flow.values().inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect("nested direct parameter move must publish");
+        let param_home = transformed
+            .places
+            .iter()
+            .position(|place| matches!(place, crate::flow::Place::Param { index: 0, .. }))
+            .map(|index| PlaceId(index as u32))
+            .expect("parameter home");
+        let mut cleanup = checked_cleanup_for(&transformed, &pool);
+        cleanup.transfers.push(crate::ownership::StorageTransfer {
+            source: param_home,
+            target: ValueId::param(0),
+            site: ValueId::from_tir(assign),
+        });
+        cleanup.drops.push(DropOp {
+            position: DropPosition::AfterStep {
+                inst: ValueId::from_tir(outer_if),
+            },
+            target: ValueId::param(0),
+            binding: None,
+            span: Span::EMPTY,
+        });
+        cleanup.seal();
+
+        let error = CleanupPlan::resolve(&transformed, &cleanup, &pool)
+            .err()
+            .expect("mixed parameter storage at the later join must be rejected");
+        assert!(error.contains("noncanonical cleanup choices"), "{error}");
     }
 
     #[test]

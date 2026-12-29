@@ -71,6 +71,16 @@ mod tests {
     }
 
     #[test]
+    fn attaching_validation_requires_a_fresh_publication_seal() {
+        let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
+        sidecar.seal();
+        sidecar.validation = Some(crate::ownership::ValidationSummary::default());
+        assert!(sidecar.require_unchanged().is_err());
+        sidecar.seal();
+        assert!(sidecar.require_unchanged().is_ok());
+    }
+
+    #[test]
     fn source_identity_changes_cleanup_representation_stamp() {
         let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
         sidecar.drops.push(DropOp {
