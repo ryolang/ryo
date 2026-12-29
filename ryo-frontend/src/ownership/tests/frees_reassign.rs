@@ -825,6 +825,64 @@ fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
 }
 
 #[test]
+fn moved_alias_and_replacement_keep_distinct_cleanup_homes() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn main():\n\tmut a = make(0)\n\tb = a\n\ta = make(1)\n\tprint(b)\n\tprint(a)\n";
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "the moved alias and replacement must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[1];
+    let flow = &flows[1];
+    let mut declaration = |name| {
+        let name = pool.intern_str(name);
+        (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find(|&r| {
+                tir.inst(r).tag == TirTag::VarDecl
+                    && tir.binding_name(tir.var_decl_view(r).id) == name
+            })
+            .expect("local declaration")
+    };
+    let a_declaration = declaration("a");
+    let b_declaration = declaration("b");
+    let a_home = flow
+        .local_of_decl(ValueId::from_tir(a_declaration))
+        .expect("a home");
+    let b_home = flow
+        .local_of_decl(ValueId::from_tir(b_declaration))
+        .expect("b home");
+    let cleanup = sidecar.function(tir.decl).expect("main cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "both allocations need exactly-once cleanup: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("alias cleanup plan");
+    for (home, name) in [(a_home, "a"), (b_home, "b")] {
+        let releases: Vec<_> = plan
+            .releases
+            .iter()
+            .filter(|release| {
+                release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+            })
+            .collect();
+        assert_eq!(
+            releases.len(),
+            1,
+            "{name} must release its own allocation exactly once: {:?}",
+            plan.releases
+        );
+    }
+}
+
+#[test]
 fn short_circuit_conditional_move_plans_only_live_edges() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");

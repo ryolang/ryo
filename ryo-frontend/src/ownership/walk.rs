@@ -1248,8 +1248,8 @@ impl<'a> Walk<'a> {
 
     /// The owner an argument contributes to Rule-7 partition and aliasing
     /// checks. For a borrow-mode `ViewAsOwner` re-borrow, this is the
-    /// projection's root owner when one exists. A borrow-mode union coercion
-    /// uses its source operand's owner. Other arguments use their underlying owner.
+    /// projection's root owner when one exists. A union coercion uses its
+    /// source operand's owner for a move or a compatible borrow-only use.
     fn call_arg_owner(
         &self,
         own: &Ownership,
@@ -1264,10 +1264,7 @@ impl<'a> Walk<'a> {
         {
             projection_root(own, self.regions, self.flow, self.pool, arg)
                 .unwrap_or_else(|| own.underlying_owner(arg))
-        } else if mode == ParamMode::Borrow
-            && !arg.is_param()
-            && self.regions.inst(arg).tag == TirTag::ErrorUnionCoerce
-        {
+        } else if !arg.is_param() && self.regions.inst(arg).tag == TirTag::ErrorUnionCoerce {
             let TirData::UnOp(operand) = self.regions.inst(arg).data else {
                 unreachable!("ErrorUnionCoerce must carry an operand")
             };
@@ -1277,7 +1274,7 @@ impl<'a> Walk<'a> {
                     index: index as u32,
                 },
             };
-            if self.borrow_only_union_coercion(arg, operand, &site) {
+            if mode == ParamMode::Move || self.borrow_only_union_coercion(arg, operand, &site) {
                 own.underlying_owner(operand)
             } else {
                 own.underlying_owner(arg)

@@ -114,6 +114,52 @@ fn call_signatures_allow_same_typed_replacements() {
 }
 
 #[test]
+fn mutating_and_borrow_call_replacements_reject_callee_changes() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let text = b.str_const(pool.intern_str("text"), str_ty, Span::EMPTY);
+    let local = crate::tir::test_bindings::declare(&mut b, pool.intern_str("local"), str_ty, true);
+    let declaration = b.var_decl(local, true, str_ty, text, Span::EMPTY);
+    let push_arg = b.var(local, str_ty, Span::EMPTY);
+    let suffix = b.str_const(pool.intern_str("suffix"), str_ty, Span::EMPTY);
+    let push = b.call(
+        DeclId::NONE,
+        pool.intern_str("str_push"),
+        &[push_arg, suffix],
+        &[ParamMode::Borrow, ParamMode::Borrow],
+        str_ty,
+        Span::EMPTY,
+    );
+    let push_stmt = b.unary(TirTag::ExprStmt, pool.void(), push, Span::EMPTY);
+    let print_arg = b.var(local, str_ty, Span::EMPTY);
+    let print = b.call(
+        DeclId::NONE,
+        pool.intern_str("print"),
+        &[print_arg],
+        &[ParamMode::Borrow],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let print_stmt = b.unary(TirTag::ExprStmt, pool.void(), print, Span::EMPTY);
+    let tir = b.finish(&[declaration, push_stmt, print_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    for (target, replacement) in [(push, print), (print, push)] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("mutating and ordinary callees cannot exchange mutation behavior");
+        assert!(error.contains("signature"), "{error}");
+    }
+}
+
+#[test]
 fn inout_call_replacement_rebuilds_mutation_storage() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");

@@ -242,3 +242,58 @@ fn outer() -> (A | B)!str:
         sidecar.drops
     );
 }
+
+#[test]
+fn wildcard_arm_without_tokens_releases_scrutinee_payload_once() {
+    let src = "enum Choice:\n\tA(str)\n\tB(str)\n\nfn main():\n\tvalue = Choice.B(\"wildcard heap payload that needs cleanup\" + \"!\")\n\tmatch value:\n\t\tA(payload):\n\t\t\tprint(payload)\n\t\t_:\n\t\t\tprint(\"wildcard\")\n";
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "the wildcard arm must be ownership-clean: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let value_name = pool.intern_str("value");
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| {
+            tir.inst(r).tag == TirTag::VarDecl
+                && tir.binding_name(tir.var_decl_view(r).id) == value_name
+        })
+        .expect("scrutinee declaration");
+    let home = flow
+        .local_of_decl(ValueId::from_tir(declaration))
+        .expect("scrutinee home");
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("match");
+    let wildcard = match_arm_blocks(flow, match_inst)[1];
+    let cleanup = sidecar.function(tir.decl).expect("match cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the wildcard payload must be released exactly once: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("wildcard cleanup plan");
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| {
+            release.point.block == wildcard
+                && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        })
+        .collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "the non-consuming wildcard arm must release the scrutinee home exactly once: {:?}",
+        plan.releases
+    );
+}

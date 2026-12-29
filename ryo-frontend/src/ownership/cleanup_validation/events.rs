@@ -22,6 +22,8 @@ pub(crate) struct Event {
     pub(crate) kind: EventKind,
     pub(crate) pos: DropPosition,
     pub(crate) exact: bool,
+    /// The single generation released here, when seat analysis proves it.
+    pub(crate) generation: Option<ValueId>,
     /// Sub-identity for FIELD-targeted releases: two events naming
     /// different fields of one aggregate (or a field and the whole)
     /// free DIFFERENT buffers — never a double-free pair. `None` = the
@@ -207,6 +209,7 @@ impl EventCollector<'_> {
     ) {
         let regions = self.regions;
         let fire_points = self.fire_points;
+        let analysis = ryo_core::flow::SeatAnalysis::analyze(self.flow, sidecar).ok();
         for release in &storage.releases {
             let fp = &sidecar.drops[release.drop];
             let actual = match release.storage {
@@ -234,6 +237,13 @@ impl EventCollector<'_> {
                     },
                     pos: release.position,
                     exact,
+                    generation: analysis.as_ref().and_then(|analysis| {
+                        let generations = analysis
+                            .release_generations_at(release.point, place, fp)
+                            .ok()?;
+                        (generations.len() == 1)
+                            .then(|| generations.iter().next().copied().expect("one generation"))
+                    }),
                     field: field_key(regions, fp.target),
                 },
             );
@@ -265,6 +275,7 @@ impl EventCollector<'_> {
                         kind: EventKind::Displace,
                         pos: DropPosition::BeforeStep { inst },
                         exact,
+                        generation: None,
                         field: field_key(regions, target),
                     },
                 );
@@ -285,6 +296,7 @@ impl EventCollector<'_> {
                         kind: EventKind::Displace,
                         pos: DropPosition::BeforeStep { inst },
                         exact,
+                        generation: None,
                         field: field_key(regions, target),
                     },
                 );
@@ -317,6 +329,7 @@ impl EventCollector<'_> {
                         kind: EventKind::Consume,
                         pos: DropPosition::BeforeStep { inst },
                         exact,
+                        generation: None,
                         field: None,
                     },
                 );
@@ -411,6 +424,7 @@ impl EventCollector<'_> {
                         kind,
                         pos: DropPosition::AfterStep { inst: site },
                         exact,
+                        generation: None,
                         field: None,
                     },
                 );
@@ -484,6 +498,7 @@ impl EventCollector<'_> {
                         kind: EventKind::TransferArm,
                         pos: DropPosition::AfterStep { inst: match_inst },
                         exact,
+                        generation: None,
                         field: None,
                     },
                 );
@@ -512,6 +527,7 @@ impl EventCollector<'_> {
                         kind: EventKind::TransferArm,
                         pos: DropPosition::BlockStart { block: *join },
                         exact: true,
+                        generation: None,
                         field: Some(match_inst),
                     },
                 );
@@ -550,6 +566,7 @@ impl EventCollector<'_> {
                         kind: EventKind::TransferInoutWriteback,
                         pos: DropPosition::PreTerminator { block: b },
                         exact: true,
+                        generation: None,
                         field: None,
                     },
                 );
@@ -577,6 +594,7 @@ impl EventCollector<'_> {
                         kind: EventKind::PromoRelease,
                         pos: pf.position,
                         exact,
+                        generation: None,
                         field: None,
                     },
                 );

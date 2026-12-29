@@ -1165,6 +1165,15 @@ fn is_path_double_destruction_candidate(flow: &Flow, first: &Event, second: &Eve
     if first.field != second.field {
         return false;
     }
+    // Seat analysis can prove that two releases name different generations.
+    if first.is_release()
+        && second.is_release()
+        && let Some(first_generation) = first.generation
+        && let Some(second_generation) = second.generation
+        && first_generation != second_generation
+    {
+        return false;
+    }
     // Promotion releases are flag-guarded and flag-clearing.
     if first.kind == EventKind::PromoRelease
         && second.kind == EventKind::PromoRelease

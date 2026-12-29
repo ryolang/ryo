@@ -17,6 +17,7 @@ enum Seat {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SeatState {
     current: BTreeMap<PlaceId, BTreeSet<ValueId>>,
+    read_generations: BTreeMap<ValueId, BTreeSet<ValueId>>,
     uninitialized: BTreeSet<PlaceId>,
     seats: BTreeMap<ValueId, BTreeSet<Seat>>,
 }
@@ -176,7 +177,7 @@ impl SeatAnalysis {
             .ok_or_else(|| format!("invalid cleanup firing point {point:?}"))
     }
 
-    pub(super) fn storage_options_at(
+    pub fn storage_options_at(
         &self,
         point: FirePoint,
         drop: &DropOp,
@@ -450,6 +451,14 @@ fn process_step(
     if !relevance.steps.contains(&inst) {
         return Ok(());
     }
+    if let Some(read) = flow.step_of(inst).and_then(|step| step.facts.read) {
+        let generations = state.current.get(&read).cloned().unwrap_or_default();
+        state
+            .read_generations
+            .entry(inst)
+            .or_default()
+            .extend(generations);
+    }
     if flow.temp_of(inst).is_some() {
         state
             .seats
@@ -552,7 +561,7 @@ fn process_terminator(
     state: &mut SeatState,
 ) -> Result<(), String> {
     let payload = match flow.term(block) {
-        Terminator::Return { value } => Some(*value),
+        Terminator::Return { .. } => flow.term_payload(block),
         Terminator::ReturnVoid => flow.term_payload(block),
         Terminator::Call { call, .. } => Some(*call),
         _ => None,
@@ -602,6 +611,14 @@ fn edge_state(
         if let Some(arm) = arm {
             let view = flow.values().match_view(match_inst);
             let arm_view = view.arms().nth(arm).expect("Flow arm matches TIR payload");
+            let has_move_tokens = flow.token_places(match_inst).iter().any(|token| {
+                let Place::Token { binding, .. } = flow.place(*token) else {
+                    return false;
+                };
+                arm_view
+                    .bindings()
+                    .any(|candidate| candidate.id == *binding)
+            });
             let tokens: Vec<_> = flow
                 .token_places(match_inst)
                 .iter()
@@ -624,10 +641,7 @@ fn edge_state(
                 state.uninitialized.remove(token);
                 seat_new_home(&mut state, value, *token);
             }
-            if (!tokens.is_empty() || relevance.values.contains(&scrutinee))
-                && !flow.token_places(match_inst).is_empty()
-                && !flow.values().is_direct_catch_match(match_inst)
-            {
+            if has_move_tokens && !flow.values().is_direct_catch_match(match_inst) {
                 retire_value(flow, &mut state, scrutinee);
             }
         }
@@ -697,8 +711,15 @@ fn value_generations(flow: &Flow, state: &SeatState, value: ValueId) -> BTreeSet
     if flow.values().inst(value).tag == TirTag::FieldAccess {
         return BTreeSet::from([value]);
     }
-    if let Some(read) = flow.step_of(value).and_then(|step| step.facts.read) {
-        return state.current.get(&read).cloned().unwrap_or_default();
+    if flow
+        .step_of(value)
+        .is_some_and(|step| step.facts.read.is_some())
+    {
+        return state
+            .read_generations
+            .get(&value)
+            .cloned()
+            .unwrap_or_default();
     }
     BTreeSet::from([value])
 }
@@ -822,6 +843,12 @@ fn merge(mut left: SeatState, right: SeatState) -> SeatState {
             .entry(*place)
             .or_default()
             .extend(values.iter().copied());
+    }
+    for (value, generations) in &right.read_generations {
+        left.read_generations
+            .entry(*value)
+            .or_default()
+            .extend(generations.iter().copied());
     }
     for (generation, seats) in &right.seats {
         left.seats

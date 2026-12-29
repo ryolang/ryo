@@ -808,6 +808,29 @@ pub(crate) fn suppress_redundant_exit_frees(
     );
 }
 
+fn exact_target_has_other_home(
+    analysis: &SeatAnalysis,
+    fire_points: &FirePoints,
+    drop: &DropOp,
+    home: ryo_core::flow::PlaceId,
+) -> bool {
+    let Some(point) = exact_single_point(fire_points.resolve(drop.position)) else {
+        return false;
+    };
+    let mut exact = *drop;
+    exact.binding = None;
+    analysis
+        .storage_options_at(point, &exact)
+        .is_ok_and(|options| {
+            options.into_iter().flatten().any(|storage| {
+                matches!(
+                    storage,
+                    ryo_core::flow::cleanup::ReleaseStorage::Binding(other) if other != home
+                )
+            })
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn canonicalize_current_home_releases(
     regions: &FlowRegions,
@@ -905,6 +928,8 @@ pub(crate) fn canonicalize_current_home_releases(
     let mut keys: Vec<_> = groups.keys().copied().collect();
     keys.sort_by_key(|&(binding, anchor)| (binding.raw(), anchor.raw()));
     let mut remove = HashSet::new();
+    let fire_points = FirePoints::new(flow);
+    let mut analysis = None;
     for (binding, anchor) in keys {
         let members = &groups[&(binding, anchor)];
         let Some(home) = home_of(binding) else {
@@ -921,7 +946,15 @@ pub(crate) fn canonicalize_current_home_releases(
         if returns_home {
             continue;
         }
+        if analysis.is_none() {
+            analysis = SeatAnalysis::analyze(flow, sidecar).ok();
+        }
         let keep = members[0];
+        if analysis.as_ref().is_some_and(|analysis| {
+            exact_target_has_other_home(analysis, &fire_points, &sidecar.drops[keep], home)
+        }) {
+            continue;
+        }
         sidecar.drops[keep].binding = Some(home);
         remove.extend(members.iter().skip(1).copied());
     }

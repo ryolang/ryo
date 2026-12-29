@@ -621,6 +621,22 @@ pub(crate) fn finalize_cleanup(
     optional_optimizations: bool,
     _sink: &mut DiagSink,
 ) -> Result<(), String> {
+    sidecar.transfers = own
+        .owner_hazards
+        .iter()
+        .filter_map(|&(owner, site, kind)| {
+            (kind == HazardKind::Move).then_some(ryo_core::ownership::StorageTransfer {
+                source: owner.0,
+                target: owner.value(ctx.flow),
+                site,
+            })
+        })
+        .collect();
+    sidecar
+        .transfers
+        .sort_by_key(|transfer| (transfer.site.raw(), transfer.source.0));
+    sidecar.transfers.dedup();
+
     // Release the original owner on arm exits that still hold it.
     convert_honored_reseat_drops(
         ctx.regions,
@@ -679,21 +695,6 @@ pub(crate) fn finalize_cleanup(
     if !optional_optimizations {
         sidecar.consumed_concat_lhs.fill(None);
     }
-    sidecar.transfers = own
-        .owner_hazards
-        .iter()
-        .filter_map(|&(owner, site, kind)| {
-            (kind == HazardKind::Move).then_some(ryo_core::ownership::StorageTransfer {
-                source: owner.0,
-                target: owner.value(ctx.flow),
-                site,
-            })
-        })
-        .collect();
-    sidecar
-        .transfers
-        .sort_by_key(|transfer| (transfer.site.raw(), transfer.source.0));
-    sidecar.transfers.dedup();
     schedule_unchanged_reseat_frees(
         ctx.regions,
         ctx.flow,

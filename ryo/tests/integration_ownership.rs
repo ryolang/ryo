@@ -1406,6 +1406,41 @@ fn reseat_fallthrough_skipped_read_arm_runs_clean() {
 }
 
 #[test]
+fn moved_alias_and_replacement_cleanup_jit() {
+    assert_ryo_output(
+        "moved_alias_replacement.ryo",
+        "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn main():\n\tmut a = make(0)\n\tb = a\n\ta = make(1)\n\tprint(b)\n\tprint(a)\n",
+        "0 heap payload that needs cleanup1 heap payload that needs cleanup",
+    );
+}
+
+#[test]
+fn moved_alias_and_replacement_cleanup_aot() {
+    let code = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn main():\n\tmut a = make(0)\n\tb = a\n\ta = make(1)\n\tprint(b)\n\tprint(a)\n";
+    let temp_dir = TempDir::new().expect("temp");
+    let test_file = create_test_file(temp_dir.path(), "moved_alias_replacement.ryo", code);
+    let build_output = run_ryo_build(&test_file, temp_dir.path());
+    assert!(
+        build_output.status.success(),
+        "ryo build failed: {}",
+        String::from_utf8_lossy(&build_output.stderr)
+    );
+    let binary = exe_path(temp_dir.path(), "moved_alias_replacement");
+    let output = std::process::Command::new(binary)
+        .output()
+        .expect("run moved-alias binary");
+    assert!(
+        output.status.success(),
+        "moved-alias binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "0 heap payload that needs cleanup1 heap payload that needs cleanup"
+    );
+}
+
+#[test]
 fn heap_return_from_loop_jit() {
     // R4-C: a HEAP (> inline cap) value returned from inside a loop
     // must reach the caller intact — the return transfer discharges

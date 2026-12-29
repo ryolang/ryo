@@ -1286,6 +1286,7 @@ impl<M: Module> Codegen<M> {
                     });
             if ctx.flow.step_block_of(rhs) == Some(from) || match_join == Some(from) {
                 let v = Self::eval_inst(builder, ctx, rhs)?;
+                Self::fire_at_terminator(builder, ctx, from)?;
                 let jb = Self::after_edge_target(builder, ctx, from, target)?;
                 builder.ins().jump(jb, &[BlockArg::Value(v)]);
                 Self::emit_after_edge(builder, ctx, from, target, jb, &[BlockArg::Value(v)])?;

@@ -1150,7 +1150,7 @@ fn unreachable_continuations_are_not_emitted() {
 fn coalescing_keeps_diverging_sibling_before_owned_match_join() {
     let src = "enum Opt:\n\tSome(str)\n\tNone\nfn returning(flag: bool) -> str:\n\tpad = \"0123456789012345678901234567890123456789\"\n\to = Opt.Some(pad + \"!\")\n\tresult = match flag:\n\t\ttrue: match o:\n\t\t\tSome(v): v\n\t\t\tNone: \"none\"\n\t\tfalse: return \"early\"\n\treturn result\nfn main():\n\tprint(returning(true))\n\tprint(returning(false))\n";
     let clif = clif_of(src);
-    assert_eq!(clif_block_count(&clif), 15, "{clif}");
+    assert_eq!(clif_block_count(&clif), 18, "{clif}");
     assert_jit_succeeds(src);
 }
 
@@ -1348,6 +1348,75 @@ fn after_edge_buckets_do_not_dedup_distinct_paths() {
         3,
         "the allocation and both edge releases must be emitted: {run}"
     );
+}
+
+#[test]
+fn bool_rhs_edge_fires_preterminator_and_forwards_value() {
+    let src = "fn run(choice: bool):\n\tfirst = \"first heap payload that needs cleanup\" + \"!\"\n\tsecond = \"second heap payload that needs cleanup\" + \"?\"\n\tif choice and choice:\n\t\t0\n\nfn main():\n\trun(true)\n";
+    let (tirs, flows, context, mut sidecar) = analyze(src);
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let declarations: Vec<_> = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .filter(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
+        .collect();
+    let [first, second] = declarations.as_slice() else {
+        panic!("expected two owned declarations: {declarations:?}")
+    };
+    let condition = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::BoolAnd)
+        .expect("short-circuit condition");
+    let rhs = match tir.inst(condition).data {
+        ryo_core::tir::TirData::BinOp { rhs, .. } => rhs,
+        _ => unreachable!("BoolAnd carries binary operands"),
+    };
+    let from = flow.step_block_of(rhs).expect("rhs block");
+    let to = flow.step_block_of(condition).expect("boolean join");
+    assert!(matches!(
+        flow.term(from),
+        ryo_core::flow::Terminator::Goto { .. }
+    ));
+    let cleanup = sidecar.function_mut(tir.decl).expect("run cleanup");
+    cleanup.drops.clear();
+    for (declaration, position) in [
+        (
+            *first,
+            ryo_core::flow::DropPosition::PreTerminator { block: from },
+        ),
+        (
+            *second,
+            ryo_core::flow::DropPosition::AfterEdge { from, to },
+        ),
+    ] {
+        let home = flow
+            .local_of_decl(ryo_core::flow::ValueId::from_tir(declaration))
+            .expect("owned home");
+        cleanup.drops.push(ryo_core::flow::DropOp {
+            position,
+            target: ryo_core::flow::ValueId::from_tir(declaration),
+            binding: Some(home),
+            span: ryo_core::span::Span::EMPTY,
+        });
+    }
+    cleanup.seal();
+
+    let mut codegen = Codegen::new_jit().expect("JIT");
+    let clif = codegen
+        .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
+        .expect("rhs edge emission");
+    let run = clif_function(&clif, "function u0:0(i8)");
+    assert_eq!(
+        run.matches("call fn").count(),
+        4,
+        "two allocations and two distinct edge releases must be emitted: {run}"
+    );
+    let mut codegen = Codegen::new_jit().expect("JIT");
+    let (main, _) = codegen
+        .compile(&tirs, &flows, pool, &sidecar, false)
+        .expect("rhs edge execution emission");
+    assert_eq!(codegen.execute(main, &[]).expect("execution"), 0);
 }
 
 #[test]

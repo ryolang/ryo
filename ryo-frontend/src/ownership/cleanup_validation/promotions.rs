@@ -35,6 +35,7 @@ pub(crate) fn validate_promo(ctx: &Ctx<'_>, summary: &mut ValidationSummary) {
                 kind: EventKind::PromoRelease,
                 pos: pf.position,
                 exact,
+                generation: None,
                 field: None,
             });
         }

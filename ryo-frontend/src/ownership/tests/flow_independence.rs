@@ -885,6 +885,15 @@ fn same_call_duplicate_union_coercion_move_consumes_source() {
     let mut sink = DiagSink::new();
     let mut sidecar = check_flow(&flow, pool, &mut sink);
     let diags = sink.into_diags();
+    let conflicts: Vec<_> = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::MoveWhileBorrowedInCall)
+        .collect();
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "the shared coercion must report its borrow/move conflict: {diags:?}"
+    );
     let sidecar = take_function_sidecar(&mut sidecar, tirs[main].decl);
     assert!(
         sidecar
@@ -993,6 +1002,190 @@ fn direct_copy_parameter_inout_borrow_alias_reports_parameter_name() {
     assert_eq!(
         aliases[0].message,
         "cannot borrow `p` as immutable while it is mutably borrowed in the same call"
+    );
+}
+
+#[test]
+fn owned_local_return_retires_source_home_for_seat_analysis() {
+    let src = "fn pass() -> str:\n\ts = \"returned heap payload that needs cleanup\" + \"!\"\n\treturn s\n\nfn main():\n\tprint(pass())\n";
+    let (diags, sidecar, tirs, flows, _context) = check_src_full_with_flows(src);
+    assert!(diags.is_empty(), "return must compile clean: {diags:?}");
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::VarDecl)
+        .expect("returned local declaration");
+    let return_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Return)
+        .expect("return instruction");
+    let home = flow
+        .local_of_decl(ValueId::from_tir(declaration))
+        .expect("returned local home");
+    let cleanup = sidecar.function(tir.decl).expect("return cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the cleanup validator must agree that the return transfers ownership: {cleanup:?}"
+        );
+    }
+    let analysis =
+        ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("return seat analysis");
+    let return_block = flow
+        .term_block_of(ValueId::from_tir(return_inst))
+        .expect("return block");
+    let current = analysis
+        .current_generations_at(
+            ryo_core::flow::fire_points::FirePoint {
+                block: return_block,
+                ordinal: flow.block_steps(return_block).len() as u32,
+            },
+            home,
+        )
+        .expect("return state");
+    assert!(
+        current.is_empty(),
+        "the return must retire the source home instead of leaving a live cleanup obligation: {current:?}"
+    );
+}
+
+#[test]
+fn read_value_keeps_generation_from_read_step_after_replacement() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let print = pool.intern_str("print");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let a = test_declare(&mut builder, pool.intern_str("a"), str_ty, true);
+    let b = test_declare(&mut builder, pool.intern_str("b"), str_ty, false);
+    let original_left = builder.str_const(pool.intern_str("original heap payload"), str_ty, span);
+    let original_right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let original = builder.binary(
+        TirTag::StrConcat,
+        str_ty,
+        original_left,
+        original_right,
+        span,
+    );
+    let a_declaration = builder.var_decl(a, true, str_ty, original, span);
+    let read = builder.var(a, str_ty, span);
+    let read_stmt = builder.unary(TirTag::ExprStmt, void, read, span);
+    let replacement_left =
+        builder.str_const(pool.intern_str("replacement heap payload"), str_ty, span);
+    let replacement_right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let replacement = builder.binary(
+        TirTag::StrConcat,
+        str_ty,
+        replacement_left,
+        replacement_right,
+        span,
+    );
+    let assign = builder.assign(a, str_ty, replacement, span);
+    let duplicate_read = builder.var(a, str_ty, span);
+    let b_declaration = builder.var_decl(b, false, str_ty, duplicate_read, span);
+    let replacement_b_declaration = builder.var_decl(b, false, str_ty, read, span);
+    let b_read = builder.var(b, str_ty, span);
+    let print_b = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        print,
+        &[b_read],
+        &all_borrow(&[b_read]),
+        void,
+        span,
+    );
+    let a_read = builder.var(a, str_ty, span);
+    let print_a = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        print,
+        &[a_read],
+        &all_borrow(&[a_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[
+        a_declaration,
+        read_stmt,
+        assign,
+        b_declaration,
+        print_b,
+        print_a,
+    ]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(b_declaration),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_b_declaration))
+                .data,
+        )
+        .finish(&pool)
+        .expect("shared read value must publish");
+    flow.require_available(&pool)
+        .expect("the read value remains available after replacement");
+    let b_home = flow.resolve(b).expect("b home");
+    let a_home = flow.resolve(a).expect("a home");
+    let mut cleanup = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
+    cleanup.free_on_reassign[assign.index()] = Some(ValueId::from_tir(original));
+    cleanup.drops.extend([
+        DropOp {
+            position: DropPosition::AfterStep {
+                inst: ValueId::from_tir(print_b),
+            },
+            target: ValueId::from_tir(original),
+            binding: Some(b_home),
+            span,
+        },
+        DropOp {
+            position: DropPosition::AfterStep {
+                inst: ValueId::from_tir(print_a),
+            },
+            target: ValueId::from_tir(replacement),
+            binding: Some(a_home),
+            span,
+        },
+    ]);
+    cleanup
+        .transfers
+        .push(ryo_core::ownership::StorageTransfer {
+            source: flow.temp_of(original).expect("original producer place"),
+            target: ValueId::from_tir(original),
+            site: ValueId::from_tir(b_declaration),
+        });
+    cleanup.seal();
+    let analysis =
+        ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("read-history seat analysis");
+    let b_block = flow
+        .step_block_of(ValueId::from_tir(b_declaration))
+        .expect("b declaration block");
+    let b_ordinal = flow
+        .block_steps(b_block)
+        .iter()
+        .position(|step| step.inst == ValueId::from_tir(b_declaration))
+        .expect("b declaration step") as u32
+        + 1;
+    let point = ryo_core::flow::fire_points::FirePoint {
+        block: b_block,
+        ordinal: b_ordinal,
+    };
+    let b_generations = analysis
+        .current_generations_at(point, b_home)
+        .expect("b generations");
+    let a_generations = analysis
+        .current_generations_at(point, a_home)
+        .expect("a generations");
+    assert!(
+        b_generations.contains(&ValueId::from_tir(original))
+            && !b_generations.contains(&ValueId::from_tir(replacement)),
+        "b must retain the generation produced before the read: {b_generations:?}"
+    );
+    assert!(
+        a_generations.contains(&ValueId::from_tir(replacement)),
+        "a must own only its replacement at this point: {a_generations:?}"
     );
 }
 
