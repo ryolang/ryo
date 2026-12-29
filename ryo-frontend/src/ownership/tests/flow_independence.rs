@@ -1686,3 +1686,78 @@ fn aggregate_field_arm_retires_root_generation_at_join() {
         "the root release must belong to the non-consuming arm, not the joined result"
     );
 }
+
+#[test]
+fn disjoint_aggregate_parameter_matches_keep_their_own_transfer_arms() {
+    let src = "struct Person:\n\tname: str\n\nfn single(move person: Person) -> str:\n\treturn match true:\n\t\ttrue: person.name\n\t\tfalse: \"single fallback\"\n\nfn disjoint(move person: Person, choice: bool) -> str:\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"then fallback\"\n\treturn match false:\n\t\ttrue: \"else fallback\"\n\t\tfalse: person.name\n\nfn local(choice: bool) -> str:\n\tperson = Person{name=\"local heap payload\" + \"!\"}\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"local then fallback\"\n\treturn match false:\n\t\ttrue: \"local else fallback\"\n\t\tfalse: person.name\n\nfn main():\n\tprint(single(Person{name=\"single heap payload\" + \"!\"}) + \"\\n\")\n\tprint(disjoint(Person{name=\"then heap payload\" + \"!\"}, true) + \"\\n\")\n\tprint(disjoint(Person{name=\"else heap payload\" + \"!\"}, false) + \"\\n\")\n\tprint(local(true) + \"\\n\")\n\tprint(local(false) + \"\\n\")\n";
+    let (diags, sidecar, tirs, _flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "disjoint aggregate matches must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    for (name, matches) in [("single", 1), ("disjoint", 2), ("local", 2)] {
+        let index = tirs
+            .iter()
+            .position(|tir| pool.str(tir.name) == name)
+            .expect("control body");
+        let cleanup = sidecar.function(tirs[index].decl).expect("control cleanup");
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                cleanup.validation_outcome(),
+                ryo_core::ownership::ValidationOutcome::Complete,
+                "{name} must preserve complete cleanup on both paths: {cleanup:?}"
+            );
+        }
+        let actual_matches = (1..tirs[index].instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .filter(|&r| tirs[index].inst(r).tag == TirTag::Match)
+            .count();
+        assert_eq!(actual_matches, matches, "{name} fixture match count");
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        use super::super::cleanup_validation as cv;
+        let index = tirs
+            .iter()
+            .position(|tir| pool.str(tir.name) == "disjoint")
+            .expect("disjoint body");
+        let tir = &tirs[index];
+        let flow = &_flows[index];
+        let cleanup = sidecar.function(tir.decl).expect("disjoint cleanup");
+        let own = super::super::cleanup_validation::take_test_ownership(tir.name)
+            .expect("captured disjoint ownership");
+        let regions = FlowRegions::new(flow);
+        let places = cv::TargetPlaces::build(&regions, flow, pool);
+        let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
+        let events = cv::collect_events(&regions, &places, flow, &fire_points, cleanup, &own, pool);
+        let param_home = flow.resolve(tir.params[0].id).expect("parameter home");
+        let param_events = &events[&param_home];
+        for match_inst in (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .filter(|&r| tir.inst(r).tag == TirTag::Match)
+        {
+            let mut values = std::collections::HashSet::new();
+            regions.collect(match_inst.into(), &mut values);
+            let field = values
+                .into_iter()
+                .find(|&value| flow.values().inst(value).tag == TirTag::FieldAccess)
+                .expect("aggregate arm field read");
+            let arm_block = flow.step_block_of(field).expect("moving arm block");
+            assert!(
+                param_events.iter().any(|event| {
+                    event.kind == cv::EventKind::TransferArm
+                        && event.pos
+                            == DropPosition::AfterStep {
+                                inst: match_inst.into(),
+                            }
+                        && event.point.block == arm_block
+                }),
+                "match {match_inst:?} must transfer in its own arm {arm_block:?}: {param_events:?}"
+            );
+        }
+    }
+}

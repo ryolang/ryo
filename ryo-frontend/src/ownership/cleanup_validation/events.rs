@@ -386,11 +386,17 @@ impl EventCollector<'_> {
                     // synthetic per-match events below keep the switch and
                     // join discharges explicit).
                     let producer = if transfer.target.is_param() {
-                        flow.join_args.iter().find_map(|argument| {
-                            flow.step_of(argument.value)
-                                .is_some_and(|step| step.facts.read == Some(transfer.source))
-                                .then_some(argument.value)
-                        })
+                        flow.joins
+                            .iter()
+                            .filter(|join| join.result == site)
+                            .flat_map(|join| {
+                                &flow.join_args[join.args.start as usize..join.args.end as usize]
+                            })
+                            .find_map(|argument| {
+                                flow.step_of(argument.value)
+                                    .is_some_and(|step| step.facts.read == Some(transfer.source))
+                                    .then_some(argument.value)
+                            })
                     } else {
                         Some(transfer.target)
                     };

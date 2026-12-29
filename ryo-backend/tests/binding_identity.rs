@@ -29,6 +29,8 @@ fn main():
 const SHORT_CIRCUIT_LOCAL_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool) -> bool:\n\towned = \"and local heap payload that needs cleanup\" + \"!\"\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool) -> bool:\n\towned = \"or local heap payload that needs cleanup\" + \"!\"\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false) == false, \"and retained\")\n\tassert(run_and(true), \"and transferred\")\n\tassert(run_or(true), \"or retained\")\n\tassert(run_or(false), \"or transferred\")\n";
 const SHORT_CIRCUIT_PARAMETER_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool, move owned: str) -> bool:\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool, move owned: str) -> bool:\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false, \"and retained heap payload\" + \"!\") == false, \"and retained\")\n\tassert(run_and(true, \"and transferred heap payload\" + \"!\"), \"and transferred\")\n\tassert(run_or(true, \"or retained heap payload\" + \"!\"), \"or retained\")\n\tassert(run_or(false, \"or transferred heap payload\" + \"!\"), \"or transferred\")\n";
 
+const DISJOINT_AGGREGATE_PARAMETER_MATCHES: &str = "struct Person:\n\tname: str\n\nfn single(move person: Person) -> str:\n\treturn match true:\n\t\ttrue: person.name\n\t\tfalse: \"single fallback\"\n\nfn disjoint(move person: Person, choice: bool) -> str:\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"then fallback\"\n\treturn match false:\n\t\ttrue: \"else fallback\"\n\t\tfalse: person.name\n\nfn local(choice: bool) -> str:\n\tperson = Person{name=\"local heap payload\" + \"!\"}\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"local then fallback\"\n\treturn match false:\n\t\ttrue: \"local else fallback\"\n\t\tfalse: person.name\n\nfn main():\n\tprint(single(Person{name=\"single heap payload\" + \"!\"}) + \"\\n\")\n\tprint(disjoint(Person{name=\"then heap payload\" + \"!\"}, true) + \"\\n\")\n\tprint(disjoint(Person{name=\"else heap payload\" + \"!\"}, false) + \"\\n\")\n\tprint(local(true) + \"\\n\")\n\tprint(local(false) + \"\\n\")\n";
+
 const NOMINAL_IDENTITY_SMOKE: &str = r#"struct Point:
 	value: int
 enum Choice:
@@ -532,6 +534,7 @@ fn run_binding_execution_child(case: usize) -> bool {
         7 => ERROR_FAMILY_WIDENING_SMOKE,
         8 => SHORT_CIRCUIT_LOCAL_CLEANUP,
         9 => SHORT_CIRCUIT_PARAMETER_CLEANUP,
+        10 => DISJOINT_AGGREGATE_PARAMETER_MATCHES,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -764,5 +767,17 @@ fn short_circuit_parameter_rhs_moves_execute_in_jit_and_aot() {
         "short_circuit_parameter_rhs_moves_execute_in_jit_and_aot",
         9,
         "",
+    );
+}
+
+#[test]
+fn disjoint_aggregate_parameter_matches_execute_in_jit_and_aot() {
+    if run_binding_execution_child(10) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "disjoint_aggregate_parameter_matches_execute_in_jit_and_aot",
+        10,
+        "single heap payload!\nthen heap payload!\nelse heap payload!\nlocal heap payload!\nlocal heap payload!\n",
     );
 }
