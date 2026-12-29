@@ -1115,3 +1115,174 @@ fn anonymous_arm_local_producer_stays_in_arm() {
         "an arm-local producer must not move to the join"
     );
 }
+
+#[test]
+fn outer_arm_producer_releases_at_inner_match_join() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let borrow = pool.intern_str("borrow");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let outer_scrutinee = builder.bool_const(true, bool_ty, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let shared = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[producer],
+        &all_borrow(&[producer]),
+        void,
+        span,
+    );
+    let inner_scrutinee = builder.bool_const(true, bool_ty, span);
+    let first_placeholder = builder.str_const(pool.intern_str("first placeholder"), str_ty, span);
+    let first_other = builder.str_const(pool.intern_str("first other"), str_ty, span);
+    let first = builder.binary(
+        TirTag::StrCmpEq,
+        bool_ty,
+        first_placeholder,
+        first_other,
+        span,
+    );
+    let second_placeholder = builder.str_const(pool.intern_str("second placeholder"), str_ty, span);
+    let second_other = builder.str_const(pool.intern_str("second other"), str_ty, span);
+    let second = builder.binary(
+        TirTag::StrCmpEq,
+        bool_ty,
+        second_placeholder,
+        second_other,
+        span,
+    );
+    let inner = builder.match_expr(
+        inner_scrutinee,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[first]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[second]),
+            },
+        ],
+        span,
+    );
+    let outer = builder.match_expr(
+        outer_scrutinee,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[shared, inner]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[]),
+            },
+        ],
+        span,
+    );
+    let tir = builder.finish(&[outer]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(first),
+            ryo_core::tir::TirData::BinOp {
+                lhs: ValueId::from_tir(producer),
+                rhs: ValueId::from_tir(first_other),
+            },
+        )
+        .replace_value(
+            ValueId::from_tir(second),
+            ryo_core::tir::TirData::BinOp {
+                lhs: ValueId::from_tir(producer),
+                rhs: ValueId::from_tir(second_other),
+            },
+        )
+        .finish(&pool)
+        .expect("outer-arm producer must publish");
+    flow.require_available(&pool)
+        .expect("the outer-arm producer dominates both inner arms");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("nested match cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "nested match cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, &pool)
+        .expect("nested match cleanup must resolve");
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == producer)
+        .collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "the inner completion must release the outer-arm producer once: {:?}",
+        plan.releases
+    );
+    assert_eq!(
+        releases[0].storage,
+        ryo_core::flow::cleanup::ReleaseStorage::Value(producer)
+    );
+    assert_eq!(
+        releases[0].position,
+        DropPosition::AfterStep {
+            inst: ValueId::from_tir(inner),
+        },
+        "the producer must use the inner match completion anchor"
+    );
+    let join = |match_inst| {
+        flow.terms.iter().find_map(|term| match *term {
+            ryo_core::flow::Terminator::Switch {
+                match_inst: candidate,
+                join,
+                ..
+            } if candidate == ValueId::from_tir(match_inst) => join,
+            _ => None,
+        })
+    };
+    let inner_join = join(inner).expect("inner match join");
+    let outer_join = join(outer).expect("outer match join");
+    assert_eq!(
+        releases[0].point,
+        ryo_core::flow::fire_points::FirePoint {
+            block: inner_join,
+            ordinal: 0,
+        },
+        "the release must fire at the inner join"
+    );
+    assert_ne!(
+        releases[0].point,
+        ryo_core::flow::fire_points::FirePoint {
+            block: outer_join,
+            ordinal: 0,
+        },
+        "the outer-arm producer must not release at the outer join"
+    );
+}

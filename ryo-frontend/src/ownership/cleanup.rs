@@ -316,9 +316,12 @@ pub(crate) fn schedule_anonymous_temp_frees(
             // created inside the conditional keeps the arm anchor: its
             // slot is uninitialized on the other paths, so a
             // completion-anchored Free would release garbage.
-            let anchor = match outermost_branch_of(ctx.regions, anchor) {
-                Some(branch_stmt)
-                    if matches!(
+            let anchor = ctx
+                .regions
+                .ancestors(anchor)
+                .into_iter()
+                .find(|&branch_stmt| {
+                    matches!(
                         ctx.regions.inst(branch_stmt).tag,
                         TirTag::IfStmt | TirTag::Match
                     ) && declaration_dominates_anchor(
@@ -327,12 +330,9 @@ pub(crate) fn schedule_anonymous_temp_frees(
                         &ctx.dominators,
                         t,
                         branch_stmt,
-                    ) =>
-                {
-                    branch_stmt
-                }
-                _ => anchor,
-            };
+                    )
+                })
+                .unwrap_or(anchor);
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: anchor },
                 target: t,
