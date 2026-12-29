@@ -1539,3 +1539,328 @@ fn loop_match_return_and_sibling_replacement_cleanup_follow_iteration_order() {
         assert_eq!(count(replacement), replacement_returns, "{name}: {sc:?}");
     }
 }
+
+#[test]
+fn anonymous_producer_borrowed_in_each_match_arm_releases_per_path() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let borrow = pool.intern_str("borrow");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let shared = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[producer],
+        &all_borrow(&[producer]),
+        void,
+        span,
+    );
+    let scrutinee = builder.bool_const(true, bool_ty, span);
+    let first_placeholder = builder.str_const(pool.intern_str("first placeholder"), str_ty, span);
+    let first = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[first_placeholder],
+        &all_borrow(&[first_placeholder]),
+        void,
+        span,
+    );
+    let placeholder = builder.str_const(pool.intern_str("placeholder"), str_ty, span);
+    let second = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[placeholder],
+        &all_borrow(&[placeholder]),
+        void,
+        span,
+    );
+    let match_ = builder.match_expr(
+        scrutinee,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[first]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[second]),
+            },
+        ],
+        span,
+    );
+    let tir = builder.finish(&[shared, match_]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(first),
+            original.values().inst(ValueId::from_tir(shared)).data,
+        )
+        .replace_value(
+            ValueId::from_tir(second),
+            original.values().inst(ValueId::from_tir(shared)).data,
+        )
+        .finish(&pool)
+        .expect("shared match-arm producer must publish");
+    flow.require_available(&pool)
+        .expect("the shared producer dominates both match arms");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("match cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "each match arm must release the anonymous producer exactly once: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, &pool)
+        .expect("match-arm cleanup must resolve");
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == producer)
+        .collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "one match completion must cover each disjoint arm path: {:?}",
+        plan.releases
+    );
+    assert_eq!(
+        releases[0].storage,
+        ryo_core::flow::cleanup::ReleaseStorage::Value(producer),
+        "the anonymous producer must release exact temporary storage"
+    );
+    let join = flow
+        .terms
+        .iter()
+        .find_map(|term| match *term {
+            ryo_core::flow::Terminator::Switch { join, .. } => join,
+            _ => None,
+        })
+        .expect("falling-through match join");
+    assert_eq!(
+        releases[0].point,
+        ryo_core::flow::fire_points::FirePoint {
+            block: join,
+            ordinal: 0
+        },
+        "the producer must release at match completion: {releases:?}"
+    );
+    assert_eq!(
+        releases[0].position,
+        ryo_core::flow::DropPosition::AfterStep {
+            inst: ValueId::from_tir(match_),
+        },
+        "the release must use the match completion anchor"
+    );
+}
+
+#[test]
+fn anonymous_producer_linear_consumers_keep_latest_use_release() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let borrow = pool.intern_str("borrow");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let first = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[producer],
+        &all_borrow(&[producer]),
+        void,
+        span,
+    );
+    let placeholder = builder.str_const(pool.intern_str("placeholder"), str_ty, span);
+    let second = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[placeholder],
+        &all_borrow(&[placeholder]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[first, second]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(second),
+            original.values().inst(ValueId::from_tir(first)).data,
+        )
+        .finish(&pool)
+        .expect("shared linear producer must publish");
+    flow.require_available(&pool)
+        .expect("linear consumers must be availability-valid");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("linear cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "linear cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = cleanup
+        .drops
+        .iter()
+        .filter(|drop| drop.target == producer)
+        .collect();
+    assert_eq!(releases.len(), 1, "linear uses must share one release");
+    assert_eq!(
+        releases[0].position,
+        ryo_core::flow::DropPosition::AfterStep {
+            inst: ValueId::from_tir(second),
+        },
+        "the release must remain after the latest linear consumer"
+    );
+}
+
+#[test]
+fn anonymous_producer_match_join_and_diverging_arm_have_distinct_cleanup() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let borrow = pool.intern_str("borrow");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let shared = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[producer],
+        &all_borrow(&[producer]),
+        void,
+        span,
+    );
+    let scrutinee = builder.bool_const(true, bool_ty, span);
+    let placeholder = builder.str_const(pool.intern_str("placeholder"), str_ty, span);
+    let consumer = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        borrow,
+        &[placeholder],
+        &all_borrow(&[placeholder]),
+        void,
+        span,
+    );
+    let return_ = builder.return_void(void, span);
+    let match_ = builder.match_expr(
+        scrutinee,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[consumer]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[return_]),
+            },
+        ],
+        span,
+    );
+    let tir = builder.finish(&[shared, match_]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(consumer),
+            original.values().inst(ValueId::from_tir(shared)).data,
+        )
+        .finish(&pool)
+        .expect("shared diverging-match producer must publish");
+    flow.require_available(&pool)
+        .expect("the shared producer dominates both match arms");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("diverging match cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "join and diverging paths must each have exactly one release: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, &pool)
+        .expect("diverging match cleanup must resolve");
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == producer)
+        .collect();
+    assert_eq!(
+        releases.len(),
+        2,
+        "match completion and the diverging return each need one release: {:?}",
+        plan.releases
+    );
+    assert!(
+        releases.iter().all(|release| {
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Value(producer)
+        }),
+        "both paths must release exact temporary storage: {releases:?}"
+    );
+    let join = flow
+        .terms
+        .iter()
+        .find_map(|term| match *term {
+            ryo_core::flow::Terminator::Switch { join, .. } => join,
+            _ => None,
+        })
+        .expect("falling-through match join");
+    let return_point = match ryo_core::flow::fire_points::FirePoints::new(&flow).resolve(
+        ryo_core::flow::DropPosition::AfterStep {
+            inst: ValueId::from_tir(return_),
+        },
+    ) {
+        ryo_core::flow::fire_points::FireVerdict::Resolved(point) => point,
+        other => panic!("return must have one exact firing point: {other:?}"),
+    };
+    let mut actual_points: Vec<_> = releases.iter().map(|release| release.point).collect();
+    actual_points.sort();
+    let mut expected_points = [
+        ryo_core::flow::fire_points::FirePoint {
+            block: join,
+            ordinal: 0,
+        },
+        return_point,
+    ];
+    expected_points.sort();
+    assert_eq!(actual_points, expected_points);
+}

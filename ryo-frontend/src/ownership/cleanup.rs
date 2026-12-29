@@ -255,6 +255,15 @@ pub(crate) fn schedule_anonymous_temp_frees(
     // to the old sticky set across all cases.
     let named_inits: HashSet<ValueId> = collect_named_inits(ctx.regions, ctx.flow);
     let consumer_of = find_consumers(ctx.flow);
+    let has_completion = |branch_stmt| match ctx
+        .fire_points
+        .resolve(DropPosition::AfterStep { inst: branch_stmt })
+    {
+        ryo_core::flow::fire_points::FireVerdict::Resolved(_)
+        | ryo_core::flow::fire_points::FireVerdict::NonExact(_) => true,
+        ryo_core::flow::fire_points::FireVerdict::ResolvedPerArm(points) => !points.is_empty(),
+        ryo_core::flow::fire_points::FireVerdict::Unresolved => false,
+    };
     let mut sorted_temps: Vec<Owner> = own.temp_owners.iter().copied().collect();
     sorted_temps.sort_by_key(owner_sort_key);
     for temp in sorted_temps {
@@ -306,19 +315,21 @@ pub(crate) fn schedule_anonymous_temp_frees(
                 Some(if_stmt) if if_may_fall_through(ctx.regions, if_stmt) => if_stmt,
                 _ => anchor,
             };
-            // A P5-deferred anchor can land inside an if arm (a view of
-            // the temp used only there). When the producer dominates the
-            // if and the if falls through, re-anchor at the if: the
-            // merge fires the Free on every path, where the producer's
-            // slot is initialized. An arm anchor leaks on the not-taken
-            // paths (path coverage proves it). A producer created
-            // inside the conditional keeps the arm anchor: its slot is
-            // uninitialized on the other paths, so a merge-anchored
-            // Free would release garbage.
+            // A P5-deferred anchor can land inside a conditional arm (a
+            // view of the temp used only there). When the producer
+            // dominates the conditional, re-anchor at its completion:
+            // fallthrough paths release at the join and diverging paths
+            // use return-epilogue cleanup. An arm anchor would leak on
+            // the other paths (path coverage proves it). A producer
+            // created inside the conditional keeps the arm anchor: its
+            // slot is uninitialized on the other paths, so a
+            // completion-anchored Free would release garbage.
             let anchor = match outermost_branch_of(ctx.regions, anchor) {
                 Some(branch_stmt)
-                    if ctx.regions.inst(branch_stmt).tag == TirTag::IfStmt
-                        && if_may_fall_through(ctx.regions, branch_stmt)
+                    if matches!(
+                        ctx.regions.inst(branch_stmt).tag,
+                        TirTag::IfStmt | TirTag::Match
+                    ) && has_completion(branch_stmt)
                         && !ctx.regions.contains(branch_stmt, t)
                         && ctx.order.get(t.index()).copied().unwrap_or(0)
                             < ctx.order.get(branch_stmt.index()).copied().unwrap_or(0) =>
