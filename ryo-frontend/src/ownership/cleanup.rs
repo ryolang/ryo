@@ -4,10 +4,11 @@ use super::FlowRegions;
 use super::{
     DeadStoreAnalysis, Dominators, HazardKind, Owner, OwnerState, Ownership, PromoCandidate,
     UNTRACKED_PLACE, anchored_after, body_may_return, branch_may_not_return,
-    canonicalize_current_home_releases, convert_honored_reseat_drops, declared_before_stmt,
-    enclosing_if_main_cond, if_may_fall_through, inout_escape_owner, last_use_anchor,
-    outermost_branch_of, outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in,
-    schedule_return_epilogue_frees, schedule_unchanged_reseat_frees, suppress_redundant_exit_frees,
+    canonicalize_current_home_releases, convert_honored_reseat_drops, declaration_dominates_anchor,
+    declared_before_stmt, enclosing_if_main_cond, if_may_fall_through, inout_escape_owner,
+    last_use_anchor, outermost_branch_of, outermost_loop_of, owner_sort_key,
+    schedule_loop_exit_frees_in, schedule_return_epilogue_frees, schedule_unchanged_reseat_frees,
+    suppress_redundant_exit_frees,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
@@ -255,15 +256,6 @@ pub(crate) fn schedule_anonymous_temp_frees(
     // to the old sticky set across all cases.
     let named_inits: HashSet<ValueId> = collect_named_inits(ctx.regions, ctx.flow);
     let consumer_of = find_consumers(ctx.flow);
-    let has_completion = |branch_stmt| match ctx
-        .fire_points
-        .resolve(DropPosition::AfterStep { inst: branch_stmt })
-    {
-        ryo_core::flow::fire_points::FireVerdict::Resolved(_)
-        | ryo_core::flow::fire_points::FireVerdict::NonExact(_) => true,
-        ryo_core::flow::fire_points::FireVerdict::ResolvedPerArm(points) => !points.is_empty(),
-        ryo_core::flow::fire_points::FireVerdict::Unresolved => false,
-    };
     let mut sorted_temps: Vec<Owner> = own.temp_owners.iter().copied().collect();
     sorted_temps.sort_by_key(owner_sort_key);
     for temp in sorted_temps {
@@ -329,10 +321,13 @@ pub(crate) fn schedule_anonymous_temp_frees(
                     if matches!(
                         ctx.regions.inst(branch_stmt).tag,
                         TirTag::IfStmt | TirTag::Match
-                    ) && has_completion(branch_stmt)
-                        && !ctx.regions.contains(branch_stmt, t)
-                        && ctx.order.get(t.index()).copied().unwrap_or(0)
-                            < ctx.order.get(branch_stmt.index()).copied().unwrap_or(0) =>
+                    ) && declaration_dominates_anchor(
+                        ctx.flow,
+                        &ctx.fire_points,
+                        &ctx.dominators,
+                        t,
+                        branch_stmt,
+                    ) =>
                 {
                     branch_stmt
                 }

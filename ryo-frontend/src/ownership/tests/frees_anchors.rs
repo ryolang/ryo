@@ -866,3 +866,252 @@ fn compound_assign_rhs_method_call_counts_as_use() {
             .drops
     );
 }
+
+fn assert_anonymous_completion_release(
+    flow: &ryo_core::flow::Flow,
+    cleanup: &FunctionSidecar,
+    pool: &InternPool,
+    producer: ryo_core::tir::TirRef,
+    branch: ryo_core::tir::TirRef,
+) {
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "conditional cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("conditional cleanup must resolve");
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == producer)
+        .collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "one completion release must cover every path: {:?}",
+        plan.releases
+    );
+    assert_eq!(
+        releases[0].storage,
+        ryo_core::flow::cleanup::ReleaseStorage::Value(producer)
+    );
+    let expected =
+        match ryo_core::flow::fire_points::FirePoints::new(flow).resolve(DropPosition::AfterStep {
+            inst: ValueId::from_tir(branch),
+        }) {
+            ryo_core::flow::fire_points::FireVerdict::Resolved(point) => point,
+            ryo_core::flow::fire_points::FireVerdict::ResolvedPerArm(points)
+                if points.len() == 1 =>
+            {
+                points[0]
+            }
+            other => panic!("conditional completion must have one exact point: {other:?}"),
+        };
+    assert_eq!(releases[0].point, expected);
+}
+
+#[test]
+fn anonymous_match_scrutinee_releases_at_join() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let placeholder = builder.str_const(pool.intern_str("placeholder"), str_ty, span);
+    let other = builder.str_const(pool.intern_str("other"), str_ty, span);
+    let consumer = builder.binary(TirTag::StrCmpEq, bool_ty, placeholder, other, span);
+    let match_ = builder.match_expr(
+        producer,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Str(
+                    pool.intern_str("anonymous heap payload with storage"),
+                ),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[consumer]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Wildcard,
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[]),
+            },
+        ],
+        span,
+    );
+    let tir = builder.finish(&[match_]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(consumer),
+            ryo_core::tir::TirData::BinOp {
+                lhs: ValueId::from_tir(producer),
+                rhs: ValueId::from_tir(other),
+            },
+        )
+        .finish(&pool)
+        .expect("anonymous scrutinee borrow must publish");
+    flow.require_available(&pool)
+        .expect("the scrutinee dominates every arm");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("scrutinee cleanup");
+    assert_anonymous_completion_release(&flow, cleanup, &pool, producer, match_);
+    assert!(
+        cleanup.drops.iter().any(|drop| {
+            drop.target == producer
+                && drop.position
+                    == DropPosition::AfterStep {
+                        inst: ValueId::from_tir(match_),
+                    }
+        }),
+        "the scrutinee release must use the match completion anchor: {:?}",
+        cleanup.drops
+    );
+}
+
+#[test]
+fn anonymous_if_condition_releases_at_join() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let other = builder.str_const(pool.intern_str("other"), str_ty, span);
+    let condition = builder.binary(TirTag::StrCmpEq, bool_ty, producer, other, span);
+    let placeholder = builder.str_const(pool.intern_str("placeholder"), str_ty, span);
+    let comparison_other = builder.str_const(pool.intern_str("comparison other"), str_ty, span);
+    let consumer = builder.binary(
+        TirTag::StrCmpEq,
+        bool_ty,
+        placeholder,
+        comparison_other,
+        span,
+    );
+    let if_ = builder.if_stmt(condition, &[consumer], &[], Some(&[]), void, span);
+    let tir = builder.finish(&[if_]);
+    let original = build_flow(&tir, &pool);
+    let flow = original
+        .transform()
+        .replace_value(
+            ValueId::from_tir(consumer),
+            ryo_core::tir::TirData::BinOp {
+                lhs: ValueId::from_tir(producer),
+                rhs: ValueId::from_tir(comparison_other),
+            },
+        )
+        .finish(&pool)
+        .expect("anonymous condition borrow must publish");
+    flow.require_available(&pool)
+        .expect("the condition dominates every arm");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("condition cleanup");
+    assert_anonymous_completion_release(&flow, cleanup, &pool, producer, if_);
+}
+
+#[test]
+fn anonymous_arm_local_producer_stays_in_arm() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let view_ty = pool.str_view();
+    let void = pool.void();
+    let main = pool.intern_str("main");
+    let span = ryo_core::span::Span::EMPTY;
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+    let scrutinee = builder.bool_const(true, bool_ty, span);
+    let left = builder.str_const(pool.intern_str("anonymous heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let consumer = builder.to_view(producer, view_ty, span);
+    let match_ = builder.match_expr(
+        scrutinee,
+        void,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[consumer]),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Stmts(&[]),
+            },
+        ],
+        span,
+    );
+    let tir = builder.finish(&[match_]);
+    let flow = build_flow(&tir, &pool);
+    flow.require_available(&pool)
+        .expect("arm-local production must be available");
+    let mut sink = ryo_core::diag::DiagSink::new();
+    let sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let cleanup = sidecar.function(tir.decl).expect("arm-local cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "arm-local cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, &pool)
+        .expect("arm-local cleanup must resolve");
+    let producer = ValueId::from_tir(producer);
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| cleanup.drops[release.drop].target == producer)
+        .collect();
+    assert_eq!(releases.len(), 1, "arm-local producer must release once");
+    assert_eq!(
+        releases[0].position,
+        DropPosition::AfterStep {
+            inst: ValueId::from_tir(consumer),
+        },
+        "the arm-local producer must retain its arm anchor"
+    );
+    let join = flow
+        .terms
+        .iter()
+        .find_map(|term| match *term {
+            ryo_core::flow::Terminator::Switch { join, .. } => join,
+            _ => None,
+        })
+        .expect("match join");
+    assert_ne!(
+        releases[0].point,
+        ryo_core::flow::fire_points::FirePoint {
+            block: join,
+            ordinal: 0
+        },
+        "an arm-local producer must not move to the join"
+    );
+}

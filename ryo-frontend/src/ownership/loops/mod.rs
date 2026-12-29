@@ -613,7 +613,7 @@ pub(crate) fn outermost_branch_of(regions: &FlowRegions, target: ValueId) -> Opt
     regions.outermost_branch_of(target)
 }
 
-fn declaration_dominates_anchor(
+pub(crate) fn declaration_dominates_anchor(
     flow: &Flow,
     fire_points: &FirePoints,
     dominators: &OnceCell<Dominators>,
