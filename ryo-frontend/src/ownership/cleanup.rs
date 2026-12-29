@@ -15,7 +15,7 @@ use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::FirePoints;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, Terminator};
 use ryo_core::ownership::{FunctionSidecar, PromoFree};
-use ryo_core::tir::TirTag;
+use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -626,6 +626,119 @@ pub(crate) fn drain_dead_stores(
     }
 }
 
+/// Resolve RHS move hazards into join obligations. `SeatAnalysis` splits each
+/// block-start obligation into retained-edge releases and transferred-edge no-ops.
+fn schedule_short_circuit_frees(
+    ctx: &CleanupContext<'_>,
+    own: &Ownership,
+    sidecar: &mut FunctionSidecar,
+) {
+    let short_circuits: Vec<_> = ctx
+        .flow
+        .forward_order()
+        .flat_map(|block| ctx.flow.block_steps(block).iter())
+        .filter_map(|step| {
+            let inst = ctx.regions.inst(step.inst);
+            if !matches!(inst.tag, TirTag::BoolAnd | TirTag::BoolOr) {
+                return None;
+            }
+            let TirData::BinOp { rhs, .. } = inst.data else {
+                return None;
+            };
+            ctx.flow
+                .step_block_of(step.inst)
+                .map(|join| (step.inst, rhs, join))
+        })
+        .collect();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for &(owner, site, kind) in &own.owner_hazards {
+        if kind != HazardKind::Move
+            || !matches!(own.states.get(&owner), Some(OwnerState::Moved { .. }))
+        {
+            continue;
+        }
+        if ctx
+            .flow
+            .step_block_of(site)
+            .or_else(|| ctx.flow.term_block_of(site))
+            .is_none_or(|block| ctx.flow.blocks[block.0 as usize].unreachable)
+        {
+            continue;
+        }
+        let value = owner.value(ctx.flow);
+        let home = match ctx.flow.place(owner.0) {
+            ryo_core::flow::Place::Local { .. } | ryo_core::flow::Place::Param { .. } => {
+                Some(owner.0)
+            }
+            _ => {
+                let binding = ctx
+                    .flow
+                    .local_of_decl(value)
+                    .map(|_| value)
+                    .or_else(|| ctx.decl_of_init.get(&value).copied())
+                    .or_else(|| ctx.assign_value_of.get(&value).copied());
+                binding.and_then(|binding| {
+                    ctx.flow.local_of_decl(binding).or_else(|| {
+                        binding
+                            .as_param_index()
+                            .map(|index| own.param_places[index as usize])
+                    })
+                })
+            }
+        };
+        let Some(home) = home else { continue };
+        for &(bool_inst, rhs, join) in &short_circuits {
+            if site != rhs && !ctx.regions.contains(rhs, site) {
+                continue;
+            }
+            let transferred_later =
+                own.owner_hazards
+                    .iter()
+                    .any(|&(other, other_site, other_kind)| {
+                        other == owner
+                            && other_kind == HazardKind::Move
+                            && other_site != site
+                            && ctx.order[other_site.index()] > ctx.order[bool_inst.index()]
+                    });
+            if transferred_later || !seen.insert((owner, join)) {
+                continue;
+            }
+            candidates.push(DropOp {
+                position: DropPosition::BlockStart { block: join },
+                target: value,
+                binding: Some(home),
+                span: owner.span(ctx.flow, ctx.regions),
+            });
+        }
+    }
+    for candidate in &candidates {
+        let DropPosition::BlockStart { block: join } = candidate.position else {
+            unreachable!("short-circuit candidates start at the join")
+        };
+        sidecar.drops.retain(|drop| {
+            if drop.target != candidate.target {
+                return true;
+            }
+            match drop.position {
+                DropPosition::BlockStart { block } if block == join => false,
+                DropPosition::AfterEdge { to, .. } if to == join => false,
+                DropPosition::AfterStep { inst }
+                    if ctx
+                        .flow
+                        .step_block_of(inst)
+                        .or_else(|| ctx.flow.term_block_of(inst))
+                        == Some(join) =>
+                {
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+    sidecar.drops.extend(candidates);
+}
+
 pub(crate) fn finalize_cleanup(
     ctx: &CleanupContext<'_>,
     own: &Ownership,
@@ -695,6 +808,7 @@ pub(crate) fn finalize_cleanup(
         ctx.assign_value_of,
         ctx.displacement_orders,
     );
+    schedule_short_circuit_frees(ctx, own, sidecar);
     canonicalize_current_home_releases(
         ctx.regions,
         ctx.flow,

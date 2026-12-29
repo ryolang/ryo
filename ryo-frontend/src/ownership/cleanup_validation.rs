@@ -25,8 +25,8 @@
 //! - TRANSFERS: `TransferReturn` (a `Move` hazard at a Return — ownership
 //!   moves to the caller; the callee must never release the transferred
 //!   buffer), `TransferCall` (a move argument / match consume), `Consume`
-//!   (an in-place consuming concat or parameter-backed binding move), and
-//!   `TransferInoutWriteback` (an inout param's seated
+//!   (an in-place consuming concat), `TransferStorage` (a move into distinct
+//!   in-function storage), and `TransferInoutWriteback` (an inout param's seated
 //!   value leaves through the write-back pointer at EVERY exit).
 //!
 //! **Checks** (each verdict is PROVEN VALID / PROVEN INVALID / NOT
@@ -105,7 +105,7 @@ use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropPosition, Flow, Place, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
 pub(crate) use ryo_core::ownership::ValidationSummary;
-use ryo_core::tir::TirTag;
+use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::InternPool;
 use std::collections::{HashMap, HashSet};
 
@@ -795,9 +795,9 @@ impl TargetPlaces {
 /// a terminator payload, or a block the body does not contain) is a
 /// VALIDATION ERROR: unknown is never "treated as validated". A
 /// `NonExact` resolution (the resolver's unresolvable-loop fallback) is
-/// not an error — it is NOT PROVED, counted in the summary. And every
-/// conditional-dead-drop block is one of its `IfStmt`'s RECORDED
-/// cascade arms (the fall-through block included).
+/// not an error — it is NOT PROVED, counted in the summary. Conditional
+/// dead drops require a recorded cascade arm or a short-circuit join with
+/// matching RHS transfer evidence.
 pub(crate) fn validate_positions(
     flow: &Flow,
     fire_points: &FirePoints,
@@ -825,13 +825,22 @@ pub(crate) fn validate_positions(
     // BlockStart drops are either match-arm-start payload destruction
     // or conditional dead drops; tell them apart by the same identity
     // the backend fire point uses (the block is an arm of a match whose
-    // scrutinee is the target). Dead drops must additionally sit in a
-    // RECORDED cascade arm of some IfStmt (the fall-through block
-    // included) — the membership the old ConditionalDeadDrop table
-    // enforced against its `if_stmt`.
+    // scrutinee is the target). Other dead drops must sit in a RECORDED
+    // cascade arm of some IfStmt (the fall-through block included), or in
+    // a short-circuit join whose RHS transfers the same target.
+    let regions = super::FlowRegions::new(flow);
     let mut allowed_dead: Vec<BlockId> = Vec::new();
     let mut arm_scrutinees: Vec<(BlockId, ValueId)> = Vec::new();
+    let mut short_circuit_joins: Vec<(BlockId, ValueId)> = Vec::new();
     for b in flow.forward_order() {
+        for step in flow.block_steps(b) {
+            let inst = flow.values().inst(step.inst);
+            if matches!(inst.tag, TirTag::BoolAnd | TirTag::BoolOr)
+                && let TirData::BinOp { rhs, .. } = inst.data
+            {
+                short_circuit_joins.push((b, rhs));
+            }
+        }
         match flow.term(b) {
             Terminator::Branch { .. } => {
                 if flow.branch_if(b).is_some() {
@@ -861,8 +870,14 @@ pub(crate) fn validate_positions(
         if is_arm_start {
             continue;
         }
+        let is_short_circuit_dead = short_circuit_joins.iter().any(|&(join, rhs)| {
+            join == block
+                && sidecar.transfers.iter().any(|transfer| {
+                    transfer.target == d.target && regions.contains(rhs, transfer.site)
+                })
+        });
         debug_assert!(
-            allowed_dead.contains(&block),
+            allowed_dead.contains(&block) || is_short_circuit_dead,
             "conditional dead drop fires in {block:?}, which is not a recorded cascade arm"
         );
     }

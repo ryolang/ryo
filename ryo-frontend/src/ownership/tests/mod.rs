@@ -20,6 +20,7 @@ mod loops;
 mod match_;
 mod merge;
 mod shadow_bindings;
+mod short_circuit;
 mod structs;
 mod views_basics;
 mod views_branches;

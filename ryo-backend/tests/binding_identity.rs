@@ -26,6 +26,9 @@ fn main():
 	run(false)
 "#;
 
+const SHORT_CIRCUIT_LOCAL_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool) -> bool:\n\towned = \"and local heap payload that needs cleanup\" + \"!\"\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool) -> bool:\n\towned = \"or local heap payload that needs cleanup\" + \"!\"\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false) == false, \"and retained\")\n\tassert(run_and(true), \"and transferred\")\n\tassert(run_or(true), \"or retained\")\n\tassert(run_or(false), \"or transferred\")\n";
+const SHORT_CIRCUIT_PARAMETER_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool, move owned: str) -> bool:\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool, move owned: str) -> bool:\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false, \"and retained heap payload\" + \"!\") == false, \"and retained\")\n\tassert(run_and(true, \"and transferred heap payload\" + \"!\"), \"and transferred\")\n\tassert(run_or(true, \"or retained heap payload\" + \"!\"), \"or retained\")\n\tassert(run_or(false, \"or transferred heap payload\" + \"!\"), \"or transferred\")\n";
+
 const NOMINAL_IDENTITY_SMOKE: &str = r#"struct Point:
 	value: int
 enum Choice:
@@ -527,6 +530,8 @@ fn run_binding_execution_child(case: usize) -> bool {
         5 => CONDITIONAL_INOUT_CLEANUP,
         6 => NOMINAL_IDENTITY_SMOKE,
         7 => ERROR_FAMILY_WIDENING_SMOKE,
+        8 => SHORT_CIRCUIT_LOCAL_CLEANUP,
+        9 => SHORT_CIRCUIT_PARAMETER_CLEANUP,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -735,5 +740,29 @@ fn error_family_widening_execution_matches_optimized_and_unoptimized() {
         "error_family_widening_execution_matches_optimized_and_unoptimized",
         7,
         "ok\nbad\ndone\n42\nbad\ndisk\nz\n7\n9\n9\n1\n2\n4\n2\n1\n2\n4\n7\n8\n8\n7\n1\n4\n",
+    );
+}
+
+#[test]
+fn short_circuit_local_rhs_moves_execute_in_jit_and_aot() {
+    if run_binding_execution_child(8) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "short_circuit_local_rhs_moves_execute_in_jit_and_aot",
+        8,
+        "",
+    );
+}
+
+#[test]
+fn short_circuit_parameter_rhs_moves_execute_in_jit_and_aot() {
+    if run_binding_execution_child(9) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "short_circuit_parameter_rhs_moves_execute_in_jit_and_aot",
+        9,
+        "",
     );
 }

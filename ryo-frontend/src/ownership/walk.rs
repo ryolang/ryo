@@ -6,7 +6,8 @@
 //! terminator dispatches: `Branch` with a recorded payload is an
 //! if-cascade, `Switch` is a match, `While`/`For` are loops, `Return`s
 //! record the exit-path epilogue. `BoolAnd`/`BoolOr` splits, elif
-//! branches, loop tests and backedges carry no payload and need nothing.
+//! branches, loop tests and backedges carry no payload; post-walk cleanup
+//! uses the short-circuit splits' recorded RHS move hazards.
 //!
 //! Region walks (arms, loop bodies) recurse through the same
 //! step/terminator machinery and mark their blocks visited, so the
