@@ -598,6 +598,7 @@ pub mod cleanup;
 mod facts;
 mod inspect;
 mod seats;
+pub use seats::SeatAnalysis;
 mod transform;
 mod uses;
 mod values;

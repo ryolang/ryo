@@ -28,7 +28,7 @@ struct Relevance {
     steps: BTreeSet<ValueId>,
 }
 
-pub(super) struct SeatAnalysis {
+pub struct SeatAnalysis {
     states: Vec<Vec<SeatState>>,
     known_targets: BTreeSet<ValueId>,
     value_homes: BTreeSet<PlaceId>,
@@ -37,7 +37,7 @@ pub(super) struct SeatAnalysis {
 }
 
 impl SeatAnalysis {
-    pub(super) fn analyze(flow: &Flow, cleanup: &FunctionSidecar) -> Result<Self, String> {
+    pub fn analyze(flow: &Flow, cleanup: &FunctionSidecar) -> Result<Self, String> {
         let relevance = relevance(flow, cleanup);
         let initial = initial_state(flow, &relevance);
         let mut entries: Vec<Option<SeatState>> = vec![None; flow.blocks.len()];
@@ -259,6 +259,40 @@ impl SeatAnalysis {
             options.push(None);
         }
         Ok(options)
+    }
+
+    pub fn current_generations_at(
+        &self,
+        point: FirePoint,
+        home: PlaceId,
+    ) -> Result<BTreeSet<ValueId>, String> {
+        let state = self.state_at(point)?;
+        Ok(state.current.get(&home).cloned().unwrap_or_default())
+    }
+
+    pub fn release_generations_at(
+        &self,
+        point: FirePoint,
+        home: PlaceId,
+        drop: &DropOp,
+    ) -> Result<BTreeSet<ValueId>, String> {
+        let storage = self.storage_options_at(point, drop)?;
+        let mut generations = BTreeSet::new();
+        for storage in storage.into_iter().flatten() {
+            match storage {
+                ReleaseStorage::Binding(binding) if drop.binding.is_some() && binding == home => {
+                    generations.extend(self.current_generations_at(point, home)?);
+                }
+                ReleaseStorage::Binding(_) if drop.binding.is_none() => {
+                    generations.insert(drop.target);
+                }
+                ReleaseStorage::Binding(_) => {}
+                ReleaseStorage::Value(value) => {
+                    generations.insert(value);
+                }
+            }
+        }
+        Ok(generations)
     }
 }
 

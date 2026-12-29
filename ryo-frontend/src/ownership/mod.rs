@@ -947,7 +947,7 @@ fn analyze_function(
         warnings,
     );
 
-    finalize_cleanup(&cleanup, &own, sidecar, optional_optimizations, sink);
+    finalize_cleanup(&cleanup, &own, sidecar, optional_optimizations, sink)?;
     Ok(())
 }
 

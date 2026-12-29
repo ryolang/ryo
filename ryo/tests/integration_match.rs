@@ -1407,3 +1407,47 @@ fn unchanged_sibling_arms_preserve_original_cleanup_aot() {
         UNCHANGED_SIBLING_OUTPUT,
     );
 }
+
+const REPEATED_RESEATS: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const REPEATED_RESEATS_OUTPUT: &str = "7 first replacement payload that needs heap storage7 first replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage8 second replacement payload that needs heap storage";
+
+#[test]
+fn repeated_reseats_preserve_cleanup_jit() {
+    assert_ryo_output(
+        "repeated_reseats.ryo",
+        REPEATED_RESEATS,
+        REPEATED_RESEATS_OUTPUT,
+    );
+}
+
+#[test]
+fn repeated_reseats_preserve_cleanup_aot() {
+    assert_match_aot_output(
+        "repeated_reseats_aot.ryo",
+        REPEATED_RESEATS,
+        REPEATED_RESEATS_OUTPUT,
+    );
+}
+
+const UNCHANGED_VIEW_LAST_USE: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tview = owned[0:2]\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\t\tprint(view)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const UNCHANGED_VIEW_OUTPUT: &str = "7 replacement payload that needs heap storage42 original payload that needs heap storage4242 original payload that needs heap storage";
+
+#[test]
+fn unchanged_anchor_preserves_later_view_use_jit() {
+    assert_ryo_output(
+        "unchanged_view_last_use.ryo",
+        UNCHANGED_VIEW_LAST_USE,
+        UNCHANGED_VIEW_OUTPUT,
+    );
+}
+
+#[test]
+fn unchanged_anchor_preserves_later_view_use_aot() {
+    assert_match_aot_output(
+        "unchanged_view_last_use_aot.ryo",
+        UNCHANGED_VIEW_LAST_USE,
+        UNCHANGED_VIEW_OUTPUT,
+    );
+}

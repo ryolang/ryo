@@ -614,7 +614,7 @@ pub(crate) fn finalize_cleanup(
     sidecar: &mut FunctionSidecar,
     optional_optimizations: bool,
     _sink: &mut DiagSink,
-) {
+) -> Result<(), String> {
     // Release the original owner on arm exits that still hold it.
     convert_honored_reseat_drops(
         ctx.regions,
@@ -670,16 +670,6 @@ pub(crate) fn finalize_cleanup(
         ctx.assign_value_of,
         ctx.reassign_orders,
     );
-    schedule_unchanged_reseat_frees(
-        ctx.regions,
-        ctx.flow,
-        own,
-        ctx.order,
-        sidecar,
-        ctx.decl_of_init,
-        ctx.assign_value_of,
-    );
-
     if !optional_optimizations {
         sidecar.consumed_concat_lhs.fill(None);
     }
@@ -698,6 +688,17 @@ pub(crate) fn finalize_cleanup(
         .transfers
         .sort_by_key(|transfer| (transfer.site.raw(), transfer.source.0));
     sidecar.transfers.dedup();
+    schedule_unchanged_reseat_frees(
+        ctx.regions,
+        ctx.flow,
+        own,
+        ctx.projections_of,
+        ctx.last_use,
+        ctx.order,
+        sidecar,
+        ctx.decl_of_init,
+        ctx.assign_value_of,
+    )?;
 
     // backend validators: debug-only cleanup-schedule completeness validator (see
     // `cleanup_validation`). Runs after every scheduling pass so the sidecar is
@@ -718,6 +719,7 @@ pub(crate) fn finalize_cleanup(
         sidecar.validation = Some(summary);
     }
     sidecar.seal();
+    Ok(())
 }
 
 /// Document-order rank: the build's emission stamp
@@ -751,6 +753,26 @@ pub(crate) fn defer_anchor(
     view_last_use: &[Option<ValueId>],
     order: &[u32],
 ) -> ValueId {
+    defer_anchor_where(
+        anchor,
+        owner,
+        projections_of,
+        last_use,
+        view_last_use,
+        order,
+        |_| true,
+    )
+}
+
+pub(crate) fn defer_anchor_where(
+    anchor: ValueId,
+    owner: &Owner,
+    projections_of: &HashMap<Owner, Vec<ValueId>>,
+    last_use: &HashMap<ValueId, ValueId>,
+    view_last_use: &[Option<ValueId>],
+    order: &[u32],
+    include: impl Fn(ValueId) -> bool,
+) -> ValueId {
     let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
     let mut best = anchor;
     if let Some(views) = projections_of.get(owner) {
@@ -761,7 +783,7 @@ pub(crate) fn defer_anchor(
                 .into_iter()
                 .chain(Ownership::dense_get(view_last_use, view));
             for read in uses {
-                if rank(read) > rank(best) {
+                if include(read) && rank(read) > rank(best) {
                     best = read;
                 }
             }

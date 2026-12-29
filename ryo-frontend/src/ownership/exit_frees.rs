@@ -10,11 +10,11 @@
 use super::FlowRegions;
 use super::{
     DeadStoreAnalysis, HazardKind, Owner, Ownership, ancestor_branches_of, anchored_drops,
-    drop_anchor,
+    defer_anchor_where, drop_anchor,
 };
 use ryo_core::flow::ValueId;
-use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
-use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, Terminator};
+use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
+use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, SeatAnalysis, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use std::collections::{HashMap, HashSet};
@@ -249,7 +249,7 @@ fn return_block_reachable(flow: &Flow, start: BlockId, target: BlockId) -> bool 
     false
 }
 
-fn exact_single_point(verdict: FireVerdict) -> Option<ryo_core::flow::fire_points::FirePoint> {
+fn exact_single_point(verdict: FireVerdict) -> Option<FirePoint> {
     match verdict {
         FireVerdict::Resolved(point) => Some(point),
         FireVerdict::ResolvedPerArm(points) if points.len() == 1 => points.first().copied(),
@@ -277,6 +277,113 @@ fn every_return_path_passes_through(flow: &Flow, start: BlockId, target: BlockId
         pending.extend_from_slice(successors);
     }
     true
+}
+
+fn path_avoids_block(flow: &Flow, start: BlockId, target: BlockId, blocked: BlockId) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![start];
+    while let Some(block) = pending.pop() {
+        if block == target {
+            return true;
+        }
+        if block != blocked && seen.insert(block) {
+            pending.extend_from_slice(flow.successors(block));
+        }
+    }
+    false
+}
+
+enum PriorCoverage {
+    Uncovered,
+    SkipCandidate,
+    Replace(usize),
+}
+
+fn candidate_covers_prior_on_all_paths(
+    flow: &Flow,
+    seats: &SeatAnalysis,
+    existing: FirePoint,
+    point: FirePoint,
+    candidate: &DropOp,
+) -> Result<bool, String> {
+    if existing.block == point.block {
+        return Ok(existing.ordinal < point.ordinal);
+    }
+    let Some(home) = candidate.binding else {
+        return Ok(false);
+    };
+    let mut seen = HashSet::new();
+    let mut pending = vec![existing.block];
+    while let Some(block) = pending.pop() {
+        if block == point.block || !seen.insert(block) {
+            continue;
+        }
+        for &successor in flow.successors(block) {
+            if successor == point.block {
+                continue;
+            }
+            if flow.successors(successor).is_empty() {
+                if matches!(
+                    flow.term(successor),
+                    Terminator::Return { .. } | Terminator::ReturnVoid
+                ) {
+                    let edge = FirePoint {
+                        block,
+                        ordinal: flow.block_steps(block).len() as u32,
+                    };
+                    let generations = seats.current_generations_at(edge, home)?;
+                    if !generations.is_empty() {
+                        return Ok(false);
+                    }
+                }
+                continue;
+            }
+            pending.push(successor);
+        }
+    }
+    Ok(true)
+}
+
+fn prior_release_coverage(
+    flow: &Flow,
+    fire_points: &FirePoints,
+    seats: &SeatAnalysis,
+    exit: BlockId,
+    point: FirePoint,
+    drops: &[DropOp],
+    candidate: &DropOp,
+) -> Result<PriorCoverage, String> {
+    let Some(home) = candidate.binding else {
+        return Ok(PriorCoverage::Uncovered);
+    };
+    let candidate_generations = seats.release_generations_at(point, home, candidate)?;
+    if candidate_generations.is_empty() {
+        return Ok(PriorCoverage::Uncovered);
+    }
+    for (index, drop) in drops.iter().enumerate() {
+        let Some(existing) = exact_single_point(fire_points.resolve(drop.position)) else {
+            continue;
+        };
+        let covers_path = if existing.block == point.block {
+            existing.ordinal < point.ordinal
+        } else {
+            return_block_reachable(flow, existing.block, point.block)
+                && !path_avoids_block(flow, exit, point.block, existing.block)
+        };
+        if !covers_path {
+            continue;
+        }
+        let released = seats.release_generations_at(existing, home, drop)?;
+        if released != candidate_generations {
+            continue;
+        }
+        let replace = candidate_covers_prior_on_all_paths(flow, seats, existing, point, candidate)?;
+        if replace {
+            return Ok(PriorCoverage::Replace(index));
+        }
+        return Ok(PriorCoverage::SkipCandidate);
+    }
+    Ok(PriorCoverage::Uncovered)
 }
 
 fn drop_precedes_return(
@@ -797,15 +904,18 @@ pub(crate) fn canonicalize_current_home_releases(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_unchanged_reseat_frees(
     regions: &FlowRegions,
     flow: &Flow,
     own: &Ownership,
+    projections_of: &HashMap<Owner, Vec<ValueId>>,
+    last_use: &HashMap<ValueId, ValueId>,
     order: &[u32],
     sidecar: &mut FunctionSidecar,
     decl_of_init: &HashMap<ValueId, ValueId>,
     assign_value_of: &HashMap<ValueId, ValueId>,
-) {
+) -> Result<(), String> {
     let binding_of = |target: ValueId| {
         flow.local_of_decl(target)
             .map(|_| target)
@@ -815,6 +925,7 @@ pub(crate) fn schedule_unchanged_reseat_frees(
     let mut additions = Vec::new();
     let mut seen = HashSet::new();
     let fire_points = FirePoints::new(flow);
+    let mut seats = None;
     for reseat in &own.reseat_drops {
         let Some(binding) = binding_of(reseat.pre_owner.value(flow)) else {
             continue;
@@ -841,9 +952,32 @@ pub(crate) fn schedule_unchanged_reseat_frees(
                         .is_some_and(|read_block| return_block_reachable(flow, exit, read_block))
                 })
                 .max_by_key(|step| order[step.inst.index()]);
-            let position = match last_read {
-                Some(read) => DropPosition::AfterStep { inst: read.inst },
+            let anchor = last_read.map(|read| {
+                defer_anchor_where(
+                    read.inst,
+                    &reseat.pre_owner,
+                    projections_of,
+                    last_use,
+                    &own.view_last_use,
+                    order,
+                    |read| {
+                        flow.step_block_of(read)
+                            .or_else(|| flow.term_block_of(read))
+                            .is_some_and(|block| return_block_reachable(flow, exit, block))
+                    },
+                )
+            });
+            let position = match anchor {
+                Some(anchor) => DropPosition::AfterStep { inst: anchor },
                 None => DropPosition::PreTerminator { block: exit },
+            };
+            let candidate = DropOp {
+                position,
+                target: binding,
+                binding: Some(home),
+                span: anchor
+                    .map(|anchor| regions.span(anchor))
+                    .unwrap_or_else(|| reseat.pre_owner.span(flow, regions)),
             };
             let FireVerdict::Resolved(point) = fire_points.resolve(position) else {
                 continue;
@@ -856,6 +990,26 @@ pub(crate) fn schedule_unchanged_reseat_frees(
                     && exact_single_point(fire_points.resolve(drop.position)) == Some(point)
             }) {
                 continue;
+            }
+            let mut replace_prior = None;
+            if !sidecar.drops.is_empty() {
+                let analysis = match &seats {
+                    Some(analysis) => analysis,
+                    None => seats.insert(SeatAnalysis::analyze(flow, sidecar)?),
+                };
+                match prior_release_coverage(
+                    flow,
+                    &fire_points,
+                    analysis,
+                    exit,
+                    point,
+                    &sidecar.drops,
+                    &candidate,
+                )? {
+                    PriorCoverage::Uncovered => {}
+                    PriorCoverage::SkipCandidate => continue,
+                    PriorCoverage::Replace(index) => replace_prior = Some(index),
+                }
             }
             let pre_value = reseat.pre_owner.value(flow);
             let original_initializer = (pre_value == binding
@@ -884,8 +1038,8 @@ pub(crate) fn schedule_unchanged_reseat_frees(
                 if *kind != HazardKind::Move || binding_of(owner.value(flow)) != Some(binding) {
                     return false;
                 }
-                match last_read {
-                    Some(read) => anchored_after(regions, order, *site, read.inst),
+                match anchor {
+                    Some(anchor) => anchored_after(regions, order, *site, anchor),
                     None => flow
                         .step_block_of(*site)
                         .is_some_and(|site_block| return_block_reachable(flow, exit, site_block)),
@@ -894,14 +1048,11 @@ pub(crate) fn schedule_unchanged_reseat_frees(
             if transferred {
                 continue;
             }
-            additions.push(DropOp {
-                position,
-                target: binding,
-                binding: Some(home),
-                span: last_read
-                    .map(|read| regions.span(read.inst))
-                    .unwrap_or_else(|| reseat.pre_owner.span(flow, regions)),
-            });
+            if let Some(index) = replace_prior {
+                sidecar.drops[index] = candidate;
+            } else {
+                additions.push(candidate);
+            }
         }
     }
     additions.sort_by_key(|drop| {
@@ -914,6 +1065,7 @@ pub(crate) fn schedule_unchanged_reseat_frees(
         )
     });
     sidecar.drops.extend(additions);
+    Ok(())
 }
 
 fn deduplicate_exit_free_groups(

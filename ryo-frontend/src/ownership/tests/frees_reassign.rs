@@ -532,3 +532,191 @@ fn unchanged_sibling_arms_each_release_original_generation() {
         );
     }
 }
+
+#[test]
+fn repeated_reseats_release_each_generation_once_per_path() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "repeated reseats must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let finish = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "every choice must release each live generation exactly once: {cleanup:?}"
+        );
+    }
+    let flow = build_flow(finish, pool);
+    let owned_name = pool.intern_str("owned");
+    let declaration = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| {
+            finish.inst(value).tag == TirTag::VarDecl
+                && finish.binding_name(finish.var_decl_view(value).id) == owned_name
+        })
+        .expect("owned declaration");
+    let original = finish.var_decl_view(declaration).initializer;
+    let replacements: Vec<_> = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| finish.inst(value).tag == TirTag::Assign)
+        .map(|value| finish.assign_view(value).value)
+        .collect();
+    let [first, second] = replacements.as_slice() else {
+        panic!("expected two replacements: {replacements:?}");
+    };
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
+        .expect("repeated-reseat cleanup must resolve");
+    let original_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| {
+            (cleanup.drops[release.drop].target == original
+                || cleanup.drops[release.drop].target == declaration)
+                && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        })
+        .collect();
+    assert_eq!(
+        original_releases.len(),
+        1,
+        "the unchanged original path needs one release: {:?}",
+        plan.releases
+    );
+    let original_release = original_releases[0];
+    let seats = ryo_core::flow::SeatAnalysis::analyze(&flow, cleanup)
+        .expect("repeated-reseat seat analysis");
+    let covered = seats
+        .release_generations_at(
+            original_release.point,
+            home,
+            &cleanup.drops[original_release.drop],
+        )
+        .expect("covered generations");
+    assert!(
+        covered.contains(&ValueId::from_tir(original))
+            && covered.contains(&ValueId::from_tir(*first)),
+        "one current-home release must cover the original and first-replacement paths: {covered:?}"
+    );
+    assert!(
+        !plan
+            .releases
+            .iter()
+            .any(|release| cleanup.drops[release.drop].target == *second),
+        "the second replacement must transfer to `take`: {:?}",
+        plan.releases
+    );
+}
+
+#[test]
+fn unchanged_anchor_defers_to_later_view_use() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tview = owned[0:2]\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\t\tprint(view)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "a later view read must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let finish = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the original must remain alive through the view read: {cleanup:?}"
+        );
+    }
+    let flow = build_flow(finish, pool);
+    let owned_name = pool.intern_str("owned");
+    let view_name = pool.intern_str("view");
+    let declaration = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| {
+            finish.inst(value).tag == TirTag::VarDecl
+                && finish.binding_name(finish.var_decl_view(value).id) == owned_name
+        })
+        .expect("owned declaration");
+    let original = finish.var_decl_view(declaration).initializer;
+    let view_last_read = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| {
+            matches!(
+                finish.inst(value).data,
+                ryo_core::tir::TirData::Var(id) if finish.binding_name(id) == view_name
+            )
+        })
+        .last()
+        .expect("view read");
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, cleanup, pool)
+        .expect("view-protected cleanup must resolve");
+    assert!(
+        plan.releases.iter().any(|release| {
+            (cleanup.drops[release.drop].target == original
+                || cleanup.drops[release.drop].target == declaration)
+                && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+                && release.position
+                    == DropPosition::AfterStep {
+                        inst: ValueId::from_tir(view_last_read),
+                    }
+        }),
+        "the unchanged release must follow the final view read: {:?}",
+        plan.releases
+    );
+}
+
+#[test]
+fn unchanged_exit_without_direct_read_keeps_preterminator() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tview = owned[0:2]\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(view)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "view-only control must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let finish = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(finish.decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "view-only control cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let owned_name = pool.intern_str("owned");
+    let declaration = (1..finish.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&value| {
+            finish.inst(value).tag == TirTag::VarDecl
+                && finish.binding_name(finish.var_decl_view(value).id) == owned_name
+        })
+        .expect("owned declaration");
+    let original = finish.var_decl_view(declaration).initializer;
+    assert!(
+        cleanup.drops.iter().any(|drop| {
+            (drop.target == original || drop.target == declaration)
+                && matches!(drop.position, DropPosition::PreTerminator { .. })
+        }),
+        "an unread unchanged exit must keep its edge release: {:?}",
+        cleanup.drops
+    );
+}
