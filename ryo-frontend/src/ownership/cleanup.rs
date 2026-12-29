@@ -64,6 +64,9 @@ fn instruction_last_use_drop(
             scrutinee == after && own.underlying_owner(scrutinee) == owner
         })
         .unwrap_or(after);
+    if Ownership::dense_get(&own.generation_at_read, after).is_some() {
+        return None;
+    }
     // P5 (final spec §3.2): defer the destruction to
     // the last use of any projection of this owner.
     let after = defer_anchor(
@@ -228,6 +231,24 @@ pub(crate) fn schedule_last_use_frees(
             None => param_last_use_drop(ctx, own, *owner),
         };
         if let Some(drop) = drop {
+            sidecar.drops.push(drop);
+        }
+    }
+    let mut current_home_writes: Vec<_> = own
+        .current_generations
+        .iter()
+        .filter(|(home, write)| {
+            let owner = Owner(**home);
+            own.replaced_read_homes.contains(home)
+                && own.current_owner.get(*home) == Some(&owner)
+                && matches!(own.states.get(&owner), Some(OwnerState::Valid))
+                && **write != owner.value(ctx.flow)
+        })
+        .map(|(home, write)| (*home, *write))
+        .collect();
+    current_home_writes.sort_by_key(|(home, write)| (home.0, write.raw()));
+    for (home, write) in current_home_writes {
+        if let Some(drop) = instruction_last_use_drop(ctx, own, sidecar, Owner(home), write) {
             sidecar.drops.push(drop);
         }
     }

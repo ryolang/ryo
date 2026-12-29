@@ -72,6 +72,9 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         else {
             continue; // never read: projection lives to scope end
         };
+        if flow.statement_root(*producer) == flow.statement_root(last_use) {
+            continue;
+        }
         let Some((b, ord)) = idx.get(last_use) else {
             summary.views_not_proved += 1;
             continue;

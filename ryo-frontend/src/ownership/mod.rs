@@ -195,6 +195,16 @@ pub(crate) fn anchored_drops(sidecar: &FunctionSidecar) -> impl Iterator<Item = 
         .filter(|fp| fp.position.anchor_inst().is_some())
 }
 
+pub(crate) fn indexed_anchored_drops(
+    sidecar: &FunctionSidecar,
+) -> impl Iterator<Item = (usize, &DropOp)> {
+    sidecar
+        .drops
+        .iter()
+        .enumerate()
+        .filter(|(_, fp)| fp.position.anchor_inst().is_some())
+}
+
 /// Per-function ownership state. `states` is the lattice itself,
 /// keyed by the owning Flow place. `current_owner` maps a binding
 /// home place (the `Local`/`Param` place a read or write fact names)
@@ -210,6 +220,9 @@ pub(crate) struct Ownership {
     pub states: HashMap<Owner, OwnerState>,
     /// Binding home place → the owner currently seated in it.
     pub current_owner: HashMap<PlaceId, Owner>,
+    /// Write generation most recently seated in each binding home.
+    /// Unlike `current_owner`, successive parameter-backed writes remain distinct.
+    pub current_generations: HashMap<PlaceId, ValueId>,
     /// Dense per-instruction owner-place resolution (G2): the place
     /// whose owner an instruction's value IS — the write place for
     /// declarations/assignments, the read place for `Var` reads, the
@@ -251,6 +264,12 @@ pub(crate) struct Ownership {
     /// reads this anchors the last-use Free to the correct allocation.
     /// Dense per-instruction table, sized to the arena.
     pub owner_at_read: Vec<Option<Owner>>,
+    /// Generation captured by a read that remains in use after a replacement.
+    pub generation_at_read: Vec<Option<ValueId>>,
+    /// Homes with at least one saved read spanning a replacement.
+    pub replaced_read_homes: HashSet<PlaceId>,
+    /// Move state for a saved generation whose home has since been reseated.
+    pub displaced_generation_states: HashMap<ValueId, OwnerState>,
 
     /// Owner selected by `rebind_to_init` at each declaration/assignment write.
     /// Monotone across branch walks, so later reseats cannot rewrite write history.
@@ -402,6 +421,54 @@ impl Ownership {
         table[r.index()] = Some(v);
     }
 
+    /// Allocation captured by a saved read when its current home owner
+    /// would instead name a later replacement.
+    pub(crate) fn saved_generation_at_operand(
+        &self,
+        flow: &Flow,
+        operand: ValueId,
+        owner: Owner,
+    ) -> Option<ValueId> {
+        if operand.is_param() {
+            return None;
+        }
+        let generation = Self::dense_get(&self.generation_at_read, operand)?;
+        let home = flow.step_of(operand).and_then(|step| step.facts.read)?;
+        if owner != Owner(home) {
+            return None;
+        }
+        let source = match flow.values().inst(generation).tag {
+            ryo_core::tir::TirTag::VarDecl => flow.values().var_decl_view(generation).initializer,
+            ryo_core::tir::TirTag::Assign => flow.values().assign_view(generation).value,
+            _ => return (generation != owner.value(flow)).then_some(generation),
+        };
+        if let Some(place) = parameter_owner_place(flow, source) {
+            let ryo_core::flow::Place::Param { index, .. } = flow.place(place) else {
+                unreachable!("parameter owner place must be a parameter")
+            };
+            return Some(ValueId::param(*index as usize));
+        }
+        (generation != owner.value(flow)).then_some(generation)
+    }
+
+    /// Move state for an operand, including a displaced saved generation.
+    pub(crate) fn owner_state_at_operand(
+        &self,
+        flow: &Flow,
+        operand: ValueId,
+        owner: Owner,
+    ) -> Option<OwnerState> {
+        if let Some(generation) = self.saved_generation_at_operand(flow, operand, owner) {
+            return Some(
+                self.displaced_generation_states
+                    .get(&generation)
+                    .cloned()
+                    .unwrap_or(OwnerState::Valid),
+            );
+        }
+        self.states.get(&owner).cloned()
+    }
+
     /// The owner whose storage an instruction's value IS (G2): the
     /// place recorded in `inst_place`, resolved through the binding
     /// home map when the place is a binding someone may have reseated
@@ -473,6 +540,52 @@ pub(crate) fn saved_read_replaced(flow: &Flow, value: ValueId) -> bool {
                 && flow.order_of(step.inst).unwrap_or(0) > read_order
         })
     })
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn parameter_backed_saved_read_home(flow: &Flow, value: ValueId) -> Option<PlaceId> {
+    let home = flow.step_of(value).and_then(|step| step.facts.read)?;
+    let read_order = flow.order_of(value).unwrap_or(0);
+    let first_replacement = flow
+        .steps
+        .iter()
+        .filter(|step| {
+            step.facts.write.is_some_and(|write| {
+                write.place == home
+                    && write.kind == ryo_core::flow::WriteKind::Replace
+                    && flow.order_of(step.inst).unwrap_or(0) > read_order
+            })
+        })
+        .filter_map(|step| flow.order_of(step.inst))
+        .min()?;
+    let used_after_replacement = flow
+        .uses_of(value)
+        .iter()
+        .any(|usage| flow.order_of(usage.user).unwrap_or(0) > first_replacement);
+    if !used_after_replacement {
+        return None;
+    }
+    flow.steps
+        .iter()
+        .any(|step| {
+            let Some(write) = step.facts.write else {
+                return false;
+            };
+            if write.place != home {
+                return false;
+            }
+            let source = match (flow.values().inst(step.inst).tag, write.kind) {
+                (ryo_core::tir::TirTag::VarDecl, ryo_core::flow::WriteKind::Init) => {
+                    flow.values().var_decl_view(step.inst).initializer
+                }
+                (ryo_core::tir::TirTag::Assign, ryo_core::flow::WriteKind::Replace) => {
+                    flow.values().assign_view(step.inst).value
+                }
+                _ => return false,
+            };
+            parameter_owner_place(flow, source).is_some()
+        })
+        .then_some(home)
 }
 
 /// The original parameter place read by a direct operand or parameter-backed expression.
@@ -701,6 +814,7 @@ fn initialize_function_ownership(
         // `view_last_use` / `view_defer_loop` are initialized by the
         // pre-pass assignments below instead.
         owner_at_read: vec![None; regions.len()],
+        generation_at_read: vec![None; regions.len()],
         ..Ownership::default()
     };
 

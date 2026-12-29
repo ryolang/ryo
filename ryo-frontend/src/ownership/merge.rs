@@ -1,10 +1,10 @@
 //! Branch-state merging — split from `mod.rs`; see module docs there.
 
 use super::{Owner, OwnerState, Ownership};
-use ryo_core::flow::PlaceId;
+use ryo_core::flow::{PlaceId, ValueId};
 use std::collections::{HashMap, HashSet};
 
-/// The three non-monotone `Ownership` fields, extracted as a unit for
+/// The five non-monotone `Ownership` fields, extracted as a unit for
 /// per-arm / per-loop-pass snapshot and restore. Everything else in
 /// `Ownership` is monotone (arms accumulate it in place and never
 /// restore it) or walk-constant — see the field docs in `mod.rs`.
@@ -15,27 +15,39 @@ pub(crate) struct BranchState {
     /// declaration mints a new place, so same-named bindings in
     /// different scopes never collide).
     pub current_owner: HashMap<PlaceId, Owner>,
+    pub current_generations: HashMap<PlaceId, ValueId>,
+    pub displaced_generation_states: HashMap<ValueId, OwnerState>,
     pub live_projections: HashMap<Owner, Vec<Owner>>,
 }
 
 impl Ownership {
-    /// Clone the three non-monotone fields — the single snapshot taken
+    /// Clone the five non-monotone fields — the single snapshot taken
     /// per branch point / loop.
     pub(crate) fn snapshot_branch(&self) -> BranchState {
         BranchState {
             states: self.states.clone(),
             current_owner: self.current_owner.clone(),
+            current_generations: self.current_generations.clone(),
+            displaced_generation_states: self.displaced_generation_states.clone(),
             live_projections: self.live_projections.clone(),
         }
     }
 
-    /// Move the three non-monotone fields out (installing `restore`
+    /// Move the five non-monotone fields out (installing `restore`
     /// in their place, without cloning it) so a finished arm / loop
     /// pass can hand its end state to the merge.
     pub(crate) fn take_branch(&mut self, restore: BranchState) -> BranchState {
         BranchState {
             states: std::mem::replace(&mut self.states, restore.states),
             current_owner: std::mem::replace(&mut self.current_owner, restore.current_owner),
+            current_generations: std::mem::replace(
+                &mut self.current_generations,
+                restore.current_generations,
+            ),
+            displaced_generation_states: std::mem::replace(
+                &mut self.displaced_generation_states,
+                restore.displaced_generation_states,
+            ),
             live_projections: std::mem::replace(
                 &mut self.live_projections,
                 restore.live_projections,
@@ -46,7 +58,7 @@ impl Ownership {
 
 impl Ownership {
     /// Conservatively merge per-branch lattices into `self`. On entry,
-    /// `self`'s three non-monotone fields hold the pre-branch state (the
+    /// `self`'s five non-monotone fields hold the pre-branch state (the
     /// caller's snapshot); each arm's end state merges into them in arm
     /// order. Per-field rules:
     /// - `states`: any branch `Moved` → `Moved`; otherwise first observed
@@ -97,8 +109,20 @@ impl Ownership {
                 merge_states_any_moved_wins(&mut self.states, &b.states);
             }
         }
+        for (b, &ft) in branches.iter().zip(falls_through) {
+            if ft {
+                merge_states_any_moved_wins(
+                    &mut self.displaced_generation_states,
+                    &b.displaced_generation_states,
+                );
+            }
+        }
         for b in &branches {
             merge_current_owner_first_wins(&mut self.current_owner, &b.current_owner);
+            merge_current_generations_first_wins(
+                &mut self.current_generations,
+                &b.current_generations,
+            );
             // P2 freeze ranges: union per root (the caller prunes
             // views whose last use is inside the branch).
             union_live_projections(&mut self.live_projections, &b.live_projections);
@@ -124,9 +148,9 @@ impl Ownership {
 /// is inserted, and anything else keeps `dst`'s first-observed state.
 /// Shared by `Ownership::merge_branches` (per branch, into
 /// `self.states`) and `merge_non_monotone` (entry ⊔ post-body).
-pub(crate) fn merge_states_any_moved_wins(
-    dst: &mut HashMap<Owner, OwnerState>,
-    src: &HashMap<Owner, OwnerState>,
+pub(crate) fn merge_states_any_moved_wins<K: Copy + Eq + std::hash::Hash>(
+    dst: &mut HashMap<K, OwnerState>,
+    src: &HashMap<K, OwnerState>,
 ) {
     for (r, s) in src {
         dst.entry(*r)
@@ -147,6 +171,15 @@ pub(crate) fn merge_current_owner_first_wins(
 ) {
     for (&place, &owner) in src {
         dst.entry(place).or_insert(owner);
+    }
+}
+
+fn merge_current_generations_first_wins(
+    dst: &mut HashMap<PlaceId, ValueId>,
+    src: &HashMap<PlaceId, ValueId>,
+) {
+    for (&place, &generation) in src {
+        dst.entry(place).or_insert(generation);
     }
 }
 
@@ -402,6 +435,9 @@ pub(crate) fn merge_loop_plain(
         after
             .states
             .retain(|_, s| !matches!(s, OwnerState::Moved { .. }));
+        after
+            .displaced_generation_states
+            .retain(|_, s| !matches!(s, OwnerState::Moved { .. }));
     }
     // Computed while `entry`/`after` are intact; the caller applies.
     // One side per fall-through policy (see the doc above).
@@ -421,10 +457,17 @@ pub(crate) fn merge_loop_plain(
     //    observed) wins.
     let mut merged_states = entry.states;
     merge_states_any_moved_wins(&mut merged_states, &after.states);
+    let mut displaced_generation_states = entry.displaced_generation_states;
+    merge_states_any_moved_wins(
+        &mut displaced_generation_states,
+        &after.displaced_generation_states,
+    );
 
     // 2. Merge current_owner: first-wins.
     let mut merged_current_owner = entry.current_owner;
     merge_current_owner_first_wins(&mut merged_current_owner, &after.current_owner);
+    let mut current_generations = entry.current_generations;
+    merge_current_generations_first_wins(&mut current_generations, &after.current_generations);
 
     // 3. Merge live_projections: union per root (P2 freeze ranges,
     //    final spec §3.2) — a view live on either side of the back-edge
@@ -434,6 +477,8 @@ pub(crate) fn merge_loop_plain(
 
     own.states = merged_states;
     own.current_owner = merged_current_owner;
+    own.current_generations = current_generations;
+    own.displaced_generation_states = displaced_generation_states;
     own.live_projections = merged_live_projections;
     writes
 }

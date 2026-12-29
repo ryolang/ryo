@@ -723,7 +723,7 @@ fn last_use_in_inline_assert_counts_as_use() {
     // the owner's single Free anchors after the desugared if — never a
     // dead-store Free after the build loop.
     let src = "fn main():\n\tmut s: str = \"\"\n\tfor i in range(0, 25):\n\t\ts = s + \"fox \"\n\tassert(s.len() == 100, \"len\")\n\tprint(\"ok\\n\")\n";
-    let (diags, sidecar, tirs, _pool) = check_src_full(src);
+    let (diags, sidecar, tirs, flows, _pool) = check_src_full_with_flows(src);
     assert!(
         !diags
             .iter()
@@ -731,12 +731,14 @@ fn last_use_in_inline_assert_counts_as_use() {
         "assert-condition read must count as a use; got: {diags:?}"
     );
     let tir = &tirs[0];
+    let flow = &flows[0];
     let body = tir.body_stmts();
-    let s_init = body
+    let s_declaration = body
         .iter()
         .find(|&s| tir.inst(s).tag == ryo_core::tir::TirTag::VarDecl)
-        .map(|s| tir.var_decl_view(s).initializer)
         .expect("var_decl for s");
+    let s_init = tir.var_decl_view(s_declaration).initializer;
+    let s_home = flow.local_of_decl(s_declaration).expect("s home");
     // The desugared assert: an ExprStmt whose operand is an IfStmt.
     let assert_if = body
         .iter()
@@ -763,14 +765,19 @@ fn last_use_in_inline_assert_counts_as_use() {
     assert!(
         schedule
             .iter()
-            .all(|fp| fp.target != s_init || fp.binding.is_some()),
-        "s's owner may only release the current home after reassignment: {schedule:?}"
+            .all(|fp| fp.target != s_init || fp.binding == Some(s_home)),
+        "s's owner may only release its actual home after reassignment: {schedule:?}"
     );
-    assert!(
-        schedule
-            .iter()
-            .any(|fp| fp.position.anchor_inst().unwrap() == assert_if),
-        "a same-binding Free must anchor after the desugared assert if; got: {schedule:?}"
+    let after_assert: Vec<_> = schedule
+        .iter()
+        .filter(|fp| {
+            fp.binding == Some(s_home) && fp.position.anchor_inst() == Some(assert_if.into())
+        })
+        .collect();
+    assert_eq!(
+        after_assert.len(),
+        1,
+        "exactly one drop for s's home must anchor after the desugared assert if; got: {schedule:?}"
     );
 }
 
@@ -1389,5 +1396,207 @@ fn outer_arm_producer_releases_at_inner_match_join() {
             ordinal: 0,
         },
         "the outer-arm producer must not release at the outer join"
+    );
+}
+
+#[test]
+fn match_exit_dedup_preserves_preceding_block_positioned_drops() {
+    use ryo_core::flow::{DropOp, DropPosition};
+    use ryo_core::span::Span;
+    use ryo_core::tir::{Discriminant, TirBuilder, TypedMatchArm, TypedMatchBody};
+    use std::collections::HashMap;
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let int = pool.int();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let mut builder = TirBuilder::new(main, vec![], void, span);
+    let initial = builder.str_const(pool.intern_str("heap storage"), str_ty, span);
+    let declaration = test_var_decl(
+        &mut builder,
+        pool.intern_str("s"),
+        false,
+        str_ty,
+        initial,
+        span,
+    );
+    let scrutinee = builder.int_const(0, int, span);
+    let read = test_var(&mut builder, pool.intern_str("s"), str_ty, span);
+    let print = builder.call(
+        DeclId::NONE,
+        pool.intern_str("print"),
+        &[read],
+        &all_borrow(&[read]),
+        void,
+        span,
+    );
+    let match_inst = builder.match_expr(
+        scrutinee,
+        void,
+        &[TypedMatchArm {
+            span,
+            discriminant: Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: TypedMatchBody::Stmts(&[print]),
+        }],
+        span,
+    );
+    let tir = builder.finish(&[declaration, match_inst]);
+    let flow = build_flow(&tir, &pool);
+    let home = flow.local_of_decl(declaration).expect("local home");
+    let block_drop = |block| DropOp {
+        position: DropPosition::BlockStart { block },
+        target: declaration.into(),
+        binding: Some(home),
+        span,
+    };
+    let match_drop = || DropOp {
+        position: DropPosition::AfterStep {
+            inst: match_inst.into(),
+        },
+        target: read.into(),
+        binding: None,
+        span,
+    };
+    let mut sidecar = FunctionSidecar::new(main, flow.values().len());
+    sidecar.drops = vec![
+        block_drop(flow.entry),
+        block_drop(flow.entry),
+        match_drop(),
+        match_drop(),
+    ];
+    let regions = FlowRegions::new(&flow);
+    let order: Vec<_> = std::iter::once(0)
+        .chain(
+            (1..flow.values().len() as u32)
+                .map(|raw| flow.order_of(ValueId::from_raw(raw)).unwrap_or(0)),
+        )
+        .collect();
+    let decl_of_init = HashMap::from([(ValueId::from_tir(read), ValueId::from_tir(declaration))]);
+    exit_frees::suppress_redundant_exit_frees(
+        &regions,
+        &flow,
+        &mut sidecar,
+        &order,
+        &decl_of_init,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+
+    assert_eq!(
+        sidecar
+            .drops
+            .iter()
+            .filter(|drop| matches!(drop.position, DropPosition::BlockStart { .. }))
+            .count(),
+        2,
+        "both block-positioned drops must remain: {:?}",
+        sidecar.drops
+    );
+    assert_eq!(
+        sidecar
+            .drops
+            .iter()
+            .filter(|drop| drop.position.anchor_inst() == Some(match_inst.into()))
+            .count(),
+        1,
+        "only the duplicate match-exit drop must be removed: {:?}",
+        sidecar.drops
+    );
+}
+
+#[test]
+fn sibling_arm_release_does_not_suppress_break_cleanup() {
+    use ryo_core::flow::{DropOp, DropPosition};
+    use ryo_core::span::Span;
+    use ryo_core::tir::TirBuilder;
+    use std::collections::HashMap;
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let mut builder = TirBuilder::new(main, vec![], void, span);
+    let initial = builder.str_const(pool.intern_str("heap storage"), str_ty, span);
+    let declaration = test_var_decl(
+        &mut builder,
+        pool.intern_str("s"),
+        false,
+        str_ty,
+        initial,
+        span,
+    );
+    let loop_condition = builder.bool_const(true, bool_ty, span);
+    let break_inst = builder.break_stmt(void, span);
+    let loop_inst = builder.while_loop(loop_condition, &[break_inst], void, span);
+    let read = test_var(&mut builder, pool.intern_str("s"), str_ty, span);
+    let print = builder.call(
+        DeclId::NONE,
+        pool.intern_str("print"),
+        &[read],
+        &all_borrow(&[read]),
+        void,
+        span,
+    );
+    let outer_condition = builder.bool_const(true, bool_ty, span);
+    let outer = builder.if_stmt(
+        outer_condition,
+        &[loop_inst],
+        &[],
+        Some(&[print]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, outer]);
+    let flow = build_flow(&tir, &pool);
+    let mut sidecar = FunctionSidecar::new(main, flow.values().len());
+    sidecar.drops = vec![
+        DropOp {
+            position: DropPosition::AfterStep {
+                inst: break_inst.into(),
+            },
+            target: declaration.into(),
+            binding: None,
+            span,
+        },
+        DropOp {
+            position: DropPosition::AfterStep { inst: read.into() },
+            target: read.into(),
+            binding: None,
+            span,
+        },
+    ];
+    let regions = FlowRegions::new(&flow);
+    let order: Vec<_> = std::iter::once(0)
+        .chain(
+            (1..flow.values().len() as u32)
+                .map(|raw| flow.order_of(ValueId::from_raw(raw)).unwrap_or(0)),
+        )
+        .collect();
+    let decl_of_init = HashMap::from([(ValueId::from_tir(read), ValueId::from_tir(declaration))]);
+    exit_frees::canonicalize_current_home_releases(
+        &regions,
+        &flow,
+        &order,
+        &mut sidecar,
+        &decl_of_init,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+
+    assert!(
+        sidecar.drops.iter().any(|drop| {
+            drop.position
+                == DropPosition::AfterStep {
+                    inst: break_inst.into(),
+                }
+        }),
+        "a release in the sibling arm cannot cover the break path: {:?}",
+        sidecar.drops
     );
 }

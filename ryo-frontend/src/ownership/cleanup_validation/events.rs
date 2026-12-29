@@ -6,7 +6,9 @@
 //! transfers into per-place event lists at resolved firing points.
 
 use super::super::FlowRegions;
-use super::super::{Ownership, flow_owner_place, parameter_owner_place};
+use super::super::{
+    Ownership, flow_owner_place, parameter_backed_saved_read_home, parameter_owner_place,
+};
 use super::{TargetPlaces, position_points};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint as Point, FirePoints};
@@ -424,8 +426,11 @@ impl EventCollector<'_> {
                     position_points(fire_points, DropPosition::AfterStep { inst: site }),
                 ),
                 TirTag::VarDecl | TirTag::Assign
-                    if parameter_owner_place(flow, transfer.target).is_some()
-                        || distinct_home_read =>
+                    if (parameter_owner_place(flow, transfer.target).is_some()
+                        || distinct_home_read)
+                        && !binding_value.is_some_and(|value| {
+                            parameter_backed_saved_read_home(flow, value).is_some()
+                        }) =>
                 {
                     (
                         EventKind::TransferStorage,

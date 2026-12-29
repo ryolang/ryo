@@ -721,3 +721,95 @@ fn inout_view_argument_borrows_param_root_for_call() {
         "expected E0032: {diags:?}"
     );
 }
+
+#[test]
+fn shared_direct_slice_borrow_blocks_intervening_consume() {
+    use ryo_core::span::Span;
+    use ryo_core::tir::{TirBuilder, TirParam};
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let view_ty = pool.str_view();
+    let int = pool.int();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let view_param = TirParam::new(
+        ryo_core::tir::BindingId::from_index(0),
+        pool.intern_str("view"),
+        view_ty,
+        ParamMode::Borrow,
+        span,
+    );
+    let mut builder = TirBuilder::new(main, vec![view_param], void, span);
+    let initial = builder.str_const(pool.intern_str("heap storage"), str_ty, span);
+    let declaration = test_var_decl(
+        &mut builder,
+        pool.intern_str("s"),
+        false,
+        str_ty,
+        initial,
+        span,
+    );
+    let base = test_var(&mut builder, pool.intern_str("s"), str_ty, span);
+    let zero = builder.int_const(0, int, span);
+    let one = builder.int_const(1, int, span);
+    let slice = builder.slice(base, Some(zero), Some(one), view_ty, span);
+    let first_borrow = builder.call(
+        DeclId::NONE,
+        pool.intern_str("show"),
+        &[slice],
+        &[ParamMode::Borrow],
+        void,
+        span,
+    );
+    let moved = test_var(&mut builder, pool.intern_str("s"), str_ty, span);
+    let consume = builder.call(
+        DeclId::NONE,
+        pool.intern_str("consume"),
+        &[moved],
+        &[ParamMode::Move],
+        void,
+        span,
+    );
+    let param_read = builder.var(ryo_core::tir::BindingId::from_index(0), view_ty, span);
+    let second_borrow = builder.call(
+        DeclId::NONE,
+        pool.intern_str("show"),
+        &[param_read],
+        &[ParamMode::Borrow],
+        void,
+        span,
+    );
+    let replacement_borrow = builder.call(
+        DeclId::NONE,
+        pool.intern_str("show"),
+        &[slice],
+        &[ParamMode::Borrow],
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, first_borrow, consume, second_borrow]);
+    let flow = build_flow(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(second_borrow),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_borrow))
+                .data,
+        )
+        .finish(&pool)
+        .expect("the shared direct slice must publish");
+    flow.require_available(&pool)
+        .expect("the shared direct slice must remain available");
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.code == DiagCode::SourceProjected),
+        "the second direct borrow must keep the slice live across consume: {diags:?}"
+    );
+}

@@ -1265,3 +1265,229 @@ fn unchanged_reseat_with_two_conditional_reads_covers_every_path() {
         plan.releases
     );
 }
+
+fn saved_read_replacement_fixture(
+    parameter_backed: bool,
+) -> (
+    Flow,
+    Tir,
+    InternPool,
+    Vec<ValueId>,
+    FunctionSidecar,
+    Vec<Diag>,
+) {
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let span = ryo_core::span::Span::EMPTY;
+    let params = if parameter_backed {
+        vec![
+            TirParam::new(
+                ryo_core::tir::BindingId::from_index(0),
+                pool.intern_str("p"),
+                str_ty,
+                ParamMode::Move,
+                span,
+            ),
+            TirParam::new(
+                ryo_core::tir::BindingId::from_index(1),
+                pool.intern_str("q"),
+                str_ty,
+                ParamMode::Move,
+                span,
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let s = test_declare(&mut builder, pool.intern_str("s"), str_ty, true);
+    let saved = test_declare(&mut builder, pool.intern_str("saved"), str_ty, false);
+    let concat = |builder: &mut TirBuilder, text: &str, pool: &mut InternPool| {
+        let left = builder.str_const(pool.intern_str(text), str_ty, span);
+        let right = builder.str_const(pool.intern_str(" heap storage"), str_ty, span);
+        builder.binary(TirTag::StrConcat, str_ty, left, right, span)
+    };
+    let (original, intermediate, final_value, direct_declaration, direct_assignment) =
+        if parameter_backed {
+            let original = builder.var(ryo_core::tir::BindingId::from_index(0), str_ty, span);
+            let final_value = builder.var(ryo_core::tir::BindingId::from_index(1), str_ty, span);
+            let direct_declaration = builder.var_decl(s, true, str_ty, TirRef::param(0), span);
+            let direct_assignment = builder.assign(s, str_ty, TirRef::param(1), span);
+            (
+                original,
+                None,
+                final_value,
+                Some(direct_declaration),
+                Some(direct_assignment),
+            )
+        } else {
+            let original = concat(&mut builder, "original", &mut pool);
+            let final_value = concat(&mut builder, "final", &mut pool);
+            (
+                original,
+                Some(concat(&mut builder, "intermediate", &mut pool)),
+                final_value,
+                None,
+                None,
+            )
+        };
+    let declaration = builder.var_decl(s, true, str_ty, original, span);
+    let saved_read = builder.var(s, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let mut roots = vec![declaration, saved_statement];
+    if let Some(intermediate) = intermediate {
+        roots.push(builder.assign(s, str_ty, intermediate, span));
+    }
+    let final_assignment = builder.assign(s, str_ty, final_value, span);
+    roots.push(final_assignment);
+    let current_read = builder.var(s, str_ty, span);
+    let saved_declaration = builder.var_decl(saved, false, str_ty, current_read, span);
+    let replacement_declaration = builder.var_decl(saved, false, str_ty, saved_read, span);
+    roots.push(saved_declaration);
+    let final_read = builder.var(s, str_ty, span);
+    roots.push(builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    ));
+    let saved_result = builder.var(saved, str_ty, span);
+    roots.push(builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[saved_result],
+        &all_borrow(&[saved_result]),
+        void,
+        span,
+    ));
+    let tir = builder.finish(&roots);
+    let flow = build_flow(&tir, &pool);
+    let mut transform = flow.transform();
+    if let (Some(direct_declaration), Some(direct_assignment)) =
+        (direct_declaration, direct_assignment)
+    {
+        transform = transform
+            .replace_value(
+                ValueId::from_tir(declaration),
+                flow.values()
+                    .inst(ValueId::from_tir(direct_declaration))
+                    .data,
+            )
+            .replace_value(
+                ValueId::from_tir(final_assignment),
+                flow.values()
+                    .inst(ValueId::from_tir(direct_assignment))
+                    .data,
+            );
+    }
+    let flow = transform
+        .replace_value(
+            ValueId::from_tir(saved_declaration),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_declaration))
+                .data,
+        )
+        .finish(&pool)
+        .expect("saved read across replacements must publish");
+    flow.require_available(&pool)
+        .expect("saved read across replacements must remain available");
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let generations = if parameter_backed {
+        vec![
+            ValueId::from_tir(declaration),
+            ValueId::from_tir(final_assignment),
+        ]
+    } else {
+        std::iter::once(original)
+            .chain(intermediate)
+            .chain(std::iter::once(final_value))
+            .map(ValueId::from_tir)
+            .collect()
+    };
+    (flow, tir, pool, generations, cleanup, sink.into_diags())
+}
+
+fn assert_allocation_released_once(
+    flow: &Flow,
+    cleanup: &FunctionSidecar,
+    pool: &InternPool,
+    target: ValueId,
+) {
+    use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
+    use std::collections::BTreeSet;
+
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("seat analysis");
+    let plan = CleanupPlan::resolve(flow, cleanup, pool).expect("cleanup plan");
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| match release.storage {
+            ReleaseStorage::Value(value) => value == target,
+            ReleaseStorage::Binding(home) => analysis
+                .current_generations_at(release.point, home)
+                .is_ok_and(|generations| generations.contains(&target)),
+        })
+        .collect();
+    let resolved: Vec<_> = plan
+        .releases
+        .iter()
+        .map(|release| {
+            let generations = match release.storage {
+                ReleaseStorage::Value(value) => BTreeSet::from([value]),
+                ReleaseStorage::Binding(home) => analysis
+                    .current_generations_at(release.point, home)
+                    .unwrap_or_default(),
+            };
+            (release, generations)
+        })
+        .collect();
+    let displacements = cleanup
+        .free_on_reassign
+        .iter()
+        .flatten()
+        .filter(|&&candidate| candidate == target)
+        .count();
+    assert_eq!(
+        releases.len() + displacements,
+        1,
+        "{target:?} must be released exactly once: {resolved:?}; displacements={displacements}"
+    );
+}
+
+#[test]
+fn saved_read_across_two_replacements_releases_intermediate_allocation() {
+    let (flow, _tir, pool, generations, cleanup, diags) = saved_read_replacement_fixture(false);
+    assert!(
+        !diags
+            .iter()
+            .any(|diag| diag.severity == ryo_core::diag::Severity::Error),
+        "all three generations must remain valid: {diags:?}"
+    );
+    assert_eq!(generations.len(), 3, "fixture needs three allocations");
+    for generation in generations {
+        assert_allocation_released_once(&flow, &cleanup, &pool, generation);
+    }
+}
+
+#[test]
+fn parameter_backed_saved_read_does_not_move_replacement_allocation() {
+    let (flow, _tir, pool, generations, cleanup, diags) = saved_read_replacement_fixture(true);
+    assert!(
+        !diags
+            .iter()
+            .any(|diag| diag.severity == ryo_core::diag::Severity::Error),
+        "moving the saved original must leave the replacement readable: {diags:?}"
+    );
+    assert_eq!(generations.len(), 2, "fixture needs both parameters");
+    for generation in generations {
+        assert_allocation_released_once(&flow, &cleanup, &pool, generation);
+    }
+}

@@ -1427,6 +1427,37 @@ fn after_edge_parameter_cleanup_forwards_only_the_explicit_bool() {
 }
 
 #[test]
+fn after_edge_or_with_later_local_read_keeps_explicit_param_count() {
+    let src = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run(choice: bool, other: str) -> bool:\n\towned = \"owned heap payload that needs cleanup\" + \"!\"\n\tresult = choice or consume(owned)\n\tprint(other)\n\treturn result\n\nfn main():\n\tassert(run(true, \"retained other\" + \"!\"), \"retained path\")\n\tassert(run(false, \"transferred other\" + \"!\"), \"transferred path\")\n";
+    let (tirs, flows, context, sidecar) = analyze(src);
+    let pool = context.pool();
+    let run = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let cleanup = sidecar.function(tirs[run].decl).expect("run cleanup");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flows[run], cleanup, pool)
+        .expect("OR cleanup plan");
+    assert!(
+        plan.releases.iter().any(|release| {
+            matches!(
+                release.position,
+                ryo_core::flow::DropPosition::AfterEdge { .. }
+            )
+        }),
+        "the natural OR must produce a retained-edge release: {:?}",
+        plan.releases
+    );
+    for optimized in [true, false] {
+        let mut jit = Codegen::new_jit_with_optimizations(optimized).expect("JIT");
+        let (main, _) = jit
+            .compile(&tirs, &flows, pool, &sidecar, false)
+            .expect("CLIF must verify with only the explicit Boolean parameter");
+        assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
+    }
+}
+
+#[test]
 fn after_edge_buckets_do_not_dedup_distinct_paths() {
     let src = "fn run(choice: bool):\n\towned = \"original heap payload that needs cleanup\" + \"!\"\n\tif choice:\n\t\t0\n\telse:\n\t\t0\n\nfn main():\n\trun(false)\n\trun(true)\n";
     let (tirs, flows, context, mut sidecar) = analyze(src);

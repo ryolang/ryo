@@ -94,7 +94,7 @@ Ownership scheduling annotates named-home releases from its owner and place fact
 
 A moved producer selects its destination only on paths through that write. Sibling destinations coexist at a join. A displaced generation cannot alias its replacement. Original parameters retain their parameter home on paths where they were not moved. Return and loop-exit scheduling uses generations live at that point, so sibling paths cannot change fallthrough cleanup.
 
-Ownership scheduling, cleanup validation, inspection, and the current backend consume the same read-only analysis. Uniform current bodies retain their existing emission path and runtime ABI. Stale or displaced-target schedules return an internal error rather than selecting an arbitrary home.
+Ownership scheduling, cleanup validation, inspection, and the current backend consume the same read-only analysis. Uniform current bodies retain their existing emission path and runtime ABI. Exact-generation releases of displaced producers remain valid when their value storage is retained. Stale schedules, including displaced targets without a live exact generation, return an internal error rather than selecting an arbitrary home.
 
 `CleanupPlan` requires the exact Flow identity, layout context, and sidecar content integrity. Public plan resolution accepts only sealed candidate sidecars. A failed candidate analysis or validation publishes neither a new Flow nor new cleanup.
 
@@ -146,7 +146,7 @@ Unit and malformed-input coverage:
 - failed transformation preserving the previous verified body, consumers, firing points, and cleanup;
 - block renumbering preserving execution; add edge-splitting and supported-simplification coverage when those transformations exist;
 - shared producers moved to different destinations on disjoint arms;
-- per-point and per-edge cleanup storage, stale schedules, and displaced-target rejection.
+- per-point and per-edge cleanup storage, accepted exact-generation releases of displaced producers with retained storage, and rejection of stale displaced-target schedules.
 
 End-to-end coverage:
 

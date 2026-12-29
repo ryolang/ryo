@@ -98,7 +98,7 @@
 //! verdict.
 
 use super::FlowRegions;
-use super::{Ownership, flow_owner_place, parameter_owner_place};
+use super::{Ownership, flow_owner_place, parameter_backed_saved_read_home, parameter_owner_place};
 use ryo_core::flow::ValueId;
 pub(crate) use ryo_core::flow::fire_points::FirePoint as Point;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
@@ -625,6 +625,7 @@ pub(crate) fn place_roots(
         let seated = flow
             .temp_of(value)
             .or_else(|| flow.match_result(value))
+            .or_else(|| parameter_backed_saved_read_home(flow, value))
             .map(|p| p.0);
         if let Some(sp) = seated {
             let (ra, rb) = (find(parent, home.0), find(parent, sp));

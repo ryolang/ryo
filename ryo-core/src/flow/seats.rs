@@ -6,6 +6,30 @@ use crate::tir::TirTag;
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::ops::Deref;
 
+#[cfg(test)]
+thread_local! {
+    static ENTRY_METRICS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PEAK_ENTRY_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn measure_retained_entries(entries: &[Option<SeatState>]) {
+    if !ENTRY_METRICS_ENABLED.with(std::cell::Cell::get) {
+        return;
+    }
+    let records = entries
+        .iter()
+        .flatten()
+        .map(|state| {
+            state.current.len()
+                + state.read_generations.len()
+                + state.uninitialized.len()
+                + state.seats.len()
+        })
+        .sum::<usize>();
+    PEAK_ENTRY_RECORDS.with(|peak| peak.set(peak.get().max(records)));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Seat {
     Value(ValueId),
@@ -368,7 +392,80 @@ impl SeatAnalysis {
         entries[flow.entry.0 as usize] = Some(initial.clone());
         let mut sparse_entries: Vec<Option<u32>> = (0..flow.blocks.len()).map(|_| None).collect();
         sparse_entries[flow.entry.0 as usize] = Some(0);
-        let mut pending = VecDeque::from([flow.entry]);
+        let iterative_cfg = flow.terms.iter().any(|term| {
+            matches!(
+                term,
+                Terminator::While { .. }
+                    | Terminator::For { .. }
+                    | Terminator::Switch { .. }
+                    | Terminator::Backedge { .. }
+                    | Terminator::Continue { .. }
+            )
+        });
+        let iterative_states = vec![iterative_cfg; flow.blocks.len()];
+        let mut pending = VecDeque::new();
+        let mut pending_counts = vec![0usize; flow.blocks.len()];
+        let mut remaining_predecessors = vec![0usize; flow.blocks.len()];
+        let mut processed_once = vec![false; flow.blocks.len()];
+        if iterative_cfg {
+            // Fixed-point propagation can revisit any block in an iterative CFG.
+            pending.push_back(flow.entry);
+            pending_counts[flow.entry.0 as usize] = 1;
+            for source in (0..flow.blocks.len()).map(|index| BlockId(index as u32)) {
+                for &target in flow.successors(source) {
+                    remaining_predecessors[target.0 as usize] += 1;
+                }
+            }
+        } else {
+            // Topological propagation processes every acyclic predecessor before
+            // its successors, so a completed entry has no later merge consumer.
+            let mut reachable = vec![false; flow.blocks.len()];
+            reachable[flow.entry.0 as usize] = true;
+            let mut reachable_count = 1;
+            let mut stack = vec![flow.entry];
+            while let Some(block) = stack.pop() {
+                for &successor in flow.successors(block) {
+                    if !reachable[successor.0 as usize] {
+                        reachable[successor.0 as usize] = true;
+                        reachable_count += 1;
+                        stack.push(successor);
+                    }
+                }
+            }
+            for source in (0..flow.blocks.len())
+                .map(|index| BlockId(index as u32))
+                .filter(|block| reachable[block.0 as usize])
+            {
+                for &target in flow.successors(source) {
+                    if reachable[target.0 as usize] {
+                        remaining_predecessors[target.0 as usize] += 1;
+                    }
+                }
+            }
+            let mut indegree = remaining_predecessors.clone();
+            let mut ready = VecDeque::from([flow.entry]);
+            let mut scheduled = 0;
+            while let Some(block) = ready.pop_front() {
+                scheduled += 1;
+                pending.push_back(block);
+                pending_counts[block.0 as usize] = 1;
+                for &successor in flow.successors(block) {
+                    if !reachable[successor.0 as usize] {
+                        continue;
+                    }
+                    let predecessor_count = &mut indegree[successor.0 as usize];
+                    *predecessor_count -= 1;
+                    if *predecessor_count == 0 {
+                        ready.push_back(successor);
+                    }
+                }
+            }
+            if scheduled != reachable_count {
+                return Err("acyclic cleanup seat propagation did not schedule every block".into());
+            }
+        }
+        #[cfg(test)]
+        measure_retained_entries(&entries);
         let mut joins = 0usize;
         let value_count = flow.values().len() + flow.values().params().len();
         let join_limit = flow
@@ -391,9 +488,18 @@ impl SeatAnalysis {
             .saturating_add(1);
 
         while let Some(block) = pending.pop_front() {
+            pending_counts[block.0 as usize] -= 1;
+            let first_visit = !processed_once[block.0 as usize];
+            processed_once[block.0 as usize] = true;
             let entry = entries[block.0 as usize]
-                .clone()
+                .take()
                 .expect("scheduled block has an entry state");
+            if remaining_predecessors[block.0 as usize] > 0
+                || pending_counts[block.0 as usize] > 0
+                || iterative_states[block.0 as usize]
+            {
+                entries[block.0 as usize] = Some(entry.clone());
+            }
             let sparse_entry =
                 sparse_entries[block.0 as usize].expect("scheduled block has a sparse entry state");
             let (block_states, final_state) = simulate_block(
@@ -410,6 +516,11 @@ impl SeatAnalysis {
             state_ids[block.0 as usize] = block_state;
             sparse_entries[block.0 as usize] = Some(block_state);
             for &successor in flow.successors(block) {
+                if first_visit {
+                    let remaining = &mut remaining_predecessors[successor.0 as usize];
+                    debug_assert!(*remaining > 0, "processed an uncounted Flow edge");
+                    *remaining -= 1;
+                }
                 let edge = edge_state(
                     flow,
                     &relevance,
@@ -435,7 +546,7 @@ impl SeatAnalysis {
                         }
                         (next, changed)
                     }
-                    _ => {
+                    (None, None) => {
                         let sparse =
                             BlockStates::from_final(Some(block_state), &final_state, &edge, 1);
                         let id = states.len() as u32;
@@ -443,16 +554,32 @@ impl SeatAnalysis {
                         sparse_slot.replace(id);
                         (edge, true)
                     }
+                    _ => {
+                        return Err(format!(
+                            "cleanup seat state for {successor:?} was discarded before its final merge"
+                        ));
+                    }
                 };
-                *slot = Some(next);
+                if changed
+                    || remaining_predecessors[successor.0 as usize] > 0
+                    || pending_counts[successor.0 as usize] > 0
+                    || iterative_states[successor.0 as usize]
+                {
+                    *slot = Some(next);
+                }
                 if changed {
                     joins = joins.saturating_add(1);
                     if joins > join_limit {
                         return Err("cleanup seat analysis did not converge".into());
                     }
-                    pending.push_back(successor);
+                    if iterative_cfg {
+                        pending.push_back(successor);
+                        pending_counts[successor.0 as usize] += 1;
+                    }
                 }
             }
+            #[cfg(test)]
+            measure_retained_entries(&entries);
         }
 
         for (index, block_state) in state_ids.iter_mut().enumerate() {
@@ -914,7 +1041,14 @@ fn process_step(
                     .read
                     .is_some_and(|place| matches!(flow.place(place), Place::Param { .. }))
             });
-        let destination_value = place_value(flow.place(write.place));
+        let destination_value = if parameter_sourced
+            && write.kind == WriteKind::Replace
+            && saved_read_outlives_write(flow, write.place, inst)
+        {
+            inst
+        } else {
+            place_value(flow.place(write.place))
+        };
         let self_seat = flow
             .step_of(value)
             .and_then(|step| step.facts.read)
@@ -1145,6 +1279,18 @@ fn transfers_at(
     transfer_sites.get(&site).into_iter().flatten().copied()
 }
 
+fn saved_read_outlives_write(flow: &Flow, home: PlaceId, write: ValueId) -> bool {
+    let write_order = flow.order_of(write).unwrap_or(0);
+    flow.steps.iter().any(|step| {
+        if step.facts.read != Some(home) || flow.order_of(step.inst).unwrap_or(0) >= write_order {
+            return false;
+        }
+        flow.uses_of(step.inst)
+            .iter()
+            .any(|usage| flow.order_of(usage.user).unwrap_or(0) > write_order)
+    })
+}
+
 fn initializer_is_view(flow: &Flow, inst: ValueId, tag: TirTag) -> bool {
     let value = match tag {
         TirTag::VarDecl => flow.values().var_decl_view(inst).initializer,
@@ -1359,7 +1505,7 @@ fn merge(mut left: SeatState, right: SeatState) -> SeatState {
 mod tests {
     use super::*;
 
-    fn sequential_scope_history(depth: usize) -> (usize, SeatAnalysis, Flow, Vec<ValueId>) {
+    fn sequential_scope_history(depth: usize) -> (usize, usize, SeatAnalysis, Flow, Vec<ValueId>) {
         let mut pool = crate::types::InternPool::new();
         let main = pool.intern_str("main");
         let str_ty = pool.str_();
@@ -1407,7 +1553,11 @@ mod tests {
             });
         }
         cleanup.seal();
+        ENTRY_METRICS_ENABLED.with(|enabled| enabled.set(true));
+        PEAK_ENTRY_RECORDS.with(|peak| peak.set(0));
         let analysis = SeatAnalysis::analyze(&flow, &cleanup).expect("sequential scope analysis");
+        ENTRY_METRICS_ENABLED.with(|enabled| enabled.set(false));
+        let peak_entries = PEAK_ENTRY_RECORDS.with(std::cell::Cell::get);
         let records = analysis
             .states
             .iter()
@@ -1417,16 +1567,20 @@ mod tests {
                     + states.uninitialized.entries.len()
             })
             .sum();
-        (records, analysis, flow, declarations)
+        (records, peak_entries, analysis, flow, declarations)
     }
 
     #[test]
     fn sequential_scope_histories_stay_sparse_and_preserve_state_at() {
-        let (small, _, _, _) = sequential_scope_history(6);
-        let (large, analysis, flow, declarations) = sequential_scope_history(12);
+        let (small, small_entries, _, _, _) = sequential_scope_history(6);
+        let (large, large_entries, analysis, flow, declarations) = sequential_scope_history(12);
         assert!(
             large <= small * 3,
             "sequential scope history records must stay linear: N=6 {small}, N=12 {large}"
+        );
+        assert!(
+            large_entries <= small_entries * 3,
+            "retained entry records must stay linear: N=6 {small_entries}, N=12 {large_entries}"
         );
         for declaration in declarations {
             let block = flow.step_block_of(declaration).expect("declaration block");

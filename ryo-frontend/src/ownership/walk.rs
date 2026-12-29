@@ -166,20 +166,27 @@ fn region_successors(flow: &Flow, b: BlockId) -> Vec<BlockId> {
 /// loop body regions, document-order ranks).
 #[derive(Default)]
 struct SavedReadUses {
-    reads: Vec<(u32, u32)>,
+    reads: Vec<(u32, u32, ValueId, bool)>,
     latest_before: Vec<u32>,
 }
 
 impl SavedReadUses {
     fn build(flow: &Flow) -> HashMap<PlaceId, Self> {
-        let mut by_home: HashMap<PlaceId, Vec<(u32, u32)>> = HashMap::new();
+        let mut by_home: HashMap<PlaceId, Vec<(u32, u32, ValueId)>> = HashMap::new();
+        let mut replacements: HashMap<PlaceId, Vec<u32>> = HashMap::new();
         for step in &flow.steps {
             #[cfg(test)]
             SAVED_READ_SCANNED_STEPS.set(SAVED_READ_SCANNED_STEPS.get() + 1);
+            let order = flow.order_of(step.inst).unwrap_or(0);
+            if let Some(write) = step.facts.write
+                && write.kind == ryo_core::flow::WriteKind::Replace
+            {
+                replacements.entry(write.place).or_default().push(order);
+            }
             let Some(home) = step.facts.read else {
                 continue;
             };
-            let read_order = flow.order_of(step.inst).unwrap_or(0);
+            let read_order = order;
             let latest_use = flow
                 .uses_of(step.inst)
                 .iter()
@@ -190,16 +197,27 @@ impl SavedReadUses {
                 by_home
                     .entry(home)
                     .or_default()
-                    .push((read_order, latest_use));
+                    .push((read_order, latest_use, step.inst));
             }
         }
         by_home
             .into_iter()
-            .map(|(home, mut reads)| {
-                reads.sort_unstable_by_key(|&(read_order, _)| read_order);
+            .map(|(home, reads)| {
+                let mut replacement_orders = replacements.remove(&home).unwrap_or_default();
+                replacement_orders.sort_unstable();
+                let mut reads: Vec<_> = reads
+                    .into_iter()
+                    .map(|(read_order, latest_use, read)| {
+                        let next = replacement_orders.partition_point(|&order| order <= read_order);
+                        let replaced = next < replacement_orders.len()
+                            && latest_use > replacement_orders[next];
+                        (read_order, latest_use, read, replaced)
+                    })
+                    .collect();
+                reads.sort_unstable_by_key(|&(read_order, _, _, _)| read_order);
                 let mut latest_before = Vec::with_capacity(reads.len());
                 let mut latest = 0;
-                for &(_, latest_use) in &reads {
+                for &(_, latest_use, _, _) in &reads {
                     latest = latest.max(latest_use);
                     latest_before.push(latest);
                 }
@@ -214,11 +232,27 @@ impl SavedReadUses {
             .collect()
     }
 
-    fn used_after(&self, replacement_order: u32) -> bool {
+    fn used_after(
+        &self,
+        replacement_order: u32,
+        owner_at_read: &[Option<Owner>],
+        old_owner: Owner,
+    ) -> bool {
         let index = self
             .reads
-            .partition_point(|&(read_order, _)| read_order < replacement_order);
-        index > 0 && self.latest_before[index - 1] > replacement_order
+            .partition_point(|&(read_order, _, _, _)| read_order < replacement_order);
+        index > 0
+            && self.latest_before[index - 1] > replacement_order
+            && self.reads[..index].iter().any(|&(_, latest_use, read, _)| {
+                latest_use > replacement_order
+                    && Ownership::dense_get(owner_at_read, read) == Some(old_owner)
+            })
+    }
+
+    fn was_replaced(&self, read_order: u32) -> bool {
+        self.reads
+            .binary_search_by_key(&read_order, |&(order, _, _, _)| order)
+            .is_ok_and(|index| self.reads[index].3)
     }
 }
 
@@ -718,12 +752,14 @@ impl<'a> Walk<'a> {
             TirTag::Var => self.analyze_var_read(own, r, dead),
             TirTag::Slice => {
                 check_operands_moved(self.regions, self.pool, own, sink, r);
+                self.register_view_projection(own, r);
                 if let TirData::Slice { base, .. } = inst.data {
                     self.record_promo_candidate(own, r, base);
                 }
             }
             TirTag::ToView => {
                 check_operands_moved(self.regions, self.pool, own, sink, r);
+                self.register_view_projection(own, r);
                 if let TirData::UnOp(operand) = inst.data {
                     self.record_promo_candidate(own, r, operand);
                 }
@@ -749,16 +785,40 @@ impl<'a> Walk<'a> {
             _ => check_operands_moved(self.regions, self.pool, own, sink, r),
         }
         self.last_inst = Some(r);
+        if !own.root_owner.is_empty() {
+            self.flow
+                .values()
+                .walk_child_operands(r, &mut |operand| {
+                    if operand.is_param() || !self.pool.is_view(self.regions.ty(operand)) {
+                        return Ok(());
+                    }
+                    if Ownership::dense_get(&own.view_defer_loop, operand).is_none()
+                        && Ownership::dense_get(&own.view_last_use, operand) == Some(r)
+                    {
+                        let owner =
+                            Owner(own.inst_place[operand.index()].expect("view owner place"));
+                        own.pending_dying.push(owner);
+                    }
+                    Ok(())
+                })
+                .expect("verified Flow operands");
+        }
         if self.is_root[r.index()] {
             drain_dying_views(own);
         }
     }
 
-    fn saved_read_used_after(&self, home: ryo_core::flow::PlaceId, site: ValueId) -> bool {
+    fn saved_read_used_after(
+        &self,
+        own: &Ownership,
+        home: ryo_core::flow::PlaceId,
+        site: ValueId,
+        old_owner: Owner,
+    ) -> bool {
         let replacement_order = self.flow.order_of(site).unwrap_or(0);
         self.saved_reads
             .get(&home)
-            .is_some_and(|reads| reads.used_after(replacement_order))
+            .is_some_and(|reads| reads.used_after(replacement_order, &own.owner_at_read, old_owner))
     }
 
     /// Fresh owned producer (concat result, call result, literal, …):
@@ -814,7 +874,7 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            let owner = rebind_to_init(own, home, init, self.flow);
+            let owner = rebind_to_init(own, home, init, r, self.flow);
             own.owner_at_write.insert(r, owner);
         } else if self.pool.is_view(init_ty) {
             // P3 (final spec §3.2): binding a slice registers a
@@ -912,7 +972,7 @@ impl<'a> Walk<'a> {
                         "mutate",
                         Some(self.regions.binding_name(view.id)),
                     );
-                    if !self.saved_read_used_after(home, r) {
+                    if !self.saved_read_used_after(own, home, r, old_owner) {
                         // `tirref` (not `inst_tirref`): an inout param's old
                         // owner is a `Param`, resolved here to its virtual
                         // ref — codegen caches that ref's repr at the
@@ -965,7 +1025,7 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            let owner = rebind_to_init(own, home, view.value, self.flow);
+            let owner = rebind_to_init(own, home, view.value, r, self.flow);
             own.owner_at_write.insert(r, owner);
             let loop_carried = self
                 .active_loop_carried_homes
@@ -1580,6 +1640,17 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn register_view_projection(&self, own: &mut Ownership, view: ValueId) {
+        let outlives_statement = match Ownership::dense_get(&own.view_last_use, view) {
+            Some(last_use) => self.flow.statement_root(view) != self.flow.statement_root(last_use),
+            None => true,
+        };
+        if outlives_statement {
+            let view_owner = own.underlying_owner(view);
+            register_projection(own, self.regions, self.flow, self.pool, view, view_owner);
+        }
+    }
+
     /// Aliasing read: the step's `read` fact names the binding home
     /// place; the owner live in that home is recorded for the
     /// post-walk last-use passes (replacing `collect_last_uses`), and a
@@ -1602,6 +1673,19 @@ impl<'a> Walk<'a> {
             // Snapshot owner-at-read so the post-walk passes anchor to
             // the owner live *at this read*.
             Ownership::dense_set(&mut own.owner_at_read, r, owner);
+            if self
+                .saved_reads
+                .get(&read)
+                .is_some_and(|reads| reads.was_replaced(self.order(r)))
+            {
+                own.replaced_read_homes.insert(read);
+                let generation = own
+                    .current_generations
+                    .get(&read)
+                    .copied()
+                    .unwrap_or_else(|| owner.value(self.flow));
+                Ownership::dense_set(&mut own.generation_at_read, r, generation);
+            }
         } else if self.pool.is_view(inst.ty) {
             // P4 lift (final spec §3.2): record the read; when it is
             // the projection's precomputed last use (and not
@@ -1618,6 +1702,16 @@ impl<'a> Walk<'a> {
                 own.pending_dying.push(owner);
             }
         }
+        let last_use_key = |owner: Owner| {
+            if owner == Owner(read) && own.replaced_read_homes.contains(&read) {
+                own.current_generations
+                    .get(&read)
+                    .copied()
+                    .unwrap_or_else(|| owner.value(self.flow))
+            } else {
+                owner.value(self.flow)
+            }
+        };
         // Last-use recording (old `collect_last_uses` semantics): by
         // NAME, latest DOCUMENT-order read wins; the per-read owner
         // snapshot keys the owner-level map (a Param owner lands under
@@ -1631,7 +1725,7 @@ impl<'a> Walk<'a> {
                 // plain insert.
                 self.last_read_by_name.insert(name, r);
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    self.last_use.insert(o.value(self.flow), r);
+                    self.last_use.insert(last_use_key(o), r);
                 }
             } else {
                 // Dead continuation blocks walk after everything but
@@ -1647,7 +1741,7 @@ impl<'a> Walk<'a> {
                     self.last_read_by_name.insert(name, r);
                 }
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    let key = o.value(self.flow);
+                    let key = last_use_key(o);
                     let later = match self.last_use.get(&key) {
                         Some(&cur) => self.order(cur) < order,
                         None => true,

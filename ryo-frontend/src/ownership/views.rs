@@ -554,9 +554,25 @@ impl LivenessWalk {
     }
 }
 
-/// One pre-pass step: record a view-typed `Var` read against the view
-/// it aliases, then apply view-binding updates at declaration steps
-/// (the initializer/value steps ran earlier — block iteration order).
+fn record_latest_read(
+    flow: &Flow,
+    reads: &mut HashMap<ValueId, ValueId>,
+    view: ValueId,
+    read: ValueId,
+) {
+    let order = flow.order_of(read).unwrap_or(0);
+    let later = match reads.get(&view) {
+        Some(&current) => flow.order_of(current).unwrap_or(0) < order,
+        None => true,
+    };
+    if later {
+        reads.insert(view, read);
+    }
+}
+
+/// One pre-pass step: record direct view operands and view-typed `Var`
+/// reads, then apply view-binding updates at declaration steps (the
+/// initializer/value steps ran earlier — block iteration order).
 fn liveness_step(
     regions: &FlowRegions,
     flow: &Flow,
@@ -566,23 +582,23 @@ fn liveness_step(
     reads: &mut HashMap<ValueId, ValueId>,
 ) {
     let inst = *regions.inst(r);
+    if !(pool.is_view(inst.ty) && matches!(inst.tag, TirTag::VarDecl | TirTag::Assign)) {
+        flow.values()
+            .walk_child_operands(r, &mut |operand| {
+                if !operand.is_param() && pool.is_view(regions.ty(operand)) {
+                    record_latest_read(flow, reads, operand, r);
+                }
+                Ok(())
+            })
+            .expect("verified Flow operands");
+    }
     if inst.tag == TirTag::Var
         && pool.is_view(inst.ty)
         && let TirData::Var(name) = inst.data
         && let Some(view_insts) = bindings.map.get(&name)
     {
-        // Latest DOCUMENT-order read wins — emission order, not visit
-        // order: dead continuation blocks walk late but emitted in
-        // place, and must not displace a live last use.
-        let order = flow.order_of(r).unwrap_or(0);
         for &view_inst in view_insts.iter().flatten() {
-            let later = match reads.get(&view_inst) {
-                Some(&cur) => flow.order_of(cur).unwrap_or(0) < order,
-                None => true,
-            };
-            if later {
-                reads.insert(view_inst, r);
-            }
+            record_latest_read(flow, reads, view_inst, r);
         }
     }
     match inst.tag {

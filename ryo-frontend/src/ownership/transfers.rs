@@ -23,7 +23,9 @@ pub(crate) fn check_use_moved(
     span: Span,
 ) {
     let owner = own.underlying_owner(operand);
-    if let Some(OwnerState::Moved { moved_at }) = own.states.get(&owner).cloned() {
+    if let Some(OwnerState::Moved { moved_at }) =
+        own.owner_state_at_operand(regions.flow(), operand, owner)
+    {
         let name = consumed_binding_name(regions, operand);
         sink.emit(
             Diag::error(span, DiagCode::UseAfterMove,
@@ -94,10 +96,9 @@ pub(crate) fn consume_underlying(
         return;
     }
     let underlying = own.underlying_owner(operand);
+    let saved_generation = own.saved_generation_at_operand(regions.flow(), operand, underlying);
     let mut state = own
-        .states
-        .get(&underlying)
-        .cloned()
+        .owner_state_at_operand(regions.flow(), operand, underlying)
         .unwrap_or(OwnerState::NotTracked);
     // A Valid value currently bound to an `inout str` param escapes
     // through the write-back pointer — treat it as borrowed at consume
@@ -107,8 +108,13 @@ pub(crate) fn consume_underlying(
     }
     match state {
         OwnerState::Valid => {
-            own.states
-                .insert(underlying, OwnerState::Moved { moved_at: span });
+            if let Some(generation) = saved_generation {
+                own.displaced_generation_states
+                    .insert(generation, OwnerState::Moved { moved_at: span });
+            } else {
+                own.states
+                    .insert(underlying, OwnerState::Moved { moved_at: span });
+            }
             own.owner_hazards.push((underlying, site, HazardKind::Move));
         }
         OwnerState::Borrowed => {

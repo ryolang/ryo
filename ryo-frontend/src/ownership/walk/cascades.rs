@@ -408,6 +408,7 @@ pub(crate) fn rebind_to_init(
     own: &mut Ownership,
     home: PlaceId,
     init: ValueId,
+    write: ValueId,
     flow: &Flow,
 ) -> Owner {
     // A read whose source home is itself the live owner must seat a
@@ -434,6 +435,7 @@ pub(crate) fn rebind_to_init(
         own.states.insert(owner, OwnerState::Valid);
     }
     own.current_owner.insert(home, owner);
+    own.current_generations.insert(home, write);
     owner
 }
 

@@ -10,7 +10,7 @@
 use super::FlowRegions;
 use super::{
     DeadStoreAnalysis, HazardKind, Owner, Ownership, ancestor_branches_of, anchored_drops,
-    defer_anchor_where, drop_anchor,
+    defer_anchor_where, drop_anchor, indexed_anchored_drops,
 };
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
@@ -693,7 +693,7 @@ fn suppress_exit_frees_covered_later(
     // only on paths that reach it, so it cannot cover skipped arms or
     // zero-iteration loops.
     for &(i, after, binding) in candidates {
-        let covered = anchored_drops(sidecar).enumerate().any(|(j, fp2)| {
+        let covered = indexed_anchored_drops(sidecar).any(|(j, fp2)| {
             j != i
                 && !drop.contains(&j)
                 && !matches!(
@@ -753,7 +753,7 @@ fn use_current_home_after_displacement(
                 })
                 .map(|index| ryo_core::flow::PlaceId(index as u32))
         });
-        let redundant_at_anchor = anchored_drops(sidecar).enumerate().any(|(j, fp2)| {
+        let redundant_at_anchor = indexed_anchored_drops(sidecar).any(|(j, fp2)| {
             j != i
                 && !drop.contains(&j)
                 && drop_anchor(fp2) == anchor
@@ -790,8 +790,7 @@ pub(crate) fn suppress_redundant_exit_frees(
         ) && regions.contains(after, target)
     };
     // Exit-anchored Frees of named binding regions, in schedule order.
-    let candidates: Vec<(usize, ValueId, ValueId)> = anchored_drops(sidecar)
-        .enumerate()
+    let candidates: Vec<(usize, ValueId, ValueId)> = indexed_anchored_drops(sidecar)
         .filter(|(_, fp)| is_exit_anchor(drop_anchor(fp), fp.target))
         .filter_map(|(i, fp)| binding_of(fp.target).map(|b| (i, drop_anchor(fp), b)))
         .collect();
@@ -917,6 +916,16 @@ pub(crate) fn canonicalize_current_home_releases(
                 )
                 && !regions.contains(loop_inst, later_anchor)
                 && anchored_after(regions, order, later_anchor, anchor)
+                && flow
+                    .step_block_of(anchor)
+                    .or_else(|| flow.term_block_of(anchor))
+                    .zip(
+                        flow.step_block_of(later_anchor)
+                            .or_else(|| flow.term_block_of(later_anchor)),
+                    )
+                    .is_some_and(|(jump_block, later_block)| {
+                        every_return_path_passes_through(flow, jump_block, later_block)
+                    })
         });
         if covered {
             covered_jumps.insert(index);
