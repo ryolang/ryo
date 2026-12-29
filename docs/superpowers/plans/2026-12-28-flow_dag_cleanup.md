@@ -267,10 +267,14 @@ Use `is_statement_root` for `following_assignments` and `last_body_value`. Repla
 For union coercion, match the specific call-argument use:
 
 ```rust
-let borrow_use = flow.uses_of(coercion).any(|site| {
-    site.user == call
-        && matches!(site.kind, UseKind::Operand { index } if call.args.at(index as usize) == coercion)
-        && call.modes.get(index as usize) == Some(ParamMode::Borrow)
+let borrow_use = flow.uses_of(coercion).iter().any(|site| {
+    site.user == call_id
+        && matches!(
+            site.kind,
+            UseKind::Operand { index }
+                if call_view.args.at(index as usize) == coercion
+                    && call_view.modes.get(index as usize) == Some(ParamMode::Borrow)
+        )
 });
 ```
 
@@ -428,13 +432,17 @@ fn storage_options_at(
 ) -> Result<Vec<Option<ReleaseStorage>>, String> {
     let state = self.state_at(point)?;
     if let Some(home) = drop.binding {
+        let mut options = Vec::new();
         if state.uninitialized.contains(&home) {
-            return Ok(vec![None]);
+            options.push(None);
         }
         if state.current.get(&home).is_some_and(|values| !values.is_empty()) {
-            return Ok(vec![Some(ReleaseStorage::Binding(home))]);
+            options.push(Some(ReleaseStorage::Binding(home)));
         }
-        return Err(format!("release home {home:?} has no generation at {point:?}"));
+        if options.is_empty() {
+            return Err(format!("release home {home:?} has no generation at {point:?}"));
+        }
+        return Ok(options);
     }
     let seats = state.seats.get(&drop.target).ok_or_else(|| {
         format!("release target {:?} is not live at {point:?}", drop.target)

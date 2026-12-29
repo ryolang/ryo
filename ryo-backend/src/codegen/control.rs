@@ -1,8 +1,8 @@
 //! Flow-block emission driver: the backend lowers a function
 //! body by walking its canonical Flow IR in DFS pre-order from the entry.
-//! Empty single-predecessor Goto chains share a Cranelift block; every
-//! other reachable Flow block gets its own. Per-step evaluation uses the
-//! `eval_inst` family, with an exhaustive terminator handler per block.
+//! Empty single-predecessor Goto chains without edge cleanup share a
+//! Cranelift block; every other reachable Flow block gets its own. Per-step
+//! evaluation uses the `eval_inst` family, with an exhaustive terminator handler per block.
 //! The TIR statement lists are never traversed to
 //! discover executable branches, scopes, or cleanup paths; TIR remains
 //! readable for spans, types, and operation payloads.
@@ -109,7 +109,8 @@ impl<M: Module> Codegen<M> {
         // when each target is the next block in emission order. Skipping over
         // a sibling arm would run the join's scope restoration before that arm.
         // Every Flow block still emits its joins, drops, steps, and arm result
-        // writes in the same order; only the internal jump vanishes.
+        // writes in the same order; only the internal jump vanishes. Edges with
+        // cleanup stay split so their cleanup blocks always jump forward.
         let mut coalesced_succ = vec![None; block_count];
         let mut region_head: Vec<BlockId> = flow.forward_order().collect();
         for head in flow.forward_order() {
@@ -130,6 +131,7 @@ impl<M: Module> Codegen<M> {
                 if flow.blocks[target.0 as usize].unreachable
                     || flow.predecessors(target).len() != 1
                     || position[target.0 as usize] != position[current.0 as usize] + 1
+                    || ctx.fire_at_edge.contains_key(&(current, target))
                 {
                     break;
                 }

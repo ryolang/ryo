@@ -567,7 +567,7 @@ impl ValueTable {
         }
         match inst.tag {
             crate::tir::TirTag::Match => {
-                let view = self.match_view(id);
+                let view = self.try_match_view(id)?;
                 f(view.scrutinee)?;
                 for arm in view.arms() {
                     if let crate::tir::MatchBodyView::Expr(body) = arm.body {

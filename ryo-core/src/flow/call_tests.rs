@@ -160,6 +160,58 @@ fn mutating_and_borrow_call_replacements_reject_callee_changes() {
 }
 
 #[test]
+fn call_replacements_reject_inout_borrow_mode_changes() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let callee = pool.intern_str("callee");
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let initial = b.int_const(1, int, Span::EMPTY);
+    let declaration = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("value"),
+        true,
+        int,
+        initial,
+        Span::EMPTY,
+    );
+    let inout_arg = b.var(crate::tir::BindingId::from_index(0), int, Span::EMPTY);
+    let inout_call = b.call(
+        DeclId::NONE,
+        callee,
+        &[inout_arg],
+        &[ParamMode::Inout],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let inout_stmt = b.unary(TirTag::ExprStmt, pool.void(), inout_call, Span::EMPTY);
+    let borrow_arg = b.var(crate::tir::BindingId::from_index(0), int, Span::EMPTY);
+    let borrow_call = b.call(
+        DeclId::NONE,
+        callee,
+        &[borrow_arg],
+        &[ParamMode::Borrow],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let borrow_stmt = b.unary(TirTag::ExprStmt, pool.void(), borrow_call, Span::EMPTY);
+    let tir = b.finish(&[declaration, inout_stmt, borrow_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    for (target, replacement) in [(inout_call, borrow_call), (borrow_call, inout_call)] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("inout and borrow modes cannot exchange mutation behavior");
+        assert!(error.contains("signature"), "{error}");
+    }
+}
+
+#[test]
 fn inout_call_replacement_rebuilds_mutation_storage() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");

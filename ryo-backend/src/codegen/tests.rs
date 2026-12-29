@@ -730,8 +730,8 @@ fn cleanup_executes_without_optional_optimizations() {
 
 #[test]
 fn split_releases_preserve_promotion_and_inline_indices() {
-    let src = "fn finish(choice: bool, text: str):\n\towned = \"original payload that needs heap storage\" + \"!\"\n\tprint(owned)\n\tif choice:\n\t\tprint(\"then\")\n\telse:\n\t\tprint(\"else\")\n\tview = text[0:1]\n\tprint(view)\n\tprint(int_to_str(42))\n\nfn main():\n\tfinish(true, \"abc\")\n\tfinish(false, \"abc\")\n";
-    let (tirs, flows, context, mut sidecar) = analyze(src);
+    let src = "fn finish(choice: bool, text: str):\n\tsource = int_to_str(0) + \" shared heap payload that needs cleanup\"\n\tmatch choice:\n\t\ttrue:\n\t\t\tx = source\n\t\t\tprint(x)\n\t\tfalse:\n\t\t\ty = source\n\t\t\tprint(y)\n\tview = text[0:1]\n\tprint(view)\n\tprint(int_to_str(42))\n\nfn main():\n\tfinish(true, \"abc\")\n\tfinish(false, \"abc\")\n";
+    let (tirs, flows, context, sidecar) = analyze(src);
     let pool = context.pool();
     let finish = tirs
         .iter()
@@ -739,74 +739,36 @@ fn split_releases_preserve_promotion_and_inline_indices() {
         .expect("finish body");
     let tir = &tirs[finish];
     let flow = &flows[finish];
-    let (owned, if_stmt, inline_drop) = {
-        let cleanup = sidecar.function(tir.decl).expect("finish cleanup");
-        assert!(
-            !cleanup.promotion_frees.is_empty(),
-            "the view base must schedule promotion cleanup: {cleanup:?}"
-        );
-        let owned = (1..tir.instructions.len() as u32)
-            .map(ryo_core::tir::TirRef::from_raw)
-            .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
-            .map(|r| tir.var_decl_view(r).initializer)
-            .expect("owned producer");
-        let if_stmt = (1..tir.instructions.len() as u32)
-            .map(ryo_core::tir::TirRef::from_raw)
-            .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
-            .expect("if statement");
-        let inline_drop = cleanup
-            .drops
-            .iter()
-            .find(|drop| {
-                let target = drop.target;
-                !target.is_param()
-                    && tir.inst(target.source()).tag == ryo_core::tir::TirTag::Call
-                    && pool.str(tir.call_view(target.source()).name) == "int_to_str"
-            })
-            .cloned()
-            .expect("provably-inline drop");
-        (owned, if_stmt, inline_drop)
-    };
-    let cleanup = sidecar.function_mut(tir.decl).expect("finish cleanup");
-    cleanup.drops.clear();
-    cleanup.drops.push(ryo_core::flow::DropOp {
-        position: ryo_core::flow::DropPosition::AfterStep {
-            inst: ryo_core::flow::ValueId::from_tir(if_stmt),
-        },
-        target: ryo_core::flow::ValueId::from_tir(owned),
-        binding: None,
-        span: ryo_core::span::Span::EMPTY,
-    });
-    cleanup.drops.push(inline_drop);
-    cleanup.seal();
     let cleanup = sidecar.function(tir.decl).expect("finish cleanup");
-    let mut plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+    assert!(
+        !cleanup.promotion_frees.is_empty(),
+        "the view base must schedule promotion cleanup: {cleanup:?}"
+    );
+    let source = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
+        .map(ryo_core::flow::ValueId::from_tir)
+        .expect("shared producer declaration");
+    let split_drop = cleanup
+        .drops
+        .iter()
+        .position(|drop| drop.target == source)
+        .expect("one logical shared-generation release");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
         .expect("split cleanup plan");
-    let heap = plan.releases_for(0).next().copied().expect("heap release");
-    let inline = plan
-        .releases_for(1)
-        .next()
-        .copied()
-        .expect("inline release");
-    let split_blocks = [ryo_core::flow::BlockId(0), ryo_core::flow::BlockId(1)];
-    plan.releases = split_blocks
-        .into_iter()
-        .map(|block| ryo_core::flow::cleanup::PlannedRelease {
-            position: ryo_core::flow::DropPosition::PreTerminator { block },
-            point: ryo_core::flow::fire_points::FirePoint {
-                block,
-                ordinal: flow.block_steps(block).len() as u32,
-            },
-            ..heap
-        })
-        .chain([inline])
-        .collect();
-    let split_drop = 0;
     assert_eq!(
         plan.releases_for(split_drop).count(),
         2,
         "the fixture must model two path-local releases of one logical drop: {:?}",
         plan.releases
+    );
+    let split_positions: Vec<_> = plan
+        .releases_for(split_drop)
+        .map(|release| release.position)
+        .collect();
+    assert_ne!(
+        split_positions[0], split_positions[1],
+        "the shared producer must be released on mutually exclusive paths"
     );
     let split_indices: Vec<usize> = plan
         .releases
@@ -1221,6 +1183,68 @@ fn coalesces_single_predecessor_empty_match_join_chains() {
 }
 
 #[test]
+fn coalesced_empty_edge_with_cleanup_stays_forward() {
+    let src = "error E\nfn find() -> E!int:\n\treturn E\nfn main():\n\towned = \"heap payload that needs cleanup\" + \"!\"\n\tprint(owned)\n\tvalue = find() catch as err:\n\t\tE: find() catch as err:\n\t\t\tE: 0\n\tassert(value == 0, \"nested match result\")\n";
+    let (tirs, flows, context, mut sidecar) = analyze(src);
+    let pool = context.pool();
+    let main = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "main")
+        .expect("main body");
+    let tir = &tirs[main];
+    let flow = &flows[main];
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
+        .expect("owned declaration");
+    let home = flow
+        .local_of_decl(ryo_core::flow::ValueId::from_tir(declaration))
+        .expect("owned home");
+    let (from, to) = flow
+        .forward_order()
+        .find_map(|from| {
+            if !flow.block_steps(from).is_empty() {
+                return None;
+            }
+            let ryo_core::flow::Terminator::Goto { target } = *flow.term(from) else {
+                return None;
+            };
+            (flow.predecessors(target).len() == 1).then_some((from, target))
+        })
+        .expect("an empty single-predecessor edge");
+    let cleanup = sidecar.function_mut(tir.decl).expect("main cleanup");
+    cleanup.drops.clear();
+    cleanup.drops.push(ryo_core::flow::DropOp {
+        position: ryo_core::flow::DropPosition::AfterEdge { from, to },
+        target: ryo_core::flow::ValueId::from_tir(declaration),
+        binding: Some(home),
+        span: ryo_core::span::Span::EMPTY,
+    });
+    cleanup.seal();
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        flow,
+        sidecar.function(tir.decl).expect("main cleanup"),
+        pool,
+    )
+    .expect("coalesced edge cleanup plan");
+    assert_eq!(plan.releases.len(), 1, "{:?}", plan.releases);
+    assert_eq!(
+        plan.releases[0].position,
+        ryo_core::flow::DropPosition::AfterEdge { from, to }
+    );
+
+    let mut codegen = Codegen::new_jit().expect("JIT");
+    codegen
+        .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
+        .expect("edge cleanup must produce a valid forward CFG");
+    let mut codegen = Codegen::new_jit().expect("execution JIT");
+    let (main, _) = codegen
+        .compile(&tirs, &flows, pool, &sidecar, false)
+        .expect("edge cleanup execution emission");
+    assert_eq!(codegen.execute(main, &[]).expect("execution"), 0);
+}
+
+#[test]
 fn coalescing_preserves_short_circuit_value_joins() {
     assert_jit_succeeds(
         "fn main():\n\tassert((false and false) == false, \"and short circuit\")\n\tassert((true or true) == true, \"or short circuit\")\n\tassert(true and (match true:\n\t\ttrue: true\n\t\tfalse: false\n\t), \"and rhs value\")\n\tassert(false or (match true:\n\t\ttrue: true\n\t\tfalse: false\n\t), \"or rhs value\")\n",
@@ -1352,7 +1376,7 @@ fn after_edge_buckets_do_not_dedup_distinct_paths() {
 
 #[test]
 fn bool_rhs_edge_fires_preterminator_and_forwards_value() {
-    let src = "fn run(choice: bool):\n\tfirst = \"first heap payload that needs cleanup\" + \"!\"\n\tsecond = \"second heap payload that needs cleanup\" + \"?\"\n\tif choice and choice:\n\t\t0\n\nfn main():\n\trun(true)\n";
+    let src = "fn run(choice: bool) -> bool:\n\tfirst = \"first heap payload that needs cleanup\" + \"!\"\n\tsecond = \"second heap payload that needs cleanup\" + \"?\"\n\treturn choice and choice\n\nfn main():\n\tassert(run(true), \"the RHS true value must reach the boolean join\")\n";
     let (tirs, flows, context, mut sidecar) = analyze(src);
     let pool = context.pool();
     let tir = &tirs[0];
@@ -1406,7 +1430,7 @@ fn bool_rhs_edge_fires_preterminator_and_forwards_value() {
     let clif = codegen
         .compile_and_dump_ir(&tirs, &flows, pool, &sidecar)
         .expect("rhs edge emission");
-    let run = clif_function(&clif, "function u0:0(i8)");
+    let run = clif_function(&clif, "function u0:0(i8) -> i8");
     assert_eq!(
         run.matches("call fn").count(),
         4,

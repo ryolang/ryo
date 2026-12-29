@@ -857,26 +857,26 @@ fn direct_parameter_declaration_then_reseat_uses_current_home() {
     let home = flow.resolve(local).expect("destination home");
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("declaration reseat cleanup must resolve");
-    for release in &plan.releases {
-        let drop = &sidecar.drops[release.drop];
-        if drop.target == decl {
-            assert_eq!(
-                drop.position,
-                ryo_core::flow::DropPosition::BeforeStep {
-                    inst: ValueId::from_tir(assignment)
-                },
-                "the old declaration value must be released before overwrite: {drop:?}"
-            );
-            assert_eq!(
-                release.storage,
-                ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
-            );
-        } else if drop.target == second {
-            assert_eq!(
-                release.storage,
-                ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
-            );
-        }
+    assert_eq!(
+        sidecar.free_on_reassign[assignment.index()],
+        Some(ValueId::from_tir(decl)),
+        "the old declaration value must be released before overwrite"
+    );
+    let replacement_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| sidecar.drops[release.drop].target == second)
+        .collect();
+    assert!(
+        !replacement_releases.is_empty(),
+        "the replacement requires a planned release: {:?}",
+        plan.releases
+    );
+    for release in replacement_releases {
+        assert_eq!(
+            release.storage,
+            ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        );
     }
 }
 
@@ -1263,16 +1263,36 @@ fn direct_parameter_declaration_conditional_reseat_storage() {
     let home = flow.resolve(local).expect("destination home");
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
         .expect("conditional declaration cleanup must resolve");
-    for release in &plan.releases {
-        let drop = &sidecar.drops[release.drop];
-        if drop.target == decl || drop.target == second {
-            assert_eq!(
-                release.storage,
-                ryo_core::flow::cleanup::ReleaseStorage::Binding(home),
-                "path-specific current-home storage expected for {drop:?}"
-            );
-        }
-    }
+    assert_eq!(
+        sidecar.free_on_reassign[assignment.index()],
+        Some(ValueId::from_tir(decl)),
+        "the replacement path must release the displaced declaration"
+    );
+    let final_release = plan
+        .releases
+        .iter()
+        .find(|release| {
+            let drop = &sidecar.drops[release.drop];
+            drop.target == decl && drop.binding == Some(home)
+        })
+        .expect("a current-home release must cover the untouched and replacement paths");
+    assert_eq!(
+        final_release.storage,
+        ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+    );
+    let generations = ryo_core::flow::SeatAnalysis::analyze(&flow, &sidecar)
+        .expect("conditional seat analysis")
+        .release_generations_at(
+            final_release.point,
+            home,
+            &sidecar.drops[final_release.drop],
+        )
+        .expect("conditional release generations");
+    assert!(
+        generations.contains(&ValueId::from_tir(decl))
+            && generations.contains(&ValueId::from_tir(second)),
+        "the final release must cover both conditional generations: {generations:?}"
+    );
 }
 
 #[test]

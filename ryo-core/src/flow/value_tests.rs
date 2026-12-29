@@ -102,6 +102,42 @@ fn inout_call_fixture() -> (Tir, InternPool, TirRef) {
 }
 
 #[test]
+fn child_operand_walk_rejects_malformed_match_payload() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let mut b = TirBuilder::new(main, vec![], int, Span::EMPTY);
+    let cond = b.bool_const(true, pool.bool_(), Span::EMPTY);
+    let body = b.int_const(1, int, Span::EMPTY);
+    let match_ = b.match_expr(
+        cond,
+        int,
+        &[crate::tir::TypedMatchArm {
+            span: Span::EMPTY,
+            discriminant: crate::tir::Discriminant::Wildcard,
+            bindings: &[],
+            guards: &[],
+            body: crate::tir::TypedMatchBody::Expr(body),
+        }],
+        Span::EMPTY,
+    );
+    let ret = b.unary(TirTag::Return, int, match_, Span::EMPTY);
+    let mut tir = b.finish(&[ret]);
+    let range = match tir.inst(match_).data {
+        TirData::Extra(range) => range,
+        _ => unreachable!(),
+    };
+    let last = (range.offset + range.len - 1) as usize;
+    tir.extra[last] = u32::MAX;
+    let values = ValueTable::from_tir(&tir);
+
+    let error = values
+        .walk_child_operands(ValueId::from_tir(match_), &mut |_| Ok(()))
+        .expect_err("malformed Match payloads must return Err instead of panicking");
+    assert!(error.contains("Match arm"), "{error}");
+}
+
+#[test]
 fn call_mutations_validate_after_tir_is_dropped() {
     let (tir, pool, _) = inout_call_fixture();
     let flow = Flow::build(&tir, &pool);

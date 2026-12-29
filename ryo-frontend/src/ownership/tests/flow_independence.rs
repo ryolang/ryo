@@ -398,6 +398,19 @@ fn match_arm_copies_do_not_create_warning_sites() {
         "only the if and loop copies should warn: {diags:?}"
     );
     assert!(materialize[0].span.start < materialize[1].span.start);
+    let call_sites: Vec<_> = src.match_indices("str(view)").collect();
+    assert_eq!(call_sites.len(), 3, "match, if, and loop call sites");
+    for (diag, (start, _)) in materialize.iter().zip(&call_sites[1..]) {
+        assert_eq!(
+            diag.span.start, *start,
+            "warning must point at the if or loop str(view) call: {diags:?}"
+        );
+        assert_eq!(
+            diag.span.end,
+            *start + "str(view)".len(),
+            "warning span must cover exactly the str(view) call: {diags:?}"
+        );
+    }
     assert_eq!(w0004_count(&diags), 0, "match-arm bytes copy: {diags:?}");
 }
 
