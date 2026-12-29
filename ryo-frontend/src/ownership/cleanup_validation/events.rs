@@ -385,36 +385,38 @@ impl EventCollector<'_> {
                     // harmless (an earlier IN on the same union — the
                     // synthetic per-match events below keep the switch and
                     // join discharges explicit).
-                    let producer = if transfer.target.is_param() {
+                    let arm_blocks: Vec<_> = if transfer.target.is_param() {
                         flow.joins
                             .iter()
                             .filter(|join| join.result == site)
                             .flat_map(|join| {
                                 &flow.join_args[join.args.start as usize..join.args.end as usize]
                             })
-                            .find_map(|argument| {
-                                flow.step_of(argument.value)
-                                    .is_some_and(|step| step.facts.read == Some(transfer.source))
-                                    .then_some(argument.value)
+                            .filter(|argument| {
+                                argument.value == transfer.target
+                                    || flow.step_of(argument.value).is_some_and(|step| {
+                                        step.facts.read == Some(transfer.source)
+                                    })
                             })
+                            .map(|argument| argument.source)
+                            .collect()
                     } else {
-                        Some(transfer.target)
-                    };
-                    let Some(producer) = producer else {
-                        continue;
-                    };
-                    let Some(arm_block) = flow.step_block_of(producer) else {
-                        continue;
+                        flow.step_block_of(transfer.target).into_iter().collect()
                     };
                     (
                         EventKind::TransferArm,
-                        vec![(
-                            Point {
-                                block: arm_block,
-                                ordinal: flow.block_steps(arm_block).len() as u32,
-                            },
-                            true,
-                        )],
+                        arm_blocks
+                            .into_iter()
+                            .map(|arm_block| {
+                                (
+                                    Point {
+                                        block: arm_block,
+                                        ordinal: flow.block_steps(arm_block).len() as u32,
+                                    },
+                                    true,
+                                )
+                            })
+                            .collect(),
                     )
                 }
                 TirTag::Call => (

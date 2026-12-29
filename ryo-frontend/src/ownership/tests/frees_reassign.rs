@@ -1221,3 +1221,47 @@ fn short_circuit_conditional_move_plans_only_live_edges() {
     );
     assert_ne!(home_releases[0].point.block, transfer_block);
 }
+
+#[test]
+fn unchanged_reseat_with_two_conditional_reads_covers_every_path() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn finish(choice: int, first: bool, second: bool):\n\tmut owned = make(0)\n\tif choice == 0:\n\t\towned = make(1)\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif first:\n\t\tprint(owned)\n\tif second:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0, false, false)\n\tfinish(0, false, true)\n\tfinish(0, true, false)\n\tfinish(0, true, true)\n\tfinish(1, false, false)\n\tfinish(1, false, true)\n\tfinish(1, true, false)\n\tfinish(1, true, true)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "all independent conditional-read outcomes must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let index = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let cleanup = sidecar.function(tirs[index].decl).expect("finish cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "each non-transferring path must release the unchanged generation exactly once: {cleanup:?}"
+        );
+    }
+    let flow = &flows[index];
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("two-conditional-read cleanup plan");
+    let owned = pool.find_str("owned").expect("owned name");
+    let declaration = (1..tirs[index].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| {
+            tirs[index].inst(r).tag == TirTag::VarDecl
+                && tirs[index].binding_name(tirs[index].var_decl_view(r).id) == owned
+        })
+        .expect("owned declaration");
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    assert!(
+        plan.releases.iter().any(
+            |release| release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+        ),
+        "the unchanged generation must retain executable cleanup: {:?}",
+        plan.releases
+    );
+}

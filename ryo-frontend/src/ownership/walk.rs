@@ -33,6 +33,16 @@ use ryo_core::tir::{BindingId, ParamMode, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BORROW_OPERAND_VISITS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+    pub(crate) static SAVED_READ_SCANNED_STEPS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
 mod cascades;
 
 use cascades::{analyze_if_cascade, check_operands_moved};
@@ -154,6 +164,64 @@ fn region_successors(flow: &Flow, b: BlockId) -> Vec<BlockId> {
 /// Per-function walk state: the Flow IR driver plus the tables the
 /// post-walk passes consume (last-use reads recorded during the walk,
 /// loop body regions, document-order ranks).
+#[derive(Default)]
+struct SavedReadUses {
+    reads: Vec<(u32, u32)>,
+    latest_before: Vec<u32>,
+}
+
+impl SavedReadUses {
+    fn build(flow: &Flow) -> HashMap<PlaceId, Self> {
+        let mut by_home: HashMap<PlaceId, Vec<(u32, u32)>> = HashMap::new();
+        for step in &flow.steps {
+            #[cfg(test)]
+            SAVED_READ_SCANNED_STEPS.set(SAVED_READ_SCANNED_STEPS.get() + 1);
+            let Some(home) = step.facts.read else {
+                continue;
+            };
+            let read_order = flow.order_of(step.inst).unwrap_or(0);
+            let latest_use = flow
+                .uses_of(step.inst)
+                .iter()
+                .map(|usage| flow.order_of(usage.user).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            if latest_use > read_order {
+                by_home
+                    .entry(home)
+                    .or_default()
+                    .push((read_order, latest_use));
+            }
+        }
+        by_home
+            .into_iter()
+            .map(|(home, mut reads)| {
+                reads.sort_unstable_by_key(|&(read_order, _)| read_order);
+                let mut latest_before = Vec::with_capacity(reads.len());
+                let mut latest = 0;
+                for &(_, latest_use) in &reads {
+                    latest = latest.max(latest_use);
+                    latest_before.push(latest);
+                }
+                (
+                    home,
+                    Self {
+                        reads,
+                        latest_before,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn used_after(&self, replacement_order: u32) -> bool {
+        let index = self
+            .reads
+            .partition_point(|&(read_order, _)| read_order < replacement_order);
+        index > 0 && self.latest_before[index - 1] > replacement_order
+    }
+}
+
 pub(crate) struct Walk<'a> {
     pub(crate) regions: &'a FlowRegions<'a>,
     pub(crate) flow: &'a Flow,
@@ -198,6 +266,7 @@ pub(crate) struct Walk<'a> {
     stmt_of: Vec<Option<ValueId>>,
     /// Explicit statement-root steps where dying projections drain.
     is_root: Vec<bool>,
+    saved_reads: HashMap<PlaceId, SavedReadUses>,
 }
 
 impl<'a> Walk<'a> {
@@ -252,6 +321,7 @@ impl<'a> Walk<'a> {
             region_scratch: Vec::new(),
             stmt_of,
             is_root,
+            saved_reads: SavedReadUses::build(flow),
         }
     }
 }
@@ -684,16 +754,11 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn saved_read_used_after(flow: &Flow, home: ryo_core::flow::PlaceId, site: ValueId) -> bool {
-        let replacement_order = flow.order_of(site).unwrap_or(0);
-        flow.steps.iter().any(|read| {
-            read.facts.read == Some(home)
-                && flow.order_of(read.inst).unwrap_or(0) < replacement_order
-                && flow
-                    .uses_of(read.inst)
-                    .iter()
-                    .any(|usage| flow.order_of(usage.user).unwrap_or(0) > replacement_order)
-        })
+    fn saved_read_used_after(&self, home: ryo_core::flow::PlaceId, site: ValueId) -> bool {
+        let replacement_order = self.flow.order_of(site).unwrap_or(0);
+        self.saved_reads
+            .get(&home)
+            .is_some_and(|reads| reads.used_after(replacement_order))
     }
 
     /// Fresh owned producer (concat result, call result, literal, …):
@@ -749,7 +814,8 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            rebind_to_init(own, home, init, self.flow);
+            let owner = rebind_to_init(own, home, init, self.flow);
+            own.owner_at_write.insert(r, owner);
         } else if self.pool.is_view(init_ty) {
             // P3 (final spec §3.2): binding a slice registers a
             // projection against the root owner (re-slices resolve
@@ -846,7 +912,7 @@ impl<'a> Walk<'a> {
                         "mutate",
                         Some(self.regions.binding_name(view.id)),
                     );
-                    if !Self::saved_read_used_after(self.flow, home, r) {
+                    if !self.saved_read_used_after(home, r) {
                         // `tirref` (not `inst_tirref`): an inout param's old
                         // owner is a `Param`, resolved here to its virtual
                         // ref — codegen caches that ref's repr at the
@@ -899,7 +965,8 @@ impl<'a> Walk<'a> {
                 consumed_name,
                 r,
             );
-            rebind_to_init(own, home, view.value, self.flow);
+            let owner = rebind_to_init(own, home, view.value, self.flow);
+            own.owner_at_write.insert(r, owner);
             let loop_carried = self
                 .active_loop_carried_homes
                 .iter()
@@ -1148,7 +1215,13 @@ impl<'a> Walk<'a> {
                     // own Rule-7 partition, fully evaluated before this
                     // call starts.
                     let mut stack = vec![arg];
+                    let mut visited = HashSet::new();
                     while let Some(cur) = stack.pop() {
+                        if !visited.insert(cur) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        BORROW_OPERAND_VISITS.set(BORROW_OPERAND_VISITS.get() + 1);
                         if cur.is_param() {
                             push_unique(&mut borrowed, own.underlying_owner(cur));
                             continue;

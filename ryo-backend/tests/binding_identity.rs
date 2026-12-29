@@ -31,6 +31,10 @@ const SHORT_CIRCUIT_PARAMETER_CLEANUP: &str = "fn consume(move value: str) -> bo
 
 const DISJOINT_AGGREGATE_PARAMETER_MATCHES: &str = "struct Person:\n\tname: str\n\nfn single(move person: Person) -> str:\n\treturn match true:\n\t\ttrue: person.name\n\t\tfalse: \"single fallback\"\n\nfn disjoint(move person: Person, choice: bool) -> str:\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"then fallback\"\n\treturn match false:\n\t\ttrue: \"else fallback\"\n\t\tfalse: person.name\n\nfn local(choice: bool) -> str:\n\tperson = Person{name=\"local heap payload\" + \"!\"}\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"local then fallback\"\n\treturn match false:\n\t\ttrue: \"local else fallback\"\n\t\tfalse: person.name\n\nfn main():\n\tprint(single(Person{name=\"single heap payload\" + \"!\"}) + \"\\n\")\n\tprint(disjoint(Person{name=\"then heap payload\" + \"!\"}, true) + \"\\n\")\n\tprint(disjoint(Person{name=\"else heap payload\" + \"!\"}, false) + \"\\n\")\n\tprint(local(true) + \"\\n\")\n\tprint(local(false) + \"\\n\")\n";
 
+const BOTH_ARMS_YIELD_PARAMETER: &str = "fn choose(move value: str, choice: bool) -> str:\n\treturn match choice:\n\t\ttrue: value\n\t\tfalse: value\n\nfn main():\n\tprint(choose(\"true heap payload\" + \"!\", true) + \"\\n\")\n\tprint(choose(\"false heap payload\" + \"!\", false) + \"\\n\")\n";
+
+const NESTED_RESEAT_WRITE_OWNER: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn choose(move p: str, outer: bool, inner: bool):\n\tmut source = p\n\tmut destination = make(0)\n\tif outer:\n\t\tif inner:\n\t\t\tdestination = source\n\t\tsource = make(1)\n\nfn main():\n\tchoose(\"outer and inner\" + \"!\", true, true)\n\tchoose(\"outer without inner\" + \"!\", true, false)\n\tchoose(\"inner without outer\" + \"!\", false, true)\n\tchoose(\"neither branch\" + \"!\", false, false)\n";
+
 const NOMINAL_IDENTITY_SMOKE: &str = r#"struct Point:
 	value: int
 enum Choice:
@@ -535,6 +539,8 @@ fn run_binding_execution_child(case: usize) -> bool {
         8 => SHORT_CIRCUIT_LOCAL_CLEANUP,
         9 => SHORT_CIRCUIT_PARAMETER_CLEANUP,
         10 => DISJOINT_AGGREGATE_PARAMETER_MATCHES,
+        11 => BOTH_ARMS_YIELD_PARAMETER,
+        12 => NESTED_RESEAT_WRITE_OWNER,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -779,5 +785,29 @@ fn disjoint_aggregate_parameter_matches_execute_in_jit_and_aot() {
         "disjoint_aggregate_parameter_matches_execute_in_jit_and_aot",
         10,
         "single heap payload!\nthen heap payload!\nelse heap payload!\nlocal heap payload!\nlocal heap payload!\n",
+    );
+}
+
+#[test]
+fn both_arms_yielding_parameter_execute_in_jit_and_aot() {
+    if run_binding_execution_child(11) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "both_arms_yielding_parameter_execute_in_jit_and_aot",
+        11,
+        "true heap payload!\nfalse heap payload!\n",
+    );
+}
+
+#[test]
+fn nested_reseat_write_owner_executes_all_branch_combinations() {
+    if run_binding_execution_child(12) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "nested_reseat_write_owner_executes_all_branch_combinations",
+        12,
+        "",
     );
 }

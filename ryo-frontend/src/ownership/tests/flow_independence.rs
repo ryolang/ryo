@@ -1688,76 +1688,95 @@ fn aggregate_field_arm_retires_root_generation_at_join() {
 }
 
 #[test]
-fn disjoint_aggregate_parameter_matches_keep_their_own_transfer_arms() {
-    let src = "struct Person:\n\tname: str\n\nfn single(move person: Person) -> str:\n\treturn match true:\n\t\ttrue: person.name\n\t\tfalse: \"single fallback\"\n\nfn disjoint(move person: Person, choice: bool) -> str:\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"then fallback\"\n\treturn match false:\n\t\ttrue: \"else fallback\"\n\t\tfalse: person.name\n\nfn local(choice: bool) -> str:\n\tperson = Person{name=\"local heap payload\" + \"!\"}\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"local then fallback\"\n\treturn match false:\n\t\ttrue: \"local else fallback\"\n\t\tfalse: person.name\n\nfn main():\n\tprint(single(Person{name=\"single heap payload\" + \"!\"}) + \"\\n\")\n\tprint(disjoint(Person{name=\"then heap payload\" + \"!\"}, true) + \"\\n\")\n\tprint(disjoint(Person{name=\"else heap payload\" + \"!\"}, false) + \"\\n\")\n\tprint(local(true) + \"\\n\")\n\tprint(local(false) + \"\\n\")\n";
-    let (diags, sidecar, tirs, _flows, context) = check_src_full_with_flows(src);
-    assert!(
-        diags
-            .iter()
-            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
-        "disjoint aggregate matches must be valid: {diags:?}"
-    );
-    let pool = context.pool();
-    for (name, matches) in [("single", 1), ("disjoint", 2), ("local", 2)] {
-        let index = tirs
-            .iter()
-            .position(|tir| pool.str(tir.name) == name)
-            .expect("control body");
-        let cleanup = sidecar.function(tirs[index].decl).expect("control cleanup");
-        if cfg!(debug_assertions) {
-            assert_eq!(
-                cleanup.validation_outcome(),
-                ryo_core::ownership::ValidationOutcome::Complete,
-                "{name} must preserve complete cleanup on both paths: {cleanup:?}"
+fn shared_scalar_dag_operand_visits_stay_linear() {
+    fn visits(depth: usize) -> usize {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let int = pool.int();
+        let void = pool.void();
+        let span = ryo_core::span::Span::EMPTY;
+        let mut builder = ryo_core::tir::TirBuilder::new(main, vec![], void, span);
+        let zero = builder.int_const(0, int, span);
+        let one = builder.int_const(1, int, span);
+        let mut value = builder.binary(TirTag::IAdd, int, zero, one, span);
+        let mut statements = vec![value];
+        let mut replacements = Vec::new();
+        for index in 1..depth {
+            let left = builder.int_const(index as i64, int, span);
+            let right = builder.int_const(index as i64, int, span);
+            let node = builder.binary(TirTag::IAdd, int, left, right, span);
+            if index + 1 < depth {
+                statements.push(node);
+            }
+            replacements.push((node, value));
+            value = node;
+        }
+        let call = builder.call(
+            ryo_core::declaration::DeclId::NONE,
+            pool.intern_str("borrow_scalar"),
+            &[value],
+            &[ryo_core::tir::ParamMode::Borrow],
+            int,
+            span,
+        );
+        let statement = builder.unary(TirTag::Return, int, call, span);
+        statements.push(statement);
+        let tir = builder.finish(&statements);
+        let flow = Flow::build(&tir, &pool);
+        let mut transform = flow.transform();
+        for (node, previous) in replacements {
+            transform = transform.replace_value(
+                ValueId::from_tir(node),
+                TirData::BinOp {
+                    lhs: ValueId::from_tir(previous),
+                    rhs: ValueId::from_tir(previous),
+                },
             );
         }
-        let actual_matches = (1..tirs[index].instructions.len() as u32)
-            .map(TirRef::from_raw)
-            .filter(|&r| tirs[index].inst(r).tag == TirTag::Match)
-            .count();
-        assert_eq!(actual_matches, matches, "{name} fixture match count");
+        let flow = transform
+            .finish(&pool)
+            .expect("shared arithmetic DAG must publish");
+        flow.require_available(&pool)
+            .expect("shared arithmetic DAG must be available");
+        super::super::BORROW_OPERAND_VISITS.set(0);
+        let mut sink = DiagSink::new();
+        let _sidecar = check_flow(&flow, &pool, &mut sink);
+        assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+        super::super::BORROW_OPERAND_VISITS.get()
     }
 
-    #[cfg(debug_assertions)]
-    {
-        use super::super::cleanup_validation as cv;
-        let index = tirs
-            .iter()
-            .position(|tir| pool.str(tir.name) == "disjoint")
-            .expect("disjoint body");
-        let tir = &tirs[index];
-        let flow = &_flows[index];
-        let cleanup = sidecar.function(tir.decl).expect("disjoint cleanup");
-        let own = super::super::cleanup_validation::take_test_ownership(tir.name)
-            .expect("captured disjoint ownership");
-        let regions = FlowRegions::new(flow);
-        let places = cv::TargetPlaces::build(&regions, flow, pool);
-        let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-        let events = cv::collect_events(&regions, &places, flow, &fire_points, cleanup, &own, pool);
-        let param_home = flow.resolve(tir.params[0].id).expect("parameter home");
-        let param_events = &events[&param_home];
-        for match_inst in (1..tir.instructions.len() as u32)
-            .map(TirRef::from_raw)
-            .filter(|&r| tir.inst(r).tag == TirTag::Match)
-        {
-            let mut values = std::collections::HashSet::new();
-            regions.collect(match_inst.into(), &mut values);
-            let field = values
-                .into_iter()
-                .find(|&value| flow.values().inst(value).tag == TirTag::FieldAccess)
-                .expect("aggregate arm field read");
-            let arm_block = flow.step_block_of(field).expect("moving arm block");
-            assert!(
-                param_events.iter().any(|event| {
-                    event.kind == cv::EventKind::TransferArm
-                        && event.pos
-                            == DropPosition::AfterStep {
-                                inst: match_inst.into(),
-                            }
-                        && event.point.block == arm_block
-                }),
-                "match {match_inst:?} must transfer in its own arm {arm_block:?}: {param_events:?}"
-            );
+    let small = visits(8);
+    let large = visits(12);
+    assert!(
+        large <= small * 3,
+        "shared operand visits must grow linearly: depth 8 {small}, depth 12 {large}"
+    );
+}
+
+#[test]
+fn ordinary_replacements_do_not_rescan_flow_steps_per_assignment() {
+    fn scans(replacements: usize) -> usize {
+        let mut source = String::from("fn main():\n\tmut value = \"start heap payload\" + \"!\"\n");
+        for index in 0..replacements {
+            source.push_str(&format!(
+                "\tvalue = \"replacement {index} heap payload\" + \"!\"\n"
+            ));
         }
+        super::super::SAVED_READ_SCANNED_STEPS.set(0);
+        let (diags, _sidecar, _tirs, _context) = check_src_full(&source);
+        assert!(
+            diags
+                .iter()
+                .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+            "ordinary replacements must be valid: {diags:?}"
+        );
+        super::super::SAVED_READ_SCANNED_STEPS.get()
     }
+
+    let small = scans(8);
+    let large = scans(16);
+    assert!(
+        large <= small * 3,
+        "saved-read lookup must not scan every step per assignment: A=8 {small}, A=16 {large}"
+    );
 }

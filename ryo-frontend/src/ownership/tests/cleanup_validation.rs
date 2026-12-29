@@ -1897,3 +1897,67 @@ fn skipped_validation_does_not_prove_completeness() {
     assert!(!summary.required_checks_ran);
     assert!(!summary.proof_complete());
 }
+
+#[test]
+fn after_edge_payload_token_is_rejected_before_initialization() {
+    let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tpacket = Packet.Text(\"heap payload\" + \"!\")\n\tmatch packet:\n\t\tText(payload):\n\t\t\tprint(payload)\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n";
+    let (diags, mut sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "match fixture must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("match instruction");
+    let token = tir
+        .match_by_move_owner_refs(match_inst, pool)
+        .into_iter()
+        .next()
+        .expect("payload token");
+    let from = flow.term_block_of(match_inst).expect("match dispatch");
+    let to = match_arm_blocks(flow, match_inst)[0];
+    let cleanup = sidecar.function_mut(tir.decl).expect("match cleanup");
+    cleanup.drops.clear();
+    cleanup.drops.push(DropOp {
+        position: DropPosition::AfterEdge { from, to },
+        target: token.into(),
+        binding: None,
+        span: ryo_core::span::Span::EMPTY,
+    });
+    cleanup.seal();
+    let result = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        flow,
+        sidecar.function(tir.decl).expect("match cleanup"),
+        pool,
+    );
+    let releases = result.map(|plan| plan.releases);
+    assert!(
+        releases.is_err(),
+        "an edge drop before token initialization must be rejected: {releases:?}"
+    );
+    let error = releases.expect_err("rejected edge drop");
+    assert!(
+        error.contains("arm") || error.contains("token"),
+        "unexpected error: {error}"
+    );
+    let cleanup = sidecar.function_mut(tir.decl).expect("match cleanup");
+    cleanup.drops[0].position = DropPosition::BlockStart { block: to };
+    cleanup.seal();
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        flow,
+        sidecar.function(tir.decl).expect("match cleanup"),
+        pool,
+    )
+    .expect("arm-start payload cleanup must resolve");
+    assert_eq!(plan.releases.len(), 1, "{:?}", plan.releases);
+    assert_eq!(
+        plan.releases[0].position,
+        DropPosition::BlockStart { block: to }
+    );
+}

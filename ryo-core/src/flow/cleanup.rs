@@ -154,6 +154,19 @@ fn plan_exact_point(
     position: DropPosition,
     releases: &mut Vec<PlannedRelease>,
 ) -> Result<(), String> {
+    if let DropPosition::AfterEdge { from, to } = position
+        && let super::Terminator::Switch {
+            match_inst, arms, ..
+        } = flow.term(from)
+        && arms.as_range().any(|index| super::BlockId(flow.extra[index]) == to)
+        && flow.token_places(*match_inst).iter().any(|place| {
+            matches!(flow.place(*place), super::Place::Token { inst, .. } if *inst == drop.target)
+        })
+    {
+        return Err(format!(
+            "payload token cleanup must use its arm BlockStart, not {position:?}"
+        ));
+    }
     let options = analysis.storage_options_at(point, drop)?;
     push_options(
         flow.values(),

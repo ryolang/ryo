@@ -10,9 +10,8 @@
 use super::super::FlowRegions;
 use super::super::{
     BranchState, Owner, OwnerState, Ownership, RegionStop, ReseatDrop, UNTRACKED_PLACE,
-    check_use_moved, collect_region, drain_dying_views, flow_owner_place, needs_tracking,
-    owner_sort_key, parameter_owner_place, prune_branch_dead_projections, saved_read_replaced,
-    walk_if_arm,
+    check_use_moved, collect_region, drain_dying_views, needs_tracking, owner_sort_key,
+    parameter_owner_place, prune_branch_dead_projections, saved_read_replaced, walk_if_arm,
 };
 use super::Walk;
 use ryo_core::diag::DiagSink;
@@ -295,7 +294,8 @@ pub(super) fn analyze_if_cascade(
             // A replacement before a return still displaces the original
             // owner. Only the unchanged arms that reach the join need an
             // exit drop here.
-            let reseats = collect_arm_reseats(w.regions, w.pool, w.flow, region, state);
+            let reseats =
+                collect_arm_reseats(w.regions, w.pool, w.flow, region, &own.owner_at_write);
             let exits: Vec<_> = region
                 .iter()
                 .copied()
@@ -366,7 +366,7 @@ fn collect_arm_reseats(
     pool: &InternPool,
     flow: &Flow,
     region: &[BlockId],
-    state: &BranchState,
+    write_owners: &HashMap<ValueId, Owner>,
 ) -> HashMap<PlaceId, Vec<Owner>> {
     let mut reseats = HashMap::<_, Vec<_>>::new();
     for &block in region {
@@ -389,24 +389,8 @@ fn collect_arm_reseats(
             if !needs_tracking(regions.ty(value), pool) || self_alias {
                 continue;
             }
-            let read_seats_source_home = flow
-                .step_of(value)
-                .and_then(|step| step.facts.read)
-                .is_some_and(|source| {
-                    state
-                        .current_owner
-                        .get(&source)
-                        .copied()
-                        .unwrap_or(Owner(source))
-                        == Owner(source)
-                });
-            let place = if parameter_owner_place(flow, value).is_some() || read_seats_source_home {
-                Some(write.place)
-            } else {
-                flow_owner_place(flow, value)
-            };
-            if let Some(place) = place {
-                reseats.entry(write.place).or_default().push(Owner(place));
+            if let Some(owner) = write_owners.get(&step.inst) {
+                reseats.entry(write.place).or_default().push(*owner);
             }
         }
     }

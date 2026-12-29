@@ -64,6 +64,8 @@ mod views;
 pub(crate) use views::*;
 mod walk;
 pub(crate) use walk::*;
+#[cfg(test)]
+pub(crate) use walk::{BORROW_OPERAND_VISITS, SAVED_READ_SCANNED_STEPS};
 
 pub use ryo_core::ownership::{FunctionSidecar, OwnershipSidecar, PromoFree};
 #[cfg(test)]
@@ -249,6 +251,10 @@ pub(crate) struct Ownership {
     /// reads this anchors the last-use Free to the correct allocation.
     /// Dense per-instruction table, sized to the arena.
     pub owner_at_read: Vec<Option<Owner>>,
+
+    /// Owner selected by `rebind_to_init` at each declaration/assignment write.
+    /// Monotone across branch walks, so later reseats cannot rewrite write history.
+    pub owner_at_write: HashMap<ValueId, Owner>,
 
     /// Dense per-parameter `inout` flags derived from `regions.params()[idx].mode`.
     /// The value bound to such a param ESCAPES through write-back, so it

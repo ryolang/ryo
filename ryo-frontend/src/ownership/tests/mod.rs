@@ -15,6 +15,7 @@ mod frees_reassign;
 mod frees_w0003;
 mod frees_w0004;
 mod inout;
+mod join_transfers;
 mod jump_defensive_emit;
 mod loops;
 mod match_;
