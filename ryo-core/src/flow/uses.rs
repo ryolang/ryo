@@ -62,6 +62,13 @@ impl Flow {
         self.statement_root(value) == Some(value)
     }
 
+    pub fn statement_parent(&self, value: ValueId) -> Option<ValueId> {
+        self.inst_meta
+            .get(value.index())?
+            .statement_parent
+            .map(ValueId::from_raw)
+    }
+
     pub(super) fn build_use_table(&self) -> Result<UseTable, String> {
         let mut uses = UseTable {
             by_value: vec![Vec::new(); self.values.instructions.len()],

@@ -1198,6 +1198,6 @@ pub(crate) fn anchored_after(
     order[anchor.index()] > order[point.index()]
         || matches!(
             regions.inst(anchor).tag,
-            TirTag::WhileLoop | TirTag::ForRange | TirTag::IfStmt
+            TirTag::WhileLoop | TirTag::ForRange | TirTag::IfStmt | TirTag::Match
         ) && regions.contains(anchor, point)
 }

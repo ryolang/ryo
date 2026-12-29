@@ -1832,6 +1832,66 @@ fn empty_arm_conditional_move_is_scheduled_once_after_loop_rewalks() {
 }
 
 #[test]
+fn break_and_conditional_return_cover_every_path() {
+    let src = "fn run(stop: bool, early: bool):\n\tmut value = \"original heap payload that needs cleanup\" + \"!\"\n\twhile stop:\n\t\tvalue = \"replacement heap payload that needs cleanup\" + \"?\"\n\t\tbreak\n\tif early:\n\t\tprint(value)\n\t\treturn\n\nfn main():\n\trun(true, false)\n\trun(true, true)\n\trun(false, false)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "break and return paths must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let cleanup = sidecar.function(tir.decl).expect("break cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "every break and return path needs exactly one release: {cleanup:?}"
+        );
+    }
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::VarDecl)
+        .expect("value declaration");
+    let home = flow.local_of_decl(declaration).expect("value home");
+    let assignment = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Assign)
+        .expect("loop replacement");
+    let replacement = ValueId::from_tir(tir.assign_view(assignment).value);
+    let return_blocks: Vec<_> = flow
+        .forward_order()
+        .filter(|&block| matches!(flow.term(block), ryo_core::flow::Terminator::ReturnVoid))
+        .collect();
+    assert_eq!(
+        return_blocks.len(),
+        2,
+        "conditional and fallthrough returns"
+    );
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("break and return cleanup plan");
+    for block in return_blocks {
+        let covered = plan.releases.iter().any(|release| {
+            release.point.block == block && {
+                let drop = &cleanup.drops[release.drop];
+                analysis
+                    .release_generations_at(release.point, home, drop)
+                    .is_ok_and(|generations| generations.contains(&replacement))
+            }
+        });
+        assert!(
+            covered,
+            "return block {block:?} must release the replacement generation: {:?}",
+            plan.releases
+        );
+    }
+}
+
+#[test]
 fn continue_releases_only_the_taken_arm_payload_tokens() {
     let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tif i == 1:\n\t\t\tfirst = Packet.Text(int_to_str(i) + \" first heap payload that needs cleanup\")\n\t\t\tmatch first:\n\t\t\t\tText(first_payload):\n\t\t\t\t\tprint(\"first arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"first empty\")\n\t\telse:\n\t\t\tsecond = Packet.Text(int_to_str(i) + \" second heap payload that needs cleanup\")\n\t\t\tmatch second:\n\t\t\t\tText(second_payload):\n\t\t\t\t\tprint(\"second arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"second empty\")\n\t\tcontinue\n\tprint(\"done\")\n";
     let (diags, sidecar, tirs, mut context) = check_src_full(src);

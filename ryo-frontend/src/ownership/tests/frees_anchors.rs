@@ -1117,6 +1117,111 @@ fn anonymous_arm_local_producer_stays_in_arm() {
 }
 
 #[test]
+fn if_condition_match_preserves_structural_ancestry() {
+    let mut pool = ryo_core::types::InternPool::new();
+    let main = pool.intern_str("main");
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let mut builder =
+        ryo_core::tir::TirBuilder::new(main, vec![], void, ryo_core::span::Span::EMPTY);
+    let scrutinee = builder.bool_const(true, bool_ty, ryo_core::span::Span::EMPTY);
+    let arm_true = builder.bool_const(true, bool_ty, ryo_core::span::Span::EMPTY);
+    let arm_false = builder.bool_const(false, bool_ty, ryo_core::span::Span::EMPTY);
+    let match_inst = builder.match_expr(
+        scrutinee,
+        bool_ty,
+        &[
+            ryo_core::tir::TypedMatchArm {
+                span: ryo_core::span::Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(true),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(arm_true),
+            },
+            ryo_core::tir::TypedMatchArm {
+                span: ryo_core::span::Span::EMPTY,
+                discriminant: ryo_core::tir::Discriminant::Bool(false),
+                bindings: &[],
+                guards: &[],
+                body: ryo_core::tir::TypedMatchBody::Expr(arm_false),
+            },
+        ],
+        ryo_core::span::Span::EMPTY,
+    );
+    let if_inst = builder.if_stmt(
+        match_inst,
+        &[],
+        &[],
+        None,
+        void,
+        ryo_core::span::Span::EMPTY,
+    );
+    let tir = builder.finish(&[if_inst]);
+    let flow = build_flow(&tir, &pool);
+    let arm_value = flow
+        .values()
+        .match_view(ValueId::from_tir(match_inst))
+        .arms()
+        .find_map(|arm| match arm.body {
+            ryo_core::tir::MatchBodyView::Expr(value) => Some(value),
+            _ => None,
+        })
+        .expect("value-producing arm");
+    let regions = FlowRegions::new(&flow);
+    assert_eq!(
+        regions.outermost_branch_of(arm_value),
+        Some(ValueId::from_tir(if_inst)),
+        "the IfStmt must be the outer structural branch"
+    );
+    assert_eq!(
+        regions.innermost_branch_of(arm_value),
+        Some(ValueId::from_tir(match_inst)),
+        "the value-producing Match must be the inner structural branch"
+    );
+}
+
+#[test]
+fn final_loop_root_anchors_cleanup_instead_of_dead_continuation() {
+    let src = "fn main():\n\tvalue = \"heap payload that needs cleanup\" + \"!\"\n\tprint(value)\n\twhile true:\n\t\tbreak\n\t\t0\n";
+    let (diags, sidecar, tirs, flows, _context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "dead continuation must be accepted: {diags:?}"
+    );
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let loop_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::WhileLoop)
+        .expect("final loop");
+    assert_eq!(
+        FlowRegions::new(flow).last_body_value(),
+        Some(ValueId::from_tir(loop_inst)),
+        "the loop root must be the final top-level body anchor"
+    );
+    let dead_statement = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| {
+            tir.inst(r).tag == TirTag::ExprStmt
+                && flow
+                    .step_block_of(r)
+                    .is_some_and(|block| flow.blocks[block.0 as usize].unreachable)
+        })
+        .expect("unreachable expression statement");
+    let cleanup = sidecar.function(tir.decl).expect("loop cleanup");
+    assert!(
+        cleanup
+            .drops
+            .iter()
+            .all(|drop| { drop.position.anchor_inst() != Some(ValueId::from_tir(dead_statement)) }),
+        "fallback cleanup must not use the dead continuation: {:?}",
+        cleanup.drops
+    );
+}
+
+#[test]
 fn outer_arm_producer_releases_at_inner_match_join() {
     let mut pool = InternPool::new();
     let str_ty = pool.str_();

@@ -351,6 +351,26 @@ fn unavailable_flow_is_rejected_without_mutating_a_verified_body() {
 }
 
 #[test]
+fn move_chain_through_two_locals_does_not_resurrect_source() {
+    let src = "fn take(move value: str):\n\tprint(value)\nfn run(move value: str):\n\tfirst = value\n\tsecond = first\n\ttake(first)\n\tprint(second)\nfn main():\n\trun(\"heap payload that needs cleanup\" + \"!\")\n";
+    let diags = check_src(src);
+    let use_after_move: Vec<_> = diags
+        .iter()
+        .filter(|diag| diag.code == DiagCode::UseAfterMove)
+        .collect();
+    assert_eq!(
+        use_after_move.len(),
+        1,
+        "taking first after moving it into second must report UseAfterMove: {diags:?}"
+    );
+    assert_eq!(
+        use_after_move[0].span.start,
+        src.find("take(first)").expect("final take call"),
+        "the diagnostic must point at the final take(first): {diags:?}"
+    );
+}
+
+#[test]
 fn e0138_diagnostic_preserves_value_wording() {
     let src = "fn show(s: str) -> str:\n\tresult = match true:\n\t\ttrue: s\n\t\tfalse: \"other\"\n\treturn result\n";
     let diags = check_src(src);

@@ -65,6 +65,69 @@ fn main():
 }
 
 #[test]
+fn match_completion_anchor_follows_arm_reassignment() {
+    let src = "fn choose(choice: bool):\n\tmut source = \"original heap payload that needs cleanup\" + \"!\"\n\tmatch choice:\n\t\ttrue:\n\t\t\tsource = \"replacement heap payload that needs cleanup\" + \"?\"\n\t\t\tprint(source)\n\t\tfalse:\n\t\t\tprint(source)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "match reassignment must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let cleanup = sidecar.function(tir.decl).expect("match cleanup");
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("match statement");
+    let assignment = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Assign)
+        .expect("arm assignment");
+    let order: Vec<u32> = (0..tir.instructions.len() as u32)
+        .map(|i| {
+            if i == 0 {
+                0
+            } else {
+                flow.order_of(TirRef::from_raw(i)).unwrap_or(0)
+            }
+        })
+        .collect();
+    assert!(
+        anchored_after(
+            &FlowRegions::new(flow),
+            &order,
+            ValueId::from_tir(match_inst),
+            ValueId::from_tir(assignment),
+        ),
+        "match completion must compare after the arm assignment"
+    );
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::VarDecl)
+        .expect("source declaration");
+    let home = flow.local_of_decl(declaration).expect("source home");
+    let replacement = tir.assign_view(assignment).value;
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("match cleanup plan");
+    let covered = plan.releases.iter().any(|release| {
+        let drop = &cleanup.drops[release.drop];
+        drop.binding == Some(home)
+            && analysis
+                .release_generations_at(release.point, home, drop)
+                .is_ok_and(|generations| generations.contains(&ValueId::from_tir(replacement)))
+    });
+    assert!(
+        covered,
+        "current-home cleanup must cover the arm replacement: {:?}",
+        cleanup.drops
+    );
+}
+
+#[test]
 fn conditional_move_then_dead_reseat_has_one_cleanup_per_path() {
     let src = r#"fn take(move value: str):
 	print(value)

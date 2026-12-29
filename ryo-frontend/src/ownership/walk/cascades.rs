@@ -400,10 +400,10 @@ fn collect_arm_reseats(
 
 /// Seat the value `init` resolves to as the current owner of the
 /// binding home place (the `VarDecl`/`Assign` step's write fact).
-/// Ordinary initializers retain their expression-place identity.
-/// Parameter-backed initializers instead seat the destination home,
-/// keeping the destination `Valid` without resurrecting the consumed
-/// parameter. Free targets derived from either seat map through the
+/// Ordinary producer initializers retain their expression-place identity.
+/// Parameter-backed and self-home read initializers instead seat the
+/// destination home, keeping the destination `Valid` without resurrecting
+/// the consumed source. Free targets derived from either seat map through the
 /// binding tables to the right home slot.
 pub(crate) fn rebind_to_init(
     own: &mut Ownership,
@@ -411,10 +411,14 @@ pub(crate) fn rebind_to_init(
     init: ValueId,
     flow: &Flow,
 ) -> Owner {
-    // Ordinary `Var` initializers seat the read's place, distinct from
-    // the source binding's seated owner. A place-less initializer
-    // (error-shaped TIR) seats the shared untracked owner.
-    let owner = if parameter_owner_place(flow, init).is_some() {
+    // A read whose source home is itself the live owner must seat a
+    // distinct destination owner: revalidating the source home here would
+    // undo the consume above. Other reads retain their generation identity.
+    let read_seats_source_home = flow
+        .step_of(init)
+        .and_then(|step| step.facts.read)
+        .is_some_and(|source| own.underlying_owner(init) == Owner(source));
+    let owner = if parameter_owner_place(flow, init).is_some() || read_seats_source_home {
         Owner(home)
     } else {
         match own.inst_place[init.index()] {

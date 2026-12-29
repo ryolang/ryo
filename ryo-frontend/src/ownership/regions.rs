@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct FlowRegions<'a> {
     flow: &'a Flow,
     constructs: HashMap<ValueId, OnceCell<HashSet<ValueId>>>,
-    nested: OnceCell<HashSet<ValueId>>,
     match_nested: OnceCell<HashSet<ValueId>>,
 }
 
@@ -53,7 +52,6 @@ impl<'a> FlowRegions<'a> {
         Self {
             flow,
             constructs,
-            nested: OnceCell::new(),
             match_nested: OnceCell::new(),
         }
     }
@@ -63,22 +61,6 @@ impl<'a> FlowRegions<'a> {
             let mut nested = HashSet::new();
             for value in (1..self.flow.values().len() as u32).map(ValueId::from_raw) {
                 if self.tag(value) == TirTag::Match {
-                    nested.extend(
-                        self.construct_values(value)
-                            .into_iter()
-                            .filter(|nested| *nested != value),
-                    );
-                }
-            }
-            nested
-        })
-    }
-
-    fn nested_values(&self) -> &HashSet<ValueId> {
-        self.nested.get_or_init(|| {
-            let mut nested = HashSet::new();
-            for value in (1..self.flow.values().len() as u32).map(ValueId::from_raw) {
-                if self.is_construct(value) {
                     nested.extend(
                         self.construct_values(value)
                             .into_iter()
@@ -293,15 +275,15 @@ impl<'a> FlowRegions<'a> {
     }
 
     pub(crate) fn ancestors(&self, target: ValueId) -> Vec<ValueId> {
-        let mut ancestors: Vec<_> = (1..self.flow.values().len() as u32)
-            .map(ValueId::from_raw)
-            .filter(|&candidate| {
-                candidate != target
-                    && self.is_construct(candidate)
-                    && self.contains(candidate, target)
-            })
-            .collect();
-        ancestors.sort_by_key(|&value| (self.flow.order_of(value).unwrap_or(0), value.raw()));
+        let mut ancestors = Vec::new();
+        let mut current = self.flow.statement_parent(target);
+        while let Some(value) = current {
+            if self.is_construct(value) {
+                ancestors.push(value);
+            }
+            current = self.flow.statement_parent(value);
+        }
+        ancestors.reverse();
         ancestors
     }
 
@@ -601,7 +583,7 @@ impl<'a> FlowRegions<'a> {
             .map(ValueId::from_raw)
             .filter(|&value| {
                 self.flow.is_statement_root(value)
-                    && !self.nested_values().contains(&value)
+                    && self.flow.statement_parent(value).is_none()
                     && (self.flow.step_of(value).is_some()
                         || self.flow.term_block_of(value).is_some())
             })

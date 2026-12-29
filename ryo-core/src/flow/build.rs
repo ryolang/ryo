@@ -54,6 +54,7 @@ pub(super) struct FlowBuilder<'a> {
     next_order: u32,
     cur: BlockId,
     current_statement: Option<TirRef>,
+    construct_parent: Option<TirRef>,
     error: Option<String>,
 }
 
@@ -104,6 +105,7 @@ pub(super) fn build_flow(tir: &Tir, pool: &InternPool) -> Result<Flow, String> {
         next_order: 0,
         cur: BlockId::NONE,
         current_statement: None,
+        construct_parent: None,
         error: None,
     };
     fb.run()
@@ -209,6 +211,8 @@ impl FlowBuilder<'_> {
         if let Some(inst) = payload {
             self.stamp_order(inst);
             self.inst_meta[inst.index()].statement = self.current_statement.map(|stmt| stmt.raw());
+            self.inst_meta[inst.index()].statement_parent =
+                self.construct_parent.map(|parent| parent.raw());
             self.inst_meta[inst.index()].term_block = Some(b.0);
             self.term_payload[b.0 as usize] = Some(ValueId::from_tir(inst));
         }
@@ -256,6 +260,8 @@ impl FlowBuilder<'_> {
         self.inst_meta[inst.index()].step = Some(self.steps.len() as u32);
         self.inst_meta[inst.index()].block = Some(b.0);
         self.inst_meta[inst.index()].statement = self.current_statement.map(|stmt| stmt.raw());
+        self.inst_meta[inst.index()].statement_parent =
+            self.construct_parent.map(|parent| parent.raw());
         self.stamp_order(inst);
         self.steps.push(Step {
             inst: ValueId::from_tir(inst),
@@ -403,9 +409,12 @@ impl FlowBuilder<'_> {
     }
 
     fn emit_stmt(&mut self, stmt: TirRef) {
-        let previous = self.current_statement.replace(stmt);
+        let previous_statement = self.current_statement.replace(stmt);
+        let previous_parent = self.construct_parent.replace(stmt);
         self.emit_stmt_inner(stmt);
-        self.current_statement = previous;
+        self.construct_parent = previous_parent;
+        self.current_statement = previous_statement;
+        self.inst_meta[stmt.index()].statement_parent = previous_parent.map(|parent| parent.raw());
     }
 
     fn emit_stmt_inner(&mut self, stmt: TirRef) {
@@ -562,6 +571,13 @@ impl FlowBuilder<'_> {
         self.emit_expr_d(r, 0);
     }
 
+    fn emit_construct(&mut self, r: TirRef, build: impl FnOnce(&mut Self, TirRef)) {
+        let previous = self.construct_parent.replace(r);
+        build(self, r);
+        self.construct_parent = previous;
+        self.inst_meta[r.index()].statement_parent = previous.map(|parent| parent.raw());
+    }
+
     /// Depth-carrying body of [`FlowBuilder::emit_expr`]: the old
     /// demand recursion, verbatim, plus a budget check per level.
     /// Past [`FlowBuilder::EXPR_DEPTH_LIMIT`] the remaining subtree
@@ -576,10 +592,10 @@ impl FlowBuilder<'_> {
             // some calls (assert) to an IfStmt in expression position,
             // and a match is equally at home in an initializer or a
             // statement. The builders cut blocks wherever they stand.
-            TirTag::Match => self.build_match(r),
-            TirTag::IfStmt => self.build_if(r),
-            TirTag::WhileLoop => self.build_while(r),
-            TirTag::ForRange => self.build_for(r),
+            TirTag::Match => self.emit_construct(r, Self::build_match),
+            TirTag::IfStmt => self.emit_construct(r, Self::build_if),
+            TirTag::WhileLoop => self.emit_construct(r, Self::build_while),
+            TirTag::ForRange => self.emit_construct(r, Self::build_for),
             TirTag::BoolAnd | TirTag::BoolOr => {
                 // Short-circuit control flow made explicit: the RHS is
                 // reachable only through the taken edge. `lhs` is
@@ -701,10 +717,10 @@ impl FlowBuilder<'_> {
                         // some calls (assert) to an IfStmt in expression position,
                         // and a match is equally at home in an initializer or a
                         // statement. The builders cut blocks wherever they stand.
-                        TirTag::Match => self.build_match(x),
-                        TirTag::IfStmt => self.build_if(x),
-                        TirTag::WhileLoop => self.build_while(x),
-                        TirTag::ForRange => self.build_for(x),
+                        TirTag::Match => self.emit_construct(x, Self::build_match),
+                        TirTag::IfStmt => self.emit_construct(x, Self::build_if),
+                        TirTag::WhileLoop => self.emit_construct(x, Self::build_while),
+                        TirTag::ForRange => self.emit_construct(x, Self::build_for),
                         TirTag::BoolAnd | TirTag::BoolOr => {
                             let is_and = inst.tag == TirTag::BoolAnd;
                             let (lhs, rhs) = match inst.data {

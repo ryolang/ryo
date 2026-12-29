@@ -587,6 +587,8 @@ struct InstMeta {
     /// The innermost lexical statement containing this instruction.
     /// Parameters and virtual values have no metadata slot.
     statement: Option<u32>,
+    /// The nearest structural statement or expression containing this instruction.
+    statement_parent: Option<u32>,
     /// The block containing this instruction's step (stamped at
     /// `push_step`; `None` for non-stepped instructions). Dense
     /// replacement for scanning `blocks` in `step_block_of`.
