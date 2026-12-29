@@ -1241,6 +1241,218 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
     }
 }
 
+fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let print = pool.intern_str("print");
+    let span = ryo_core::span::Span::EMPTY;
+    let params = vec![
+        ryo_core::tir::TirParam::new(
+            ryo_core::tir::BindingId::from_index(0),
+            pool.intern_str("repeat"),
+            bool_ty,
+            ryo_core::tir::ParamMode::Borrow,
+            span,
+        ),
+        ryo_core::tir::TirParam::new(
+            ryo_core::tir::BindingId::from_index(1),
+            pool.intern_str("replace"),
+            bool_ty,
+            ryo_core::tir::ParamMode::Borrow,
+            span,
+        ),
+    ];
+    let mut builder = ryo_core::tir::TirBuilder::new(main, params, void, span);
+    let a = test_declare(&mut builder, pool.intern_str("a"), str_ty, true);
+    let b = test_declare(&mut builder, pool.intern_str("b"), str_ty, false);
+    let original_left = builder.str_const(pool.intern_str("original heap payload"), str_ty, span);
+    let original_right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let original = builder.binary(
+        TirTag::StrConcat,
+        str_ty,
+        original_left,
+        original_right,
+        span,
+    );
+    let a_declaration = builder.var_decl(a, true, str_ty, original, span);
+    let saved_read = builder.var(a, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let replacement_left =
+        builder.str_const(pool.intern_str("replacement heap payload"), str_ty, span);
+    let replacement_right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let replacement = builder.binary(
+        TirTag::StrConcat,
+        str_ty,
+        replacement_left,
+        replacement_right,
+        span,
+    );
+    let assignment = builder.assign(a, str_ty, replacement, span);
+    let branch_condition = builder.var(ryo_core::tir::BindingId::from_index(1), bool_ty, span);
+    let if_inst = builder.if_stmt(branch_condition, &[assignment], &[], None, void, span);
+    let branch = if loop_backedge {
+        let loop_condition = builder.var(ryo_core::tir::BindingId::from_index(0), bool_ty, span);
+        builder.while_loop(loop_condition, &[if_inst], void, span)
+    } else {
+        if_inst
+    };
+    let duplicate_read = builder.var(a, str_ty, span);
+    let b_declaration = builder.var_decl(b, false, str_ty, duplicate_read, span);
+    let replacement_b_declaration = builder.var_decl(b, false, str_ty, saved_read, span);
+    let b_read = builder.var(b, str_ty, span);
+    let print_b = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        print,
+        &[b_read],
+        &all_borrow(&[b_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[
+        a_declaration,
+        saved_statement,
+        branch,
+        b_declaration,
+        print_b,
+    ]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(b_declaration),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_b_declaration))
+                .data,
+        )
+        .finish(&pool)
+        .expect("saved read after a joined replacement must publish");
+    flow.require_available(&pool)
+        .expect("saved read after a joined replacement must remain available");
+    let mut sink = DiagSink::new();
+    sink.emit(Diag::error(
+        span,
+        DiagCode::UseAfterMove,
+        "defer initial path validation".to_string(),
+    ));
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    let mut cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let a_home = flow.resolve(a).expect("a home");
+    let b_home = flow.resolve(b).expect("b home");
+    for drop in &mut cleanup.drops {
+        if (drop.target == ValueId::from_tir(original)
+            || drop.target == ValueId::from_tir(a_declaration))
+            && drop.binding.is_none()
+        {
+            drop.binding = Some(b_home);
+        } else if drop.target == ValueId::from_tir(replacement) && drop.binding.is_none() {
+            drop.binding = Some(a_home);
+        }
+    }
+    cleanup.drops.push(DropOp {
+        position: DropPosition::AfterStep {
+            inst: ValueId::from_tir(print_b),
+        },
+        target: ValueId::from_tir(replacement),
+        binding: Some(a_home),
+        span,
+    });
+    cleanup.seal();
+    #[cfg(debug_assertions)]
+    {
+        let own = super::super::cleanup_validation::take_test_ownership(main)
+            .expect("captured joined ownership");
+        let order: Vec<u32> = (0..flow.values().len() as u32)
+            .map(|index| {
+                if index == 0 {
+                    0
+                } else {
+                    flow.order_of(ValueId::from_raw(index)).unwrap_or(0)
+                }
+            })
+            .collect();
+        let reassign_orders = binding_value_maps(&FlowRegions::new(&flow), &cleanup, &order).0;
+        let summary = super::super::cleanup_validation::validate_cleanup(
+            &FlowRegions::new(&flow),
+            &flow,
+            &pool,
+            &own,
+            &cleanup,
+            &reassign_orders,
+            true,
+        );
+        cleanup.validation = Some(summary);
+    }
+    cleanup.seal();
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "joined generations must have independent complete cleanup: {cleanup:?}"
+        );
+    }
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup)
+        .expect("joined saved-read seat analysis");
+    let b_block = flow
+        .step_block_of(ValueId::from_tir(b_declaration))
+        .expect("b declaration block");
+    let b_ordinal = flow
+        .block_steps(b_block)
+        .iter()
+        .position(|step| step.inst == ValueId::from_tir(b_declaration))
+        .expect("b declaration step") as u32
+        + 1;
+    let point = ryo_core::flow::fire_points::FirePoint {
+        block: b_block,
+        ordinal: b_ordinal,
+    };
+    let a_generations = analysis
+        .current_generations_at(point, a_home)
+        .expect("a generations after transfer");
+    let b_generations = analysis
+        .current_generations_at(point, b_home)
+        .expect("b generations after transfer");
+    assert!(
+        a_generations.contains(&ValueId::from_tir(replacement))
+            && !a_generations.contains(&ValueId::from_tir(original)),
+        "replacement B must remain in a after saved-read A transfers: {a_generations:?}"
+    );
+    assert!(
+        b_generations.contains(&ValueId::from_tir(original))
+            && !b_generations.contains(&ValueId::from_tir(replacement)),
+        "saved-read A must remain in b without replacement B: {b_generations:?}"
+    );
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("joined saved-read cleanup plan");
+    for (target, home) in [(original, b_home), (replacement, a_home)] {
+        let target = ValueId::from_tir(target);
+        let covered = plan.releases.iter().any(|release| {
+            let drop = &cleanup.drops[release.drop];
+            drop.binding == Some(home)
+                && analysis
+                    .release_generations_at(release.point, home, drop)
+                    .is_ok_and(|generations| generations.contains(&target))
+        });
+        assert!(
+            covered,
+            "{target:?} must keep an independent release after the joined transfer: {:?}",
+            plan.releases
+        );
+    }
+}
+
+#[test]
+fn joined_saved_read_preserves_replacement_generation() {
+    assert_saved_read_preserves_joined_replacement(false);
+}
+
+#[test]
+fn loop_backedge_saved_read_preserves_replacement_generation() {
+    assert_saved_read_preserves_joined_replacement(true);
+}
+
 #[test]
 fn shared_producer_uses_arm_local_destination_storage() {
     use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};

@@ -526,6 +526,15 @@ fn place_value(place: &Place) -> ValueId {
     }
 }
 
+fn seed_read_operand(flow: &Flow, relevance: &mut Relevance, value: ValueId) {
+    let Some(read) = flow.step_of(value).and_then(|step| step.facts.read) else {
+        return;
+    };
+    relevance.steps.insert(value);
+    relevance.values.insert(value);
+    relevance.places.insert(read);
+}
+
 fn relevance(flow: &Flow, cleanup: &FunctionSidecar) -> Relevance {
     let mut relevance = Relevance::default();
     for drop in &cleanup.drops {
@@ -541,6 +550,12 @@ fn relevance(flow: &Flow, cleanup: &FunctionSidecar) -> Relevance {
         relevance.places.insert(transfer.source);
         relevance.values.insert(transfer.target);
         relevance.steps.insert(transfer.site);
+        flow.values()
+            .walk_child_operands(transfer.site, &mut |value| {
+                seed_read_operand(flow, &mut relevance, value);
+                Ok(())
+            })
+            .expect("verified Flow operands");
     }
     for (slot, target) in cleanup
         .free_on_reassign
@@ -772,10 +787,38 @@ fn process_step(
             } else {
                 None
             };
+            let transferred_read =
+                transferred_read.or_else(|| transfer_read(flow, state, inst, transfer.target));
             retire_transfer(flow, state, transfer, preserve, transferred_read);
         }
     }
     Ok(())
+}
+
+fn transfer_read(
+    flow: &Flow,
+    state: &SeatState,
+    site: ValueId,
+    target: ValueId,
+) -> Option<ValueId> {
+    let has_target = |value: ValueId| {
+        flow.step_of(value)
+            .is_some_and(|step| step.facts.read.is_some())
+            && state
+                .read_generations
+                .get(&value)
+                .is_some_and(|generations| generations.contains(&target))
+    };
+    let mut transferred = None;
+    flow.values()
+        .walk_child_operands(site, &mut |value| {
+            if transferred.is_none() && has_target(value) {
+                transferred = Some(value);
+            }
+            Ok(())
+        })
+        .expect("verified Flow operands");
+    transferred
 }
 
 fn process_terminator(
@@ -792,7 +835,8 @@ fn process_terminator(
     };
     if let Some(site) = payload {
         for transfer in transfers_at(transfer_sites, site) {
-            retire_transfer(flow, state, transfer, None, None);
+            let transferred_read = transfer_read(flow, state, site, transfer.target);
+            retire_transfer(flow, state, transfer, None, transferred_read);
         }
     }
     Ok(())
@@ -898,7 +942,18 @@ fn edge_state(
         }
         for transfer in transfers_at(transfer_sites, join.result) {
             if generations.contains(&transfer.target) {
-                retire_transfer(flow, &mut state, transfer, Some(result_place), None);
+                let transferred_read = state
+                    .read_generations
+                    .get(&argument.value)
+                    .filter(|values| values.contains(&transfer.target))
+                    .map(|_| argument.value);
+                retire_transfer(
+                    flow,
+                    &mut state,
+                    transfer,
+                    Some(result_place),
+                    transferred_read,
+                );
             }
         }
     }
@@ -982,6 +1037,27 @@ fn retire_home(
     }
 }
 
+fn remove_current_generations(
+    state: &mut TrackedState,
+    home: PlaceId,
+    generations: &BTreeSet<ValueId>,
+) {
+    let Some(values) = state.current.get(&home) else {
+        return;
+    };
+    let remaining: BTreeSet<_> = values.difference(generations).copied().collect();
+    if remaining.len() == values.len() {
+        return;
+    }
+    if remaining.is_empty() {
+        state.current_remove(&home);
+        state.uninitialized_insert(home);
+    } else {
+        state.current_insert(home, remaining);
+        state.uninitialized_remove(&home);
+    }
+}
+
 fn retire_transfer(
     flow: &Flow,
     state: &mut TrackedState,
@@ -989,32 +1065,19 @@ fn retire_transfer(
     preserve: Option<PlaceId>,
     transferred_read: Option<ValueId>,
 ) {
-    // A saved read keeps the generations recorded at its own step. Its
-    // source home may have been replaced since then; that newer generation
-    // remains live and keeps its separate cleanup obligation.
-    let mut generations = transferred_read
-        .map(|value| value_generations(flow, state, value))
-        .unwrap_or_else(|| {
+    // A saved read keeps the generations recorded at its own step. Other
+    // transfers retire their target identity. Joined alternatives and other
+    // generations sharing those homes remain live with separate obligations.
+    let generations = transferred_read
+        .filter(|value| {
             state
-                .current
-                .get(&transfer.source)
-                .cloned()
-                .unwrap_or_default()
-        });
-    for values in state.current.values() {
-        if values.contains(&transfer.target) {
-            generations.extend(values.iter().copied());
-        }
-    }
-    if state.seats.contains_key(&transfer.target) {
-        generations.insert(transfer.target);
-    }
-    let preserve_replaced_source = transferred_read.is_some()
-        && state
-            .current
-            .get(&transfer.source)
-            .is_some_and(|values| values.is_disjoint(&generations));
-    for generation in generations {
+                .read_generations
+                .get(value)
+                .is_some_and(|values| values.contains(&transfer.target))
+        })
+        .map(|value| value_generations(flow, state, value))
+        .unwrap_or_else(|| BTreeSet::from([transfer.target]));
+    for &generation in &generations {
         let seats = state.seats_entry(generation).or_default();
         seats.remove(&Seat::Value(generation));
         seats.retain(|seat| match seat {
@@ -1032,16 +1095,16 @@ fn retire_transfer(
     let sources: Vec<_> = state
         .current
         .iter()
-        .filter(|(place, values)| Some(**place) != preserve && values.contains(&transfer.target))
+        .filter(|(place, values)| {
+            Some(**place) != preserve
+                && values
+                    .iter()
+                    .any(|generation| generations.contains(generation))
+        })
         .map(|(place, _)| *place)
         .collect();
     for source in sources {
-        state.current_remove(&source);
-        state.uninitialized_insert(source);
-    }
-    if Some(transfer.source) != preserve && !preserve_replaced_source {
-        state.current_remove(&transfer.source);
-        state.uninitialized_insert(transfer.source);
+        remove_current_generations(state, source, &generations);
     }
 }
 
@@ -1059,7 +1122,7 @@ fn retire_value(flow: &Flow, state: &mut TrackedState, value: ValueId) {
     }
     .map(|index| PlaceId(index as u32));
     let generations = value_generations(flow, state, value);
-    for generation in generations {
+    for &generation in &generations {
         let seats = state.seats_entry(generation).or_default();
         if let Some(source) = source {
             seats.remove(&Seat::Home(source));
@@ -1068,8 +1131,7 @@ fn retire_value(flow: &Flow, state: &mut TrackedState, value: ValueId) {
         seats.insert(Seat::Transferred);
     }
     if let Some(source) = source {
-        state.current_remove(&source);
-        state.uninitialized_insert(source);
+        remove_current_generations(state, source, &generations);
     }
 }
 
