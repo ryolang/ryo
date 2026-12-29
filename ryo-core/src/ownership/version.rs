@@ -33,7 +33,8 @@ impl FunctionSidecar {
         hash.finish()
     }
 
-    /// Publish only after the owning analysis and its available validators finish.
+    /// Seal local content before validation. External publication is a separate step.
+    /// Reseal after attaching the validation summary.
     pub fn seal(&mut self) {
         self.content_stamp = Some(self.representation_stamp());
     }

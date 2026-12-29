@@ -206,10 +206,7 @@ impl EventCollector<'_> {
             if place.0 == u32::MAX {
                 continue; // unresolvable target group — check (b) handles
             }
-            let exact = !matches!(
-                fire_points.resolve(release.position),
-                ryo_core::flow::fire_points::FireVerdict::NonExact(_)
-            );
+            let exact = super::position_exact(fire_points, release.position);
             self.push(
                 place,
                 Event {

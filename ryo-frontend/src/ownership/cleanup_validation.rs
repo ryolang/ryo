@@ -273,14 +273,34 @@ impl StepIndex {
 /// `validate_positions` records it as invalid, so these checks must not
 /// use a guessed point.
 pub(crate) fn position_points(fire_points: &FirePoints, pos: DropPosition) -> Vec<(Point, bool)> {
-    match fire_points.resolve(pos) {
+    let points = match fire_points.resolve(pos) {
         FireVerdict::Resolved(p) => vec![(p, true)],
         FireVerdict::ResolvedPerArm(ps) => ps.into_iter().map(|p| (p, true)).collect(),
         FireVerdict::NonExact(p) => vec![(p, false)],
         // An unresolved position is reported by validate_positions and
         // makes the summary invalid. Do not invent a firing point here.
         FireVerdict::Unresolved => Vec::new(),
+    };
+    #[cfg(test)]
+    let mut points = points;
+    #[cfg(test)]
+    TEST_NON_EXACT_POSITIONS.with(|non_exact| {
+        if non_exact.get() {
+            for (_, exact) in &mut points {
+                *exact = false;
+            }
+        }
+    });
+    points
+}
+
+pub(crate) fn position_exact(fire_points: &FirePoints, pos: DropPosition) -> bool {
+    let exact = !matches!(fire_points.resolve(pos), FireVerdict::NonExact(_));
+    #[cfg(test)]
+    if TEST_NON_EXACT_POSITIONS.with(|non_exact| non_exact.get()) {
+        return false;
     }
+    exact
 }
 
 #[cfg(test)]
@@ -291,6 +311,21 @@ thread_local! {
     static TEST_OWNERSHIPS: std::sync::Mutex<
         Vec<(ryo_core::types::StringId, Ownership)>,
     > = const { std::sync::Mutex::new(Vec::new()) };
+    static TEST_NON_EXACT_POSITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_non_exact_positions_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NON_EXACT_POSITIONS.with(|non_exact| non_exact.set(self.0));
+        }
+    }
+
+    let previous = TEST_NON_EXACT_POSITIONS.with(|non_exact| non_exact.replace(true));
+    let _reset = Reset(previous);
+    f()
 }
 
 #[cfg(test)]

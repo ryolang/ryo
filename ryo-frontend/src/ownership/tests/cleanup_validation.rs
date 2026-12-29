@@ -668,6 +668,16 @@ fn run_path_checks(
     summary
 }
 
+fn run_path_checks_with_non_exact_positions(
+    tirs: &[ryo_core::tir::Tir],
+    pool: &InternPool,
+    flow: &Flow,
+    own: &Ownership,
+    sc: &FunctionSidecar,
+) -> cv::ValidationSummary {
+    cv::with_non_exact_positions_for_test(|| run_path_checks(tirs, pool, flow, own, sc, false))
+}
+
 /// Negative pin: cleanup removed from one branch while the
 /// sibling branch retains its drop. `mut s = "a"; if true: s = "b"` —
 /// removing the fall-through drop leaks the pre-branch buffer.
@@ -1136,6 +1146,20 @@ fn edited_flow_is_rejected_before_view_validation() {
 }
 
 #[test]
+fn non_exact_positions_increment_views_not_proved() {
+    let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let summary = run_path_checks_with_non_exact_positions(&tirs, context.pool(), &flow, &own, &sc);
+    assert!(
+        summary.views_not_proved > 0,
+        "a non-exact release must yield NOT PROVED accounting: {summary:?}"
+    );
+    assert!(!summary.proof_complete());
+    let exact = run_path_checks(&tirs, context.pool(), &flow, &own, &sc, false);
+    assert!(exact.proof_complete(), "position override must reset");
+}
+
+#[test]
 fn unresolved_cleanup_position_is_reported_as_invalid() {
     let source = "fn main():\n\ts = \"cleanup position\"\n\tprint(s)\n";
     let (tirs, context, _main, flow, own, mut sidecar) = path_check_harness(source, "main");
@@ -1596,6 +1620,20 @@ fn edited_flow_is_rejected_before_promotion_validation() {
     assert!(error.contains("Flow changed after publication"), "{error}");
     ryo_core::flow::cleanup::CleanupPlan::resolve(&original, &sc, pool)
         .expect("the original Flow and cleanup remain usable");
+}
+
+#[test]
+fn non_exact_positions_increment_promo_pairings_not_proved() {
+    let src = "fn scan(s: str):\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n\nfn main():\n\tscan(\"0123456789012345678901234567890123456789\")\n";
+    let (tirs, context, _m, flow, own, sc) = path_check_harness(src, "scan");
+    let summary = run_path_checks_with_non_exact_positions(&tirs, context.pool(), &flow, &own, &sc);
+    assert!(
+        summary.promo_pairings_not_proved > 0,
+        "a non-exact promotion pairing must yield NOT PROVED accounting: {summary:?}"
+    );
+    assert!(!summary.proof_complete());
+    let exact = run_path_checks(&tirs, context.pool(), &flow, &own, &sc, false);
+    assert!(exact.proof_complete(), "position override must reset");
 }
 
 /// Item-5 pin: unreachable events create no false obligations — a
