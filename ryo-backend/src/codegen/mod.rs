@@ -288,6 +288,7 @@ struct DropFireMap(
     Vec<Vec<usize>>,
     Vec<Vec<usize>>,
     HashMap<ryo_core::flow::BlockId, Vec<usize>>,
+    HashMap<(ryo_core::flow::BlockId, ryo_core::flow::BlockId), Vec<usize>>,
     HashMap<ryo_core::flow::BlockId, Vec<usize>>,
     Vec<bool>,
 );
@@ -789,6 +790,10 @@ impl<M: Module> Codegen<M> {
         let mut fire_after_stmt: Vec<Vec<usize>> = vec![Vec::new(); tir.instructions.len()];
         let mut fire_by_payload: Vec<Vec<usize>> = vec![Vec::new(); tir.instructions.len()];
         let mut fire_at_term: HashMap<ryo_core::flow::BlockId, Vec<usize>> = HashMap::new();
+        let mut fire_at_edge: HashMap<
+            (ryo_core::flow::BlockId, ryo_core::flow::BlockId),
+            Vec<usize>,
+        > = HashMap::new();
         let mut fire_at_block_start: HashMap<ryo_core::flow::BlockId, Vec<usize>> = HashMap::new();
         // The shared firing-point resolver is the single authority on
         // position interpretation (ryo-core flow::fire_points): the
@@ -830,6 +835,17 @@ impl<M: Module> Codegen<M> {
                     );
                     debug_assert!(!inst.is_param(), "drop anchors are never param refs");
                     fire_before_step[inst.index()].push(idx);
+                }
+                ryo_core::flow::DropPosition::AfterEdge { from, to } => {
+                    debug_assert!(
+                        matches!(
+                            fire_points.resolve(position),
+                            ryo_core::flow::fire_points::FireVerdict::Resolved(p)
+                            if p.block == from && p.ordinal == flow.block_steps(from).len() as u32
+                        ),
+                        "AfterEdge resolves to the predecessor terminator"
+                    );
+                    fire_at_edge.entry((from, to)).or_default().push(idx);
                 }
                 ryo_core::flow::DropPosition::PreTerminator { block } => {
                     debug_assert!(
@@ -900,6 +916,7 @@ impl<M: Module> Codegen<M> {
             fire_after_stmt,
             fire_by_payload,
             fire_at_term,
+            fire_at_edge,
             fire_at_block_start,
             freed_at,
         )
@@ -930,6 +947,7 @@ impl<M: Module> Codegen<M> {
             fire_after_stmt,
             fire_by_payload,
             fire_at_term,
+            fire_at_edge,
             fire_at_block_start,
             freed_at,
         ) = Self::build_drop_fire_map(
@@ -1165,6 +1183,7 @@ impl<M: Module> Codegen<M> {
                 fire_after_stmt,
                 fire_by_payload,
                 fire_at_term,
+                fire_at_edge,
                 fire_at_block_start,
                 flow_blocks: Vec::new(),
                 flow_sealed: Vec::new(),

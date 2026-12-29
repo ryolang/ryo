@@ -823,3 +823,102 @@ fn bypass_return_with_live_replacement_coalesces_prior_cleanup() {
         plan.releases
     );
 }
+
+#[test]
+fn short_circuit_conditional_move_plans_only_live_edges() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let bool_ty = pool.bool_();
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let span = ryo_core::span::Span::EMPTY;
+    let choice = ryo_core::tir::TirParam::new(
+        ryo_core::tir::BindingId::from_index(0),
+        pool.intern_str("choice"),
+        bool_ty,
+        ryo_core::tir::ParamMode::Borrow,
+        span,
+    );
+    let mut builder = ryo_core::tir::TirBuilder::new(main, vec![choice], void, span);
+    let owned = test_declare(&mut builder, pool.intern_str("owned"), str_ty, true);
+    let left = builder.str_const(pool.intern_str("original heap payload"), str_ty, span);
+    let right = builder.str_const(pool.intern_str(" with storage"), str_ty, span);
+    let producer = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+    let declaration = builder.var_decl(owned, true, str_ty, producer, span);
+    let read = builder.var(owned, str_ty, span);
+    let consume = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("consume_bool"),
+        &[read],
+        &[ryo_core::tir::ParamMode::Move],
+        bool_ty,
+        span,
+    );
+    let choice_read = builder.var(ryo_core::tir::BindingId::from_index(0), bool_ty, span);
+    let condition = builder.binary(TirTag::BoolAnd, bool_ty, choice_read, consume, span);
+    let then_value = builder.str_const(pool.intern_str("then"), str_ty, span);
+    let then_print = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[then_value],
+        &all_borrow(&[then_value]),
+        void,
+        span,
+    );
+    let if_stmt = builder.if_stmt(condition, &[then_print], &[], None, void, span);
+    let done = builder.str_const(pool.intern_str("done"), str_ty, span);
+    let done_print = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[done],
+        &all_borrow(&[done]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, if_stmt, done_print]);
+    let flow = build_flow(&tir, &pool);
+    flow.require_available(&pool)
+        .expect("short-circuit transfer Flow must be available");
+    let home = flow.local_of_decl(declaration).expect("owned home");
+    let source = flow.temp_of(producer).expect("producer place");
+    let mut cleanup = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
+    cleanup
+        .transfers
+        .push(ryo_core::ownership::StorageTransfer {
+            source,
+            target: producer.into(),
+            site: consume.into(),
+        });
+    cleanup.drops.push(ryo_core::flow::DropOp {
+        position: ryo_core::flow::DropPosition::BlockStart {
+            block: ryo_core::flow::BlockId(2),
+        },
+        target: declaration.into(),
+        binding: Some(home),
+        span,
+    });
+    cleanup.seal();
+    let transfer_block = flow.step_block_of(consume).expect("transfer block");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("short-circuit cleanup must resolve");
+    let home_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home))
+        .collect();
+    assert_eq!(
+        home_releases.len(),
+        1,
+        "only the retaining path needs a current-home release: {:?}",
+        plan.releases
+    );
+    assert_eq!(
+        home_releases[0].position,
+        ryo_core::flow::DropPosition::AfterEdge {
+            from: ryo_core::flow::BlockId(0),
+            to: ryo_core::flow::BlockId(2),
+        },
+        "the release must stay on the retaining LHS-false edge"
+    );
+    assert_ne!(home_releases[0].point.block, transfer_block);
+}

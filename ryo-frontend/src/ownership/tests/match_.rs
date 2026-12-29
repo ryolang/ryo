@@ -1541,6 +1541,44 @@ fn loop_match_return_and_sibling_replacement_cleanup_follow_iteration_order() {
 }
 
 #[test]
+fn consuming_printing_and_returning_match_arms_keep_return_cleanup() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn consume(move value: str):\n\treturn\n\nfn finish(choice: int):\n\tmut owned = make(0)\n\towned = make(1)\n\tmatch choice:\n\t\t1: consume(owned)\n\t\t2: print(owned)\n\t\t_: return\n\nfn main():\n\tfinish(1)\n\tfinish(2)\n\tfinish(3)\n";
+    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "consuming, printing, and returning arms must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let finish = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "finish")
+        .expect("finish body");
+    let tir = &tirs[finish];
+    let return_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::ReturnVoid)
+        .expect("returning match arm");
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let return_drops: Vec<_> = cleanup
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.position
+                == ryo_core::flow::DropPosition::AfterStep {
+                    inst: ValueId::from_tir(return_inst),
+                }
+        })
+        .collect();
+    assert_eq!(
+        return_drops.len(),
+        1,
+        "the returning arm must release its live allocation exactly once; sibling-arm releases cannot cover it: {return_drops:?}\n{cleanup:?}"
+    );
+}
+
+#[test]
 fn anonymous_producer_borrowed_in_each_match_arm_releases_per_path() {
     let mut pool = InternPool::new();
     let str_ty = pool.str_();
@@ -1863,4 +1901,58 @@ fn anonymous_producer_match_join_and_diverging_arm_have_distinct_cleanup() {
     ];
     expected_points.sort();
     assert_eq!(actual_points, expected_points);
+}
+
+#[test]
+fn match_payload_release_preserves_unbound_field_set_at_arm_start() {
+    let src = "enum Pair:\n\tBoth(str, str)\n\nfn main():\n\tp = Pair.Both(\"a\", \"b\")\n\tmatch p:\n\t\tBoth(x, _):\n\t\t\tprint(x)\n";
+    let (diags, mut sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(diags.is_empty(), "clean match expected: {diags:?}");
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let cleanup = main_sidecar(&mut sidecar, &tirs, pool);
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "payload cleanup must be complete: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, &cleanup, pool)
+        .expect("payload cleanup must resolve");
+    let (index, payload) = plan
+        .payloads
+        .iter()
+        .enumerate()
+        .find_map(|(index, payload)| payload.as_ref().map(|payload| (index, payload)))
+        .expect("one payload release");
+    assert_eq!(
+        payload.match_inst,
+        ValueId::from_tir(find_match(tir)),
+        "payload release must stay associated with its owning match"
+    );
+    let fields: Vec<_> = payload.fields.iter().map(|field| field.offset).collect();
+    let match_inst = find_match(tir);
+    let scrutinee = tir.match_view(match_inst).scrutinee;
+    let variants: Vec<_> = pool.enum_view(tir.inst(scrutinee).ty).variants().collect();
+    assert_eq!(
+        fields,
+        [variants[0].fields[1].offset],
+        "only the unbound second field may release; the moved first field must not double-free"
+    );
+    let position = cleanup.drops[index].position;
+    assert!(
+        matches!(position, ryo_core::flow::DropPosition::BlockStart { .. }),
+        "payload release must stay at arm start rather than moving to a predecessor: {position:?}"
+    );
+    assert_eq!(
+        flow.predecessors(match position {
+            ryo_core::flow::DropPosition::BlockStart { block } => block,
+            _ => unreachable!(),
+        })
+        .len(),
+        1,
+        "the match arm has only the switch predecessor, so no mixed-entry edge split is needed"
+    );
 }

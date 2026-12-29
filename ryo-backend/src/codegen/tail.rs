@@ -186,6 +186,7 @@ impl<M: Module> Codegen<M> {
             scope.extend(ctx.fire_after_stmt[stmt.inst.index()].iter().copied());
         }
         scope.extend(ctx.fire_at_term.get(&block).into_iter().flatten().copied());
+        scope.extend(ctx.fire_at_edge.values().flatten().copied());
         if let Some(r) = enclosing_return {
             scope.extend(ctx.fire_by_payload[r.index()].iter().copied());
         }

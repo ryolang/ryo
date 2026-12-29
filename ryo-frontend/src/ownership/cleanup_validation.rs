@@ -161,12 +161,15 @@ pub(crate) fn validate_cleanup(
         return summary;
     }
     validate_no_duplicate_destruction(&places, flow, sidecar);
+    #[cfg(test)]
+    record_test_ownership(regions.name(), own.clone());
+    if !body_clean {
+        return summary;
+    }
     let idx = StepIndex::build(flow);
     let events = collect_events(regions, &places, flow, &fire_points, sidecar, own, pool);
     let table = generation_table(regions, flow, pool, &idx, sidecar);
-    #[cfg(test)]
-    record_test_ownership(regions.name(), own.clone());
-    if body_clean && !summary.invalid {
+    if !summary.invalid {
         summary.required_checks_ran = true;
         let ctx = Ctx {
             regions,
@@ -873,6 +876,7 @@ fn position_key(pos: DropPosition) -> (u8, u32, u32) {
         DropPosition::BeforeStep { inst } => (1, inst.raw(), 0),
         DropPosition::BlockStart { block } => (2, block.0, 0),
         DropPosition::PreTerminator { block } => (3, block.0, 0),
+        DropPosition::AfterEdge { from, to } => (4, from.0, to.0),
     }
 }
 
@@ -1068,7 +1072,7 @@ fn check_path_event_group(
         let mut visited: HashSet<Point> = HashSet::new();
         let mut parent: HashMap<Point, Point> = HashMap::new();
         let mut stack: Vec<Point> = Vec::new();
-        push_successors(flow, place_cuts, e1.point, &mut stack);
+        push_event_successors(flow, place_cuts, e1, &mut stack);
         for &next in &stack {
             parent.insert(next, e1.point);
         }
@@ -1198,6 +1202,29 @@ pub(crate) enum Coverage {
 /// content — the buffer identity changes there; a seating `Init` does
 /// not): the next intra-block ordinal (cut when step `p.ordinal` cuts
 /// the place), or every successor's start at the terminator.
+fn push_event_successors(
+    flow: &Flow,
+    place_cuts: Option<&HashMap<BlockId, Vec<u32>>>,
+    event: &Event,
+    stack: &mut Vec<Point>,
+) {
+    if let DropPosition::AfterEdge { from, to } = event.pos
+        && event.point.block == from
+    {
+        if !matches!(
+            flow.term(from),
+            Terminator::Backedge { .. } | Terminator::Continue { .. }
+        ) {
+            stack.push(Point {
+                block: to,
+                ordinal: 0,
+            });
+        }
+        return;
+    }
+    push_successors(flow, place_cuts, event.point, stack);
+}
+
 fn push_successors(
     flow: &Flow,
     place_cuts: Option<&HashMap<BlockId, Vec<u32>>>,

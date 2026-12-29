@@ -344,6 +344,7 @@ pub(crate) fn analyze_match_switch(
                         }
                         DropPosition::BlockStart { block: at }
                         | DropPosition::PreTerminator { block: at } => at == block,
+                        DropPosition::AfterEdge { from, .. } => from == block,
                     }
                 });
                 if !already_scheduled {

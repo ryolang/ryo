@@ -85,26 +85,55 @@ impl CleanupPlan {
         }
         for (index, drop) in cleanup.drops.iter().enumerate() {
             payloads.push(payload_release(flow, pool, &payload_arms, drop));
-            match points.resolve(drop.position) {
-                FireVerdict::Resolved(point) | FireVerdict::NonExact(point) => {
-                    plan_point(
-                        flow,
-                        &analysis,
-                        index,
-                        drop,
-                        point,
-                        drop.position,
-                        &mut releases,
-                    )?;
+            if let super::DropPosition::AfterEdge { from, to } = drop.position {
+                if !flow.successors(from).contains(&to) {
+                    return Err(format!(
+                        "cleanup edge {from:?} -> {to:?} is not a CFG successor"
+                    ));
                 }
-                FireVerdict::ResolvedPerArm(points) => {
-                    for point in points {
-                        let position = DropPosition::BlockStart { block: point.block };
-                        plan_point(flow, &analysis, index, drop, point, position, &mut releases)?;
+                let point = super::fire_points::FirePoint {
+                    block: from,
+                    ordinal: flow.block_steps(from).len() as u32,
+                };
+                plan_point(
+                    flow,
+                    &analysis,
+                    index,
+                    drop,
+                    point,
+                    drop.position,
+                    &mut releases,
+                )?;
+            } else {
+                match points.resolve(drop.position) {
+                    FireVerdict::Resolved(point) | FireVerdict::NonExact(point) => {
+                        plan_point(
+                            flow,
+                            &analysis,
+                            index,
+                            drop,
+                            point,
+                            drop.position,
+                            &mut releases,
+                        )?;
                     }
-                }
-                FireVerdict::Unresolved => {
-                    return Err(format!("unresolved cleanup position {:?}", drop.position));
+                    FireVerdict::ResolvedPerArm(points) => {
+                        for point in points {
+                            let position = DropPosition::BlockStart { block: point.block };
+                            plan_point(
+                                flow,
+                                &analysis,
+                                index,
+                                drop,
+                                point,
+                                position,
+                                &mut releases,
+                            )?;
+                        }
+                    }
+                    FireVerdict::Unresolved => {
+                        return Err(format!("unresolved cleanup position {:?}", drop.position));
+                    }
                 }
             }
         }
@@ -170,8 +199,9 @@ fn plan_point(
             index,
             drop,
             edge,
-            DropPosition::PreTerminator {
-                block: *predecessor,
+            DropPosition::AfterEdge {
+                from: *predecessor,
+                to: point.block,
             },
             edge_options,
             releases,

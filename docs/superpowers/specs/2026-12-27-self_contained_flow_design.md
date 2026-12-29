@@ -50,7 +50,7 @@ Availability is a property of a value at a block, not a single parent in an expr
 - Multiple uses of one value are legal when availability holds.
 - Joins carry explicit value arguments on their incoming edges. Each argument must be available on that edge and have a type compatible with the joined value.
 - Short-circuit and match results use explicit join arguments rather than recognition from the first TIR step or lexical state.
-- A transformation may renumber blocks or split edges without changing value identity or execution.
+- The current transformation API supports block renumbering without changing value identity or execution. General edge splitting is a future transformation contract; no supported edge-splitting operation exists yet.
 
 TIR's single-parent restriction is not copied into Flow.
 
@@ -144,7 +144,7 @@ Unit and malformed-input coverage:
 - missing, duplicate, and mistyped join arguments;
 - duplicate terminators and invalid edge targets;
 - failed transformation preserving the previous verified body, consumers, firing points, and cleanup;
-- block renumbering, edge splitting, and supported simplification preserving execution;
+- block renumbering preserving execution; add edge-splitting and supported-simplification coverage when those transformations exist;
 - shared producers moved to different destinations on disjoint arms;
 - per-point and per-edge cleanup storage, stale schedules, and displaced-target rejection.
 

@@ -451,6 +451,8 @@ pub enum DropPosition {
     AfterStep { inst: ValueId },
     /// Just before a block's terminator (break/continue/return paths).
     PreTerminator { block: BlockId },
+    /// After taking one specific control-flow edge.
+    AfterEdge { from: BlockId, to: BlockId },
 }
 
 impl DropPosition {
@@ -461,7 +463,9 @@ impl DropPosition {
     pub fn anchor_inst(self) -> Option<ValueId> {
         match self {
             DropPosition::BeforeStep { inst } | DropPosition::AfterStep { inst } => Some(inst),
-            DropPosition::BlockStart { .. } | DropPosition::PreTerminator { .. } => None,
+            DropPosition::BlockStart { .. }
+            | DropPosition::PreTerminator { .. }
+            | DropPosition::AfterEdge { .. } => None,
         }
     }
 }

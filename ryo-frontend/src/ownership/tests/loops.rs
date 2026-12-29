@@ -1326,6 +1326,43 @@ fn match_continue_arms_free_loop_local_before_continue() {
 }
 
 #[test]
+fn loop_carried_match_result_return_skips_same_home_epilogue() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn choose(n: int) -> str:\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\ts = match i:\n\t\t\t1: make(i)\n\t\t\t_: make(i + 1)\n\treturn s\n\nfn main():\n\tprint(choose(2))\n";
+    let (diags, mut sidecar, tirs, _flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "loop-carried match assignment and return must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let choose = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "choose")
+        .expect("choose body");
+    let tir = &tirs[choose];
+    let return_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Return)
+        .expect("return s");
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let epilogue: Vec<_> = cleanup
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.position
+                == ryo_core::flow::DropPosition::AfterStep {
+                    inst: ValueId::from_tir(return_inst),
+                }
+        })
+        .collect();
+    assert!(
+        epilogue.is_empty(),
+        "returning the loop-carried home transfers its current allocation; epilogue would free it: {epilogue:?}\n{cleanup:?}"
+    );
+}
+
+#[test]
 fn loop_body_return_converges_and_does_not_poison_post_loop_use() {
     // Regression (G3 convergence test): a loop whose body's live exits
     // are Return-only (`while flag: return s`). The body moves `s` on a
@@ -1792,4 +1829,58 @@ fn empty_arm_conditional_move_is_scheduled_once_after_loop_rewalks() {
         1,
         "the final check pass must publish exactly one false-arm cleanup: {drops:?}"
     );
+}
+
+#[test]
+fn continue_releases_only_the_taken_arm_payload_tokens() {
+    let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tif i == 1:\n\t\t\tfirst = Packet.Text(int_to_str(i) + \" first heap payload that needs cleanup\")\n\t\t\tmatch first:\n\t\t\t\tText(first_payload):\n\t\t\t\t\tprint(\"first arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"first empty\")\n\t\telse:\n\t\t\tsecond = Packet.Text(int_to_str(i) + \" second heap payload that needs cleanup\")\n\t\t\tmatch second:\n\t\t\t\tText(second_payload):\n\t\t\t\t\tprint(\"second arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"second empty\")\n\t\tcontinue\n\tprint(\"done\")\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "separate by-move matches must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let cleanup = sidecar.function(tir.decl).expect("loop cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "each continue path must release only its taken payload: {cleanup:?}"
+        );
+    }
+    let flow = build_flow(tir, pool);
+    let regions = FlowRegions::new(&flow);
+    for match_inst in (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| tir.inst(value).tag == TirTag::Match)
+    {
+        let tokens = tir.match_by_move_owner_refs(match_inst, pool);
+        assert_eq!(tokens.len(), 1, "one by-move payload per match");
+        for token in tokens {
+            let releases: Vec<_> = cleanup
+                .drops
+                .iter()
+                .filter(|drop| drop.target == token)
+                .collect();
+            assert_eq!(
+                releases.len(),
+                1,
+                "payload token must have exactly one release: {:?}",
+                cleanup.drops
+            );
+            let anchor = releases[0]
+                .position
+                .anchor_inst()
+                .expect("payload release anchor");
+            assert!(
+                regions
+                    .match_arm_values(match_inst.into(), 0)
+                    .contains(&anchor),
+                "release for {token:?} must stay in its own match arm: {releases:?}"
+            );
+        }
+    }
 }

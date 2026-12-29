@@ -777,9 +777,11 @@ fn retire_transfer(state: &mut SeatState, transfer: StorageTransfer, preserve: O
         .collect();
     for source in sources {
         state.current.remove(&source);
+        state.uninitialized.insert(source);
     }
     if Some(transfer.source) != preserve {
         state.current.remove(&transfer.source);
+        state.uninitialized.insert(transfer.source);
     }
 }
 
@@ -807,6 +809,7 @@ fn retire_value(flow: &Flow, state: &mut SeatState, value: ValueId) {
     }
     if let Some(source) = source {
         state.current.remove(&source);
+        state.uninitialized.insert(source);
     }
 }
 

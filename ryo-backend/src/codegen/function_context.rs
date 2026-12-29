@@ -161,6 +161,9 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     pub(super) fire_after_stmt: Vec<Vec<usize>>,
     pub(super) fire_by_payload: Vec<Vec<usize>>,
     pub(super) fire_at_term: HashMap<ryo_core::flow::BlockId, Vec<usize>>,
+    /// `AfterEdge` drops, keyed by their exact predecessor/successor edge.
+    pub(super) fire_at_edge:
+        HashMap<(ryo_core::flow::BlockId, ryo_core::flow::BlockId), Vec<usize>>,
     /// `BlockStart` drops (position-mechanical unification): fired once per
     /// Flow block, when the driver switches into the mapped Cranelift
     /// block, BEFORE the block's steps. Two kinds share the bucket,

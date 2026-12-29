@@ -186,6 +186,7 @@ struct ReturnPath<'a> {
     ancestors: HashSet<ValueId>,
     consumed_bindings: HashSet<ValueId>,
     return_block: Option<BlockId>,
+    flow: &'a Flow,
     decl_of_init: &'a HashMap<ValueId, ValueId>,
     assign_value_of: &'a HashMap<ValueId, ValueId>,
 }
@@ -193,7 +194,7 @@ struct ReturnPath<'a> {
 impl<'a> ReturnPath<'a> {
     fn new(
         regions: &FlowRegions,
-        flow: &Flow,
+        flow: &'a Flow,
         own: &Ownership,
         return_stmt: ValueId,
         decl_of_init: &'a HashMap<ValueId, ValueId>,
@@ -210,7 +211,12 @@ impl<'a> ReturnPath<'a> {
         let ancestors = ancestor_branches_of(regions, return_stmt)
             .into_iter()
             .collect();
-        let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
+        let binding_of = |t: ValueId| {
+            flow.local_of_decl(t)
+                .map(|_| t)
+                .or_else(|| decl_of_init.get(&t).copied())
+                .or_else(|| assign_value_of.get(&t).copied())
+        };
         let consumed_bindings = own
             .owner_hazards
             .iter()
@@ -222,16 +228,18 @@ impl<'a> ReturnPath<'a> {
             ancestors,
             consumed_bindings,
             return_block: flow.term_block_of(return_stmt),
+            flow,
             decl_of_init,
             assign_value_of,
         }
     }
 
     fn binding_of(&self, value: ValueId) -> Option<ValueId> {
-        self.decl_of_init
-            .get(&value)
-            .or(self.assign_value_of.get(&value))
-            .copied()
+        self.flow
+            .local_of_decl(value)
+            .map(|_| value)
+            .or_else(|| self.decl_of_init.get(&value).copied())
+            .or_else(|| self.assign_value_of.get(&value).copied())
     }
 }
 
@@ -421,6 +429,18 @@ fn drop_fires_on_return_path(
     drop: &DropOp,
 ) -> bool {
     let anchor = drop_anchor(drop);
+    let reaches_return = flow
+        .step_block_of(anchor)
+        .or_else(|| flow.term_block_of(anchor))
+        .is_some_and(|anchor_block| {
+            path.return_block.is_some_and(|return_block| {
+                anchor_block == return_block
+                    || return_block_reachable(flow, anchor_block, return_block)
+            })
+        });
+    if !reaches_return {
+        return false;
+    }
     if matches!(
         regions.inst(anchor).tag,
         TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue

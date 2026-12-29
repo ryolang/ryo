@@ -177,6 +177,16 @@ impl<'f> FirePoints<'f> {
                     FireVerdict::Unresolved
                 }
             }
+            DropPosition::AfterEdge { from, to } => {
+                if self.block_exists(from)
+                    && self.block_exists(to)
+                    && self.flow.successors(from).contains(&to)
+                {
+                    FireVerdict::Resolved(self.terminator_point(from))
+                } else {
+                    FireVerdict::Unresolved
+                }
+            }
             DropPosition::BeforeStep { inst } => match self.step_index_of(inst) {
                 Some((block, ordinal)) => FireVerdict::Resolved(FirePoint { block, ordinal }),
                 None => FireVerdict::Unresolved,
