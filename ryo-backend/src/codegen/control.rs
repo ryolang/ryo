@@ -1225,16 +1225,7 @@ impl<M: Module> Codegen<M> {
         builder.switch_to_block(edge);
         ctx.freed_targets.clear();
         Self::fire_bucket(builder, ctx, &indices)?;
-        let forwarded: Vec<_> = if args.is_empty() {
-            Vec::new()
-        } else {
-            builder
-                .block_params(edge)
-                .iter()
-                .map(|&param| BlockArg::Value(param))
-                .collect()
-        };
-        builder.ins().jump(target, &forwarded);
+        builder.ins().jump(target, args);
         builder.seal_block(edge);
         Ok(())
     }

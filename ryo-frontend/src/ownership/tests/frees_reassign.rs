@@ -488,6 +488,127 @@ fn main():
 }
 
 #[test]
+fn move_and_reassign_preserve_distinct_allocation_homes() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn choose(choice: bool):\n\tmut x = make(0)\n\tif choice:\n\t\ty = x\n\t\tx = make(1)\n\t\tprint(x)\n\t\tprint(y)\n\nfn main():\n\tchoose(true)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "move and replacement must preserve both allocations: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[1];
+    let flow = &flows[1];
+    let cleanup = sidecar.function(tir.decl).expect("move/reassign cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "each allocation must be released exactly once: {cleanup:?}"
+        );
+    }
+    let declaration = |name| {
+        let name = pool.find_str(name).expect("binding name");
+        (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find(|&r| {
+                tir.inst(r).tag == TirTag::VarDecl
+                    && tir.binding_name(tir.var_decl_view(r).id) == name
+            })
+            .expect("binding declaration")
+    };
+    let x_home = flow.local_of_decl(declaration("x")).expect("x home");
+    let y_home = flow.local_of_decl(declaration("y")).expect("y home");
+    let original = tir.var_decl_view(declaration("x")).initializer;
+    let replacement = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Assign)
+        .map(|r| tir.assign_view(r).value)
+        .expect("replacement");
+    let analysis =
+        ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("move/reassign seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("move/reassign cleanup plan");
+    for (target, home) in [(original, y_home), (replacement, x_home)] {
+        let target = ValueId::from_tir(target);
+        let releases: Vec<_> = plan
+            .releases
+            .iter()
+            .filter(|release| {
+                release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
+                    && analysis
+                        .release_generations_at(release.point, home, &cleanup.drops[release.drop])
+                        .is_ok_and(|generations| generations.contains(&target))
+            })
+            .collect();
+        assert_eq!(
+            releases.len(),
+            1,
+            "{target:?} must have one release through {home:?} on its live path: {releases:?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_loop_return_releases_previous_iteration_home() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\tif i == 1:\n\t\t\treturn\n\t\ts = make(i)\n\t\tprint(s)\n\t\ti += 1\n\nfn main():\n\trun(2)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "the early loop return must preserve current-home cleanup: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[1];
+    let flow = &flows[1];
+    let cleanup = sidecar.function(tir.decl).expect("loop return cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the previous iteration must be released exactly once: {cleanup:?}"
+        );
+    }
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::VarDecl)
+        .expect("outer binding declaration");
+    let home = flow.local_of_decl(declaration).expect("outer home");
+    let replacement = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Assign)
+        .map(|r| tir.assign_view(r).value)
+        .expect("loop replacement");
+    let return_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::ReturnVoid)
+        .expect("early return");
+    let return_block = flow
+        .term_block_of(ValueId::from_tir(return_inst))
+        .expect("return block");
+    let analysis =
+        ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("loop return seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("loop return cleanup plan");
+    let covered = plan.releases.iter().any(|release| {
+        release.point.block == return_block && {
+            let drop = &cleanup.drops[release.drop];
+            drop.binding == Some(home)
+                && analysis
+                    .release_generations_at(release.point, home, drop)
+                    .is_ok_and(|generations| generations.contains(&ValueId::from_tir(replacement)))
+        }
+    });
+    assert!(
+        covered,
+        "the early return must release the previous iteration's replacement through its current home: {:?}",
+        plan.releases
+    );
+}
+
+#[test]
 fn self_assignment_preserves_home_generation_through_last_use() {
     let sources = [
         "fn main():\n\tmut s: str = int_to_str(42)\n\ts = s\n\tprint(s)\n",

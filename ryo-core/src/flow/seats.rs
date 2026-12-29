@@ -556,6 +556,16 @@ fn relevance(flow: &Flow, cleanup: &FunctionSidecar) -> Relevance {
                 Ok(())
             })
             .expect("verified Flow operands");
+        if flow.values().inst(transfer.site).tag == TirTag::Match {
+            for argument in &flow.join_args {
+                if flow
+                    .step_of(argument.value)
+                    .is_some_and(|step| step.facts.read == Some(transfer.source))
+                {
+                    seed_read_operand(flow, &mut relevance, argument.value);
+                }
+            }
+        }
     }
     for (slot, target) in cleanup
         .free_on_reassign
@@ -941,12 +951,12 @@ fn edge_state(
             }
         }
         for transfer in transfers_at(transfer_sites, join.result) {
-            if generations.contains(&transfer.target) {
-                let transferred_read = state
-                    .read_generations
-                    .get(&argument.value)
-                    .filter(|values| values.contains(&transfer.target))
-                    .map(|_| argument.value);
+            let transferred_read = state
+                .read_generations
+                .get(&argument.value)
+                .filter(|values| values.contains(&transfer.target))
+                .map(|_| argument.value);
+            if transferred_read.is_some() || generations.contains(&transfer.target) {
                 retire_transfer(
                     flow,
                     &mut state,
@@ -1059,7 +1069,7 @@ fn remove_current_generations(
 }
 
 fn retire_transfer(
-    flow: &Flow,
+    _flow: &Flow,
     state: &mut TrackedState,
     transfer: StorageTransfer,
     preserve: Option<PlaceId>,
@@ -1075,7 +1085,13 @@ fn retire_transfer(
                 .get(value)
                 .is_some_and(|values| values.contains(&transfer.target))
         })
-        .map(|value| value_generations(flow, state, value))
+        .map(|value| {
+            state
+                .read_generations
+                .get(&value)
+                .cloned()
+                .unwrap_or_default()
+        })
         .unwrap_or_else(|| BTreeSet::from([transfer.target]));
     for &generation in &generations {
         let seats = state.seats_entry(generation).or_default();

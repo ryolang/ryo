@@ -549,6 +549,18 @@ pub(crate) fn drain_dead_stores(
             // emitting another dead-store Free would double-free.
             continue;
         }
+        if own.owner_hazards.iter().any(|(candidate, site, kind)| {
+            *candidate == *owner
+                && *kind == HazardKind::Move
+                && ctx
+                    .flow
+                    .step_block_of(*site)
+                    .or_else(|| ctx.flow.term_block_of(*site))
+                    .is_some_and(|block| !ctx.flow.blocks[block.0 as usize].unreachable)
+                && ctx.order[site.index()] > ctx.order[decl_inst.index()]
+        }) {
+            continue;
+        }
         // A dead reassign INSIDE A LOOP for a binding declared
         // before that loop: anchor the Free after the outermost loop
         // rather than after the in-loop assign. The in-loop anchor

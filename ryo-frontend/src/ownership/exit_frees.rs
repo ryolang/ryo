@@ -822,6 +822,26 @@ pub(crate) fn suppress_redundant_exit_frees(
     );
 }
 
+fn exact_target_unique_binding_home(
+    analysis: &SeatAnalysis,
+    fire_points: &FirePoints,
+    drop: &DropOp,
+) -> Option<ryo_core::flow::PlaceId> {
+    let point = exact_single_point(fire_points.resolve(drop.position))?;
+    let mut exact = *drop;
+    exact.binding = None;
+    let mut homes = analysis
+        .storage_options_at(point, &exact)
+        .ok()?
+        .into_iter()
+        .filter_map(|storage| match storage {
+            Some(ryo_core::flow::cleanup::ReleaseStorage::Binding(home)) => Some(home),
+            _ => None,
+        });
+    let home = homes.next()?;
+    homes.next().is_none().then_some(home)
+}
+
 fn exact_target_has_other_home(
     analysis: &SeatAnalysis,
     fire_points: &FirePoints,
@@ -964,6 +984,19 @@ pub(crate) fn canonicalize_current_home_releases(
             analysis = SeatAnalysis::analyze(flow, sidecar).ok();
         }
         let keep = members[0];
+        if let Some(unique_home) = analysis.as_ref().and_then(|analysis| {
+            exact_target_unique_binding_home(analysis, &fire_points, &sidecar.drops[keep])
+        }) {
+            if members.iter().all(|&index| {
+                analysis.as_ref().and_then(|analysis| {
+                    exact_target_unique_binding_home(analysis, &fire_points, &sidecar.drops[index])
+                }) == Some(unique_home)
+            }) {
+                sidecar.drops[keep].binding = Some(unique_home);
+                remove.extend(members.iter().skip(1).copied());
+            }
+            continue;
+        }
         if analysis.as_ref().is_some_and(|analysis| {
             exact_target_has_other_home(analysis, &fire_points, &sidecar.drops[keep], home)
         }) {

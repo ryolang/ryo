@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{BlockId, Flow, Join, Step, Terminator, ValueId};
+use super::{BlockId, Flow, Join, Place, Step, Terminator, ValueId};
 use crate::tir::TirRef;
 use crate::types::{InternPool, TypeId, TypeKind};
 
@@ -106,6 +106,7 @@ impl Flow {
         self.rebuild_instruction_locations()?;
         self.uses = self.build_use_table()?;
         self.rebuild_step_facts()?;
+        validate_write_declarations(self)?;
         self.rebuild_place_writes()?;
         Ok(())
     }
@@ -178,6 +179,51 @@ impl Flow {
         }
         Ok(())
     }
+}
+
+fn validate_write_declarations(flow: &Flow) -> Result<(), String> {
+    let dominators = dominators(&graph(flow)?, flow.entry)?;
+    for step in &flow.steps {
+        let Some(write) = step.facts.write else {
+            continue;
+        };
+        let Some(write_block) = flow.step_block_of(step.inst) else {
+            return Err(format!(
+                "Flow write {:?} has no containing block",
+                step.inst
+            ));
+        };
+        if !dominators.reachable[write_block.0 as usize] {
+            continue;
+        }
+        let declaration = match flow.place(write.place) {
+            Place::Param { .. } => continue,
+            Place::Local { decl, .. } | Place::Token { inst: decl, .. } => *decl,
+            Place::LoopVar { loop_inst, .. } => *loop_inst,
+            Place::Temp { .. } | Place::MatchResult { .. } | Place::View { .. } => continue,
+        };
+        let Some(declaration_block) = flow
+            .step_block_of(declaration)
+            .or_else(|| flow.term_block_of(declaration))
+        else {
+            return Err(format!(
+                "Flow write target declaration {declaration:?} does not dominate {:?}",
+                step.inst
+            ));
+        };
+        if !dominators.reachable[declaration_block.0 as usize]
+            || !dominators.contains(declaration_block, write_block)
+            || (declaration_block == write_block
+                && flow.order_of(declaration).unwrap_or(u32::MAX)
+                    > flow.order_of(step.inst).unwrap_or(0))
+        {
+            return Err(format!(
+                "Flow write target declaration {declaration:?} does not dominate {:?}",
+                step.inst
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn steps_for(flow: &Flow, block: BlockId) -> Result<&[Step], String> {

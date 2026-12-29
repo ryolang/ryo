@@ -1127,6 +1127,73 @@ fn path_coverage_choose_false_path_cleanup_removed() {
     );
 }
 
+#[test]
+fn path_double_destruction_rejects_release_after_parameter_binding_move() {
+    let src = "fn move_local(move value: str):\n\tlocal = value\n\tprint(local)\n";
+    let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "move_local");
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
+    assert!(
+        summary.proof_complete(),
+        "the valid parameter move must remain accepted: {summary:?}"
+    );
+    let declaration = (1.._t[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| _t[0].inst(r).tag == TirTag::VarDecl)
+        .expect("local declaration");
+    let declaration = ValueId::from_tir(declaration);
+    let declaration_block = flow.step_block_of(declaration).expect("declaration block");
+    let declaration_ordinal = flow
+        .block_steps(declaration_block)
+        .iter()
+        .position(|step| step.inst == declaration)
+        .expect("declaration step") as u32;
+    let param_home = flow
+        .places
+        .iter()
+        .position(|place| matches!(place, ryo_core::flow::Place::Param { index: 0, .. }))
+        .map(|index| ryo_core::flow::PlaceId(index as u32))
+        .expect("parameter home");
+    let regions = FlowRegions::new(&flow);
+    let places = cv::TargetPlaces::build(&regions, &flow, _p.pool());
+    let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
+    let mut events =
+        cv::collect_events(&regions, &places, &flow, &fire_points, &sc, &own, _p.pool());
+    events
+        .get_mut(&param_home)
+        .expect("parameter transfer")
+        .push(cv::Event {
+            point: ryo_core::flow::fire_points::FirePoint {
+                block: declaration_block,
+                ordinal: declaration_ordinal + 2,
+            },
+            target: ValueId::param(0),
+            kind: cv::EventKind::Destroy,
+            pos: DropPosition::AfterStep { inst: declaration },
+            exact: true,
+            generation: None,
+            field: None,
+        });
+    let idx = cv::StepIndex::build(&flow);
+    let table = cv::generation_table(&regions, &flow, _p.pool(), &idx, &sc);
+    let reassign_orders = reassign_orders_for(&_t[0], &flow, &sc);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cv::validate_no_path_double_destruction(
+            &regions,
+            &flow,
+            &own,
+            &sc,
+            &reassign_orders,
+            &events,
+            &table,
+            &mut cv::ValidationSummary::default(),
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "a release after the parameter moved into distinct local storage must be rejected"
+    );
+}
+
 /// UAF-direction pin: a base release cloned BEFORE a reachable
 /// view use — the free can fire before the view's final read.
 #[test]

@@ -53,8 +53,10 @@ pub(crate) enum EventKind {
     /// Ownership moved out through a move argument or a match consume.
     TransferCall,
     /// Ownership moves into different in-function storage, including an
-    /// in-place consuming concat or a parameter-backed binding move.
+    /// in-place consuming concat.
     Consume,
+    /// Ownership leaves the source obligation for distinct in-function storage.
+    TransferStorage,
     /// An inout param's seated value leaves through the write-back
     /// pointer at a function exit.
     TransferInoutWriteback,
@@ -74,13 +76,17 @@ impl Event {
         )
     }
 
-    /// Transfers OUT: ownership leaves this function — a release on
-    /// either side of a transfer-out is a violation (freeing storage
-    /// whose ownership left, or freeing it twice).
+    /// Transfers OUT of the current storage obligation, whether ownership
+    /// leaves this function or moves into distinct in-function storage.
+    /// A release on either side is a violation (freeing storage whose
+    /// ownership left, or freeing it twice).
     pub(crate) fn is_transfer_out(&self) -> bool {
         matches!(
             self.kind,
-            EventKind::TransferReturn | EventKind::TransferCall | EventKind::TransferInoutWriteback
+            EventKind::TransferReturn
+                | EventKind::TransferCall
+                | EventKind::TransferStorage
+                | EventKind::TransferInoutWriteback
         )
     }
 }
@@ -353,10 +359,19 @@ impl EventCollector<'_> {
             // Only consumes that move ownership OUT of this function (or
             // into DIFFERENT un-unioned storage) are transfers. Ordinary
             // binding seating and match adoptions continue the identity
-            // inside ONE union; parameter-backed binding moves consume
-            // into a distinct destination owner. Return sites transfer at
+            // inside ONE union; parameter-backed and self-home read moves
+            // consume into a distinct destination owner. Return sites transfer at
             // the return block's terminator point (after operand evaluation,
             // before the exit). Call sites transfer at the statement boundary.
+            let binding_value = match regions.inst(site).tag {
+                TirTag::VarDecl => Some(regions.var_decl_view(site).initializer),
+                TirTag::Assign => Some(regions.assign_view(site).value),
+                _ => None,
+            };
+            let distinct_home_read = binding_value.is_some_and(|value| {
+                flow.step_of(value)
+                    .is_some_and(|step| step.facts.read == Some(transfer.source))
+            });
             let (kind, resolved): (EventKind, Vec<(Point, bool)>) = match regions.inst(site).tag {
                 TirTag::Return | TirTag::ReturnVoid => (
                     EventKind::TransferReturn,
@@ -370,9 +385,17 @@ impl EventCollector<'_> {
                     // harmless (an earlier IN on the same union — the
                     // synthetic per-match events below keep the switch and
                     // join discharges explicit).
-                    let Some(producer) = (!transfer.target.is_param()).then_some(transfer.target)
-                    else {
-                        continue; // param arm read: documented corner
+                    let producer = if transfer.target.is_param() {
+                        flow.join_args.iter().find_map(|argument| {
+                            flow.step_of(argument.value)
+                                .is_some_and(|step| step.facts.read == Some(transfer.source))
+                                .then_some(argument.value)
+                        })
+                    } else {
+                        Some(transfer.target)
+                    };
+                    let Some(producer) = producer else {
+                        continue;
                     };
                     let Some(arm_block) = flow.step_block_of(producer) else {
                         continue;
@@ -393,10 +416,11 @@ impl EventCollector<'_> {
                     position_points(fire_points, DropPosition::AfterStep { inst: site }),
                 ),
                 TirTag::VarDecl | TirTag::Assign
-                    if parameter_owner_place(flow, transfer.target).is_some() =>
+                    if parameter_owner_place(flow, transfer.target).is_some()
+                        || distinct_home_read =>
                 {
                     (
-                        EventKind::Consume,
+                        EventKind::TransferStorage,
                         position_points(fire_points, DropPosition::AfterStep { inst: site }),
                     )
                 }

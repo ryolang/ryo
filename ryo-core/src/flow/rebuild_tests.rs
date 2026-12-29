@@ -394,3 +394,71 @@ fn nested_statements_restore_the_enclosing_statement_root() {
     assert!(flow.is_statement_root(nested_stmt));
     assert!(!flow.is_statement_root(ValueId::from_tir(nested_value)));
 }
+
+fn branch_write_fixture() -> (Flow, InternPool, TirRef, TirRef, TirRef) {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let bool_ty = pool.bool_();
+    let param = TirParam::new(
+        crate::tir::BindingId::from_index(0),
+        pool.intern_str("value"),
+        int,
+        ParamMode::Borrow,
+        Span::EMPTY,
+    );
+    let mut b = TirBuilder::new(main, vec![param], pool.void(), Span::EMPTY);
+    let outer = crate::tir::test_bindings::declare(&mut b, pool.intern_str("outer"), int, true);
+    let outer_zero = b.int_const(0, int, Span::EMPTY);
+    let outer_decl = b.var_decl(outer, true, int, outer_zero, Span::EMPTY);
+    let inner = crate::tir::test_bindings::declare(&mut b, pool.intern_str("inner"), int, true);
+    let inner_zero = b.int_const(1, int, Span::EMPTY);
+    let inner_decl = b.var_decl(inner, true, int, inner_zero, Span::EMPTY);
+    let condition = b.bool_const(true, bool_ty, Span::EMPTY);
+    let if_inst = b.if_stmt(
+        condition,
+        &[inner_decl],
+        &[],
+        None,
+        pool.void(),
+        Span::EMPTY,
+    );
+    let assignment_zero = b.int_const(0, int, Span::EMPTY);
+    let assignment = b.assign(outer, int, assignment_zero, Span::EMPTY);
+    let inner_replacement = b.assign(inner, int, TirRef::param(0), Span::EMPTY);
+    let outer_replacement = b.assign(outer, int, TirRef::param(0), Span::EMPTY);
+    let tir = b.finish(&[outer_decl, if_inst, assignment]);
+    (
+        Flow::build(&tir, &pool),
+        pool,
+        assignment,
+        inner_replacement,
+        outer_replacement,
+    )
+}
+
+#[test]
+fn assignment_rejects_a_declaration_that_does_not_dominate_the_write() {
+    let (flow, pool, assignment, inner_replacement, _) = branch_write_fixture();
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(assignment),
+            flow.values.inst(ValueId::from_tir(inner_replacement)).data,
+        )
+        .finish(&pool)
+        .expect_err("an arm-local declaration cannot be written after the join");
+    assert!(error.contains("dominate"), "{error}");
+}
+
+#[test]
+fn assignment_accepts_a_declaration_that_dominates_the_write() {
+    let (flow, pool, assignment, _, outer_replacement) = branch_write_fixture();
+    flow.transform()
+        .replace_value(
+            ValueId::from_tir(assignment),
+            flow.values.inst(ValueId::from_tir(outer_replacement)).data,
+        )
+        .finish(&pool)
+        .expect("a pre-branch declaration dominates the rewritten assignment");
+}

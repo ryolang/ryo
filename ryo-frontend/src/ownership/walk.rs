@@ -683,6 +683,18 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn saved_read_used_after(flow: &Flow, home: ryo_core::flow::PlaceId, site: ValueId) -> bool {
+        let replacement_order = flow.order_of(site).unwrap_or(0);
+        flow.steps.iter().any(|read| {
+            read.facts.read == Some(home)
+                && flow.order_of(read.inst).unwrap_or(0) < replacement_order
+                && flow
+                    .uses_of(read.inst)
+                    .iter()
+                    .any(|usage| flow.order_of(usage.user).unwrap_or(0) > replacement_order)
+        })
+    }
+
     /// Fresh owned producer (concat result, call result, literal, …):
     /// enters the lattice as `Valid`; the temp's Flow place is its
     /// owner identity.
@@ -833,30 +845,33 @@ impl<'a> Walk<'a> {
                         "mutate",
                         Some(self.regions.binding_name(view.id)),
                     );
-                    // `tirref` (not `inst_tirref`): an inout param's old
-                    // owner is a `Param`, resolved here to its virtual
-                    // ref — codegen caches that ref's repr at the
-                    // prologue.
-                    sidecar.free_on_reassign[r.index()] = Some(old_owner.value(self.flow));
-                    // Consuming concat: `s = s + suffix` where the lhs
-                    // Var resolves to the dying owner and the rhs is a
-                    // different owner.
-                    let old_valid = matches!(own.states.get(&old_owner), Some(OwnerState::Valid));
-                    if old_valid && !view.value.is_param() {
-                        let value_inst = self.regions.inst(view.value);
-                        if matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
-                            && let TirData::BinOp { lhs, rhs } = value_inst.data
-                            && (lhs.is_param()
-                                || matches!(self.regions.inst(lhs).data, TirData::Var(_)))
-                            && own.underlying_owner(lhs) == old_owner
-                            && own.underlying_owner(rhs) != old_owner
-                        {
-                            sidecar.consumed_concat_lhs[r.index()] = Some(view.value);
+                    if !Self::saved_read_used_after(self.flow, home, r) {
+                        // `tirref` (not `inst_tirref`): an inout param's old
+                        // owner is a `Param`, resolved here to its virtual
+                        // ref — codegen caches that ref's repr at the
+                        // prologue.
+                        sidecar.free_on_reassign[r.index()] = Some(old_owner.value(self.flow));
+                        // Consuming concat: `s = s + suffix` where the lhs
+                        // Var resolves to the dying owner and the rhs is a
+                        // different owner.
+                        let old_valid =
+                            matches!(own.states.get(&old_owner), Some(OwnerState::Valid));
+                        if old_valid && !view.value.is_param() {
+                            let value_inst = self.regions.inst(view.value);
+                            if matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
+                                && let TirData::BinOp { lhs, rhs } = value_inst.data
+                                && (lhs.is_param()
+                                    || matches!(self.regions.inst(lhs).data, TirData::Var(_)))
+                                && own.underlying_owner(lhs) == old_owner
+                                && own.underlying_owner(rhs) != old_owner
+                            {
+                                sidecar.consumed_concat_lhs[r.index()] = Some(view.value);
+                            }
                         }
+                        // W0003 case-B support: reassignment mutates the
+                        // binding's owner — a defensive-copy hazard on it.
+                        own.owner_hazards.push((old_owner, r, HazardKind::Mutate));
                     }
-                    // W0003 case-B support: reassignment mutates the
-                    // binding's owner — a defensive-copy hazard on it.
-                    own.owner_hazards.push((old_owner, r, HazardKind::Mutate));
                 }
             }
             let span = self.regions.span(r);

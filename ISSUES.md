@@ -1048,6 +1048,19 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
+### I-304 — Short-circuit conditional moves lack cleanup schedules
+
+**Severity:** Correctness / Hygiene
+**Area:** ownership
+
+**Files:** ryo-frontend/src/ownership/cleanup.rs; ryo-frontend/src/ownership/walk.rs; ryo-core/src/flow/seats.rs
+
+**Summary:** A natural owning-parameter expression such as return choice and consume(owned) produces no cleanup releases. Debug cleanup validation rejects the retained short-circuit path as a leak before backend emission, so the valid expression cannot compile. This was exposed while probing explicit AfterEdge argument forwarding; the backend edge-plan regression itself passes.
+
+**Resolution:** Schedule path-sensitive cleanup for owners moved only on a BoolAnd/BoolOr RHS path, preserving the retained-path release and transferred-path obligation. Add natural local and owning-parameter short-circuit regressions with complete validation and optimized/unoptimized JIT/AOT execution.
+
+---
+
 ## Cross-References
 
 - Roadmap: [docs/dev/implementation_roadmap.md](docs/dev/implementation_roadmap.md)
@@ -1056,4 +1069,4 @@ Resolved entries are **removed** from this file. Language-visible decisions behi
 
 ---
 
-<!-- issue-id high-water: 303 -->
+<!-- issue-id high-water: 304 -->

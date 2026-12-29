@@ -1085,7 +1085,7 @@ fn owned_local_return_retires_source_home_for_seat_analysis() {
 }
 
 #[test]
-fn read_value_keeps_generation_from_read_step_after_replacement() {
+fn saved_read_after_replacement_preserves_independent_generations() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let str_ty = pool.str_();
@@ -1118,6 +1118,15 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
         span,
     );
     let assign = builder.assign(a, str_ty, replacement, span);
+    let a_read = builder.var(a, str_ty, span);
+    let print_a = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        print,
+        &[a_read],
+        &all_borrow(&[a_read]),
+        void,
+        span,
+    );
     let duplicate_read = builder.var(a, str_ty, span);
     let b_declaration = builder.var_decl(b, false, str_ty, duplicate_read, span);
     let replacement_b_declaration = builder.var_decl(b, false, str_ty, read, span);
@@ -1130,22 +1139,13 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
         void,
         span,
     );
-    let a_read = builder.var(a, str_ty, span);
-    let print_a = builder.call(
-        ryo_core::declaration::DeclId::NONE,
-        print,
-        &[a_read],
-        &all_borrow(&[a_read]),
-        void,
-        span,
-    );
     let tir = builder.finish(&[
         a_declaration,
         read_stmt,
         assign,
+        print_a,
         b_declaration,
         print_b,
-        print_a,
     ]);
     let flow = Flow::build(&tir, &pool);
     let flow = flow
@@ -1157,41 +1157,28 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
                 .data,
         )
         .finish(&pool)
-        .expect("shared read value must publish");
+        .expect("saved read after replacement must publish");
     flow.require_available(&pool)
-        .expect("the read value remains available after replacement");
-    let b_home = flow.resolve(b).expect("b home");
+        .expect("saved read after replacement must remain available");
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "saved read and replacement must coexist: {:?}",
+        sink.into_diags()
+    );
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "saved-read and replacement generations must have complete cleanup: {cleanup:?}"
+        );
+    }
     let a_home = flow.resolve(a).expect("a home");
-    let mut cleanup = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
-    cleanup.free_on_reassign[assign.index()] = Some(ValueId::from_tir(original));
-    cleanup.drops.extend([
-        DropOp {
-            position: DropPosition::AfterStep {
-                inst: ValueId::from_tir(print_b),
-            },
-            target: ValueId::from_tir(original),
-            binding: Some(b_home),
-            span,
-        },
-        DropOp {
-            position: DropPosition::AfterStep {
-                inst: ValueId::from_tir(print_a),
-            },
-            target: ValueId::from_tir(replacement),
-            binding: Some(a_home),
-            span,
-        },
-    ]);
-    cleanup
-        .transfers
-        .push(ryo_core::ownership::StorageTransfer {
-            source: a_home,
-            target: ValueId::from_tir(original),
-            site: ValueId::from_tir(b_declaration),
-        });
-    cleanup.seal();
+    let b_home = flow.resolve(b).expect("b home");
     let analysis =
-        ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("read-history seat analysis");
+        ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("saved-read seat analysis");
     let b_block = flow
         .step_block_of(ValueId::from_tir(b_declaration))
         .expect("b declaration block");
@@ -1205,30 +1192,29 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
         block: b_block,
         ordinal: b_ordinal,
     };
-    let b_generations = analysis
-        .current_generations_at(point, b_home)
-        .expect("b generations");
     let a_generations = analysis
         .current_generations_at(point, a_home)
-        .expect("a generations");
-    assert!(
-        b_generations.contains(&ValueId::from_tir(original))
-            && !b_generations.contains(&ValueId::from_tir(replacement)),
-        "b must retain the generation produced before the read: {b_generations:?}"
-    );
+        .expect("a generations after transfer");
+    let b_generations = analysis
+        .current_generations_at(point, b_home)
+        .expect("b generations after transfer");
     assert!(
         a_generations.contains(&ValueId::from_tir(replacement))
             && !a_generations.contains(&ValueId::from_tir(original)),
-        "a must own only its replacement at this point: {a_generations:?}"
+        "replacement B must remain in a after saved-read A transfers: {a_generations:?}"
+    );
+    assert!(
+        b_generations.contains(&ValueId::from_tir(original))
+            && !b_generations.contains(&ValueId::from_tir(replacement)),
+        "saved-read A must remain in b without replacement B: {b_generations:?}"
     );
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
         .expect("saved-read cleanup plan");
-    for (target, home) in [(original, b_home), (replacement, a_home)] {
+    for (target, home) in [(b_declaration, b_home), (replacement, a_home)] {
         let target = ValueId::from_tir(target);
         let covered = plan.releases.iter().any(|release| {
             let drop = &cleanup.drops[release.drop];
-            drop.target == target
-                && drop.binding == Some(home)
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
                 && analysis
                     .release_generations_at(release.point, home, drop)
                     .is_ok_and(|generations| generations.contains(&target))
@@ -1241,7 +1227,7 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
     }
 }
 
-fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
+fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool, read_replacement: bool) {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let str_ty = pool.str_();
@@ -1292,7 +1278,28 @@ fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
     );
     let assignment = builder.assign(a, str_ty, replacement, span);
     let branch_condition = builder.var(ryo_core::tir::BindingId::from_index(1), bool_ty, span);
-    let if_inst = builder.if_stmt(branch_condition, &[assignment], &[], None, void, span);
+    let replacement_statements = if read_replacement {
+        vec![assignment]
+    } else {
+        let replacement_read = builder.var(a, str_ty, span);
+        let replacement_print = builder.call(
+            ryo_core::declaration::DeclId::NONE,
+            print,
+            &[replacement_read],
+            &all_borrow(&[replacement_read]),
+            void,
+            span,
+        );
+        vec![assignment, replacement_print]
+    };
+    let if_inst = builder.if_stmt(
+        branch_condition,
+        &replacement_statements,
+        &[],
+        None,
+        void,
+        span,
+    );
     let branch = if loop_backedge {
         let loop_condition = builder.var(ryo_core::tir::BindingId::from_index(0), bool_ty, span);
         builder.while_loop(loop_condition, &[if_inst], void, span)
@@ -1332,60 +1339,13 @@ fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
     flow.require_available(&pool)
         .expect("saved read after a joined replacement must remain available");
     let mut sink = DiagSink::new();
-    sink.emit(Diag::error(
-        span,
-        DiagCode::UseAfterMove,
-        "defer initial path validation".to_string(),
-    ));
     let mut sidecar = check_flow(&flow, &pool, &mut sink);
-    let mut cleanup = take_function_sidecar(&mut sidecar, tir.decl);
-    let a_home = flow.resolve(a).expect("a home");
-    let b_home = flow.resolve(b).expect("b home");
-    for drop in &mut cleanup.drops {
-        if (drop.target == ValueId::from_tir(original)
-            || drop.target == ValueId::from_tir(a_declaration))
-            && drop.binding.is_none()
-        {
-            drop.binding = Some(b_home);
-        } else if drop.target == ValueId::from_tir(replacement) && drop.binding.is_none() {
-            drop.binding = Some(a_home);
-        }
-    }
-    cleanup.drops.push(DropOp {
-        position: DropPosition::AfterStep {
-            inst: ValueId::from_tir(print_b),
-        },
-        target: ValueId::from_tir(replacement),
-        binding: Some(a_home),
-        span,
-    });
-    cleanup.seal();
-    #[cfg(debug_assertions)]
-    {
-        let own = super::super::cleanup_validation::take_test_ownership(main)
-            .expect("captured joined ownership");
-        let order: Vec<u32> = (0..flow.values().len() as u32)
-            .map(|index| {
-                if index == 0 {
-                    0
-                } else {
-                    flow.order_of(ValueId::from_raw(index)).unwrap_or(0)
-                }
-            })
-            .collect();
-        let reassign_orders = binding_value_maps(&FlowRegions::new(&flow), &cleanup, &order).0;
-        let summary = super::super::cleanup_validation::validate_cleanup(
-            &FlowRegions::new(&flow),
-            &flow,
-            &pool,
-            &own,
-            &cleanup,
-            &reassign_orders,
-            true,
-        );
-        cleanup.validation = Some(summary);
-    }
-    cleanup.seal();
+    assert!(
+        !sink.has_errors(),
+        "saved read and joined replacement must coexist: {:?}",
+        sink.into_diags()
+    );
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
     if cfg!(debug_assertions) {
         assert_eq!(
             cleanup.validation_outcome(),
@@ -1393,6 +1353,8 @@ fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
             "joined generations must have independent complete cleanup: {cleanup:?}"
         );
     }
+    let a_home = flow.resolve(a).expect("a home");
+    let b_home = flow.resolve(b).expect("b home");
     let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup)
         .expect("joined saved-read seat analysis");
     let b_block = flow
@@ -1426,11 +1388,11 @@ fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
     );
     let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
         .expect("joined saved-read cleanup plan");
-    for (target, home) in [(original, b_home), (replacement, a_home)] {
+    for (target, home) in [(b_declaration, b_home), (replacement, a_home)] {
         let target = ValueId::from_tir(target);
         let covered = plan.releases.iter().any(|release| {
             let drop = &cleanup.drops[release.drop];
-            drop.binding == Some(home)
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(home)
                 && analysis
                     .release_generations_at(release.point, home, drop)
                     .is_ok_and(|generations| generations.contains(&target))
@@ -1445,12 +1407,75 @@ fn assert_saved_read_preserves_joined_replacement(loop_backedge: bool) {
 
 #[test]
 fn joined_saved_read_preserves_replacement_generation() {
-    assert_saved_read_preserves_joined_replacement(false);
+    assert_saved_read_preserves_joined_replacement(false, true);
 }
 
 #[test]
 fn loop_backedge_saved_read_preserves_replacement_generation() {
-    assert_saved_read_preserves_joined_replacement(true);
+    assert_saved_read_preserves_joined_replacement(true, true);
+}
+
+#[test]
+fn joined_saved_read_with_replacement_read_preserves_replacement_generation() {
+    assert_saved_read_preserves_joined_replacement(false, false);
+}
+
+#[test]
+fn loop_backedge_saved_read_with_replacement_read_preserves_replacement_generation() {
+    assert_saved_read_preserves_joined_replacement(true, false);
+}
+
+#[test]
+fn continue_after_conditional_match_keeps_payload_release_in_its_arm() {
+    let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tif i == 1:\n\t\t\tpacket = Packet.Text(int_to_str(i) + \" heap payload that needs cleanup\")\n\t\t\tmatch packet:\n\t\t\t\tText(payload):\n\t\t\t\t\tprint(\"text\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"empty\")\n\t\tcontinue\n\tprint(\"done\")\n";
+    let (diags, sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "conditional by-move match must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let cleanup = sidecar.function(tir.decl).expect("loop cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the path without the enum must not release its tokens: {cleanup:?}"
+        );
+    }
+    let flow = &flows[0];
+    let regions = FlowRegions::new(flow);
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("conditional match");
+    let tokens = tir.match_by_move_owner_refs(match_inst, pool);
+    assert_eq!(tokens.len(), 1, "one by-move payload token");
+    for token in tokens {
+        let releases: Vec<_> = cleanup
+            .drops
+            .iter()
+            .filter(|drop| drop.target == token)
+            .collect();
+        assert_eq!(
+            releases.len(),
+            1,
+            "the conditional token must have exactly one arm-local release: {:?}",
+            cleanup.drops
+        );
+        let anchor = releases[0]
+            .position
+            .anchor_inst()
+            .expect("arm-local payload release anchor");
+        assert!(
+            regions
+                .match_arm_values(match_inst.into(), 0)
+                .contains(&anchor),
+            "the other if path must not release the conditional token: {releases:?}"
+        );
+    }
 }
 
 #[test]
@@ -1515,6 +1540,49 @@ fn shared_producer_uses_arm_local_destination_storage() {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn nested_local_move_reseat_records_destination_owner() {
+    let src = "fn choose(move p: str, outer: bool, inner: bool):\n\ta = p\n\tmut s = \"old heap payload that needs cleanup\" + \"!\"\n\tif outer:\n\t\tif inner:\n\t\t\ts = a\n\t\telse:\n\t\t\ts = \"other heap payload that needs cleanup\" + \"?\"\n\telse:\n\t\tprint(\"unchanged\")\n";
+    let (diags, _sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "nested destination reseat must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let declaration = |name| {
+        let name = pool.find_str(name).expect("binding name");
+        (1..tir.instructions.len() as u32)
+            .map(TirRef::from_raw)
+            .find(|&r| {
+                tir.inst(r).tag == TirTag::VarDecl
+                    && tir.binding_name(tir.var_decl_view(r).id) == name
+            })
+            .expect("binding declaration")
+    };
+    let a_home = flow.local_of_decl(declaration("a")).expect("a home");
+    let s_home = flow.local_of_decl(declaration("s")).expect("s home");
+    let own = super::super::cleanup_validation::take_test_ownership(tir.name)
+        .expect("captured nested reseat ownership");
+    let reseat = own
+        .reseat_drops
+        .iter()
+        .find(|reseat| reseat.home == s_home)
+        .expect("destination reseat record");
+    assert!(
+        reseat.reseat_owners.contains(&Owner(s_home)),
+        "reseat_owners must contain the destination owner selected by rebind_to_init: {reseat:?}"
+    );
+    assert!(
+        !reseat.reseat_owners.contains(&Owner(a_home)),
+        "the source home must not replace the destination owner: {reseat:?}"
+    );
+}
+
 #[test]
 fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
     let src = "fn nested(move p: str, outer: bool, inner: bool):\n\tmut x = \"x\"\n\tif outer:\n\t\tif inner:\n\t\t\tx = p\n\t\tprint(\"inner join\")\n\tprint(\"outer join\")\n";
@@ -1554,5 +1622,67 @@ fn nested_parameter_move_conflict_returns_error_instead_of_panicking() {
     assert!(
         error.contains("noncanonical cleanup choices"),
         "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn aggregate_field_arm_retires_root_generation_at_join() {
+    let src = "struct Person:\n\tname: str\n\nfn choose(move person: Person, choice: bool) -> str:\n\treturn match choice:\n\t\ttrue: person.name\n\t\tfalse: \"fallback\"\n\nfn main():\n\tprint(choose(Person{name=\"heap payload that needs cleanup\" + \"!\"}, true))\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "an aggregate field arm must move its root cleanly: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let cleanup = sidecar.function(tir.decl).expect("aggregate arm cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the root and result must have independent cleanup: {cleanup:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("aggregate field arm cleanup plan");
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("aggregate result match");
+    let join = flow
+        .forward_order()
+        .find_map(|block| match flow.term(block) {
+            ryo_core::flow::Terminator::Switch {
+                match_inst: inst,
+                join: Some(join),
+                ..
+            } if *inst == ValueId::from_tir(match_inst) => Some(*join),
+            _ => None,
+        })
+        .expect("match join");
+    let param_home = flow
+        .places
+        .iter()
+        .position(|place| matches!(place, ryo_core::flow::Place::Param { index: 0, .. }))
+        .map(|index| ryo_core::flow::PlaceId(index as u32))
+        .expect("root parameter home");
+    let root_releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| {
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(param_home)
+        })
+        .collect();
+    assert_eq!(
+        root_releases.len(),
+        1,
+        "the non-consuming arm must retain one root release; the consuming arm transfers it: {root_releases:?}"
+    );
+    assert_ne!(
+        root_releases[0].point.block, join,
+        "the root release must belong to the non-consuming arm, not the joined result"
     );
 }

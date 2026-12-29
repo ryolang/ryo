@@ -405,6 +405,11 @@ impl Ownership {
     /// to the shared `UNTRACKED` owner — `NotTracked` in the lattice,
     /// exactly the old `Owner::Inst` fallback's behavior.
     pub(crate) fn underlying_owner(&self, r: ValueId) -> Owner {
+        if !r.is_param()
+            && let Some(owner) = Self::dense_get(&self.owner_at_read, r)
+        {
+            return owner;
+        }
         if let Some(index) = r.as_param_index() {
             let place = self.param_places[index as usize];
             return self
@@ -448,6 +453,20 @@ pub(crate) fn flow_owner_place(flow: &Flow, r: impl Into<ValueId>) -> Option<Pla
     // View before read: a `ToView` step's read names its BASE, but the
     // step's value IS the new view.
     f.write.map(|w| w.place).or(f.view).or(f.read)
+}
+
+pub(crate) fn saved_read_replaced(flow: &Flow, value: ValueId) -> bool {
+    let Some(home) = flow.step_of(value).and_then(|step| step.facts.read) else {
+        return false;
+    };
+    let read_order = flow.order_of(value).unwrap_or(0);
+    flow.steps.iter().any(|step| {
+        step.facts.write.is_some_and(|write| {
+            write.place == home
+                && write.kind == ryo_core::flow::WriteKind::Replace
+                && flow.order_of(step.inst).unwrap_or(0) > read_order
+        })
+    })
 }
 
 /// The original parameter place read by a direct operand or parameter-backed expression.

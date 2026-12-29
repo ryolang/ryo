@@ -409,7 +409,11 @@ fn build_transfers(
         let transfer = &mut transfers[block.0 as usize];
         for step in flow.block_steps(block) {
             let r = step.inst;
-            if let Some(home) = step.facts.read {
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
                 kill_home(home, by_home, transfer);
                 if let Some(loop_inst) = condition_loops[block.0 as usize] {
                     for id in &by_home[home.0 as usize] {
@@ -658,7 +662,11 @@ fn stores_with_later_reads(
         #[cfg(test)]
         READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
-            if let Some(home) = step.facts.read {
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
                 let order = flow.order_of(step.inst).unwrap_or(0);
                 let last = &mut last_read_orders[home.0 as usize];
                 *last = (*last).max(order);

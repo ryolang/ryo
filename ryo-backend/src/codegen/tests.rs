@@ -319,6 +319,53 @@ fn backend_rejects_reversed_subtraction_from_a_transformed_flow() {
 }
 
 #[test]
+fn backend_rejects_direct_parameter_concat_from_a_transformed_flow() {
+    let (tirs, flows, context, sidecar) = analyze(
+        "fn append(move p: str):\n\tmut value = \"heap\"\n\tvalue = value + \" suffix\"\n\tprint(value)\n\tprint(p)\n\nfn main():\n\tappend(\"heap payload\" + \"!\")\n",
+    );
+    let assignment = (1..tirs[0].instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tirs[0].inst(r).tag == ryo_core::tir::TirTag::Assign)
+        .expect("concat assignment");
+    let concat = tirs[0].assign_view(assignment).value;
+    assert_eq!(tirs[0].inst(concat).tag, ryo_core::tir::TirTag::StrConcat);
+    let ryo_core::tir::TirData::BinOp { rhs, .. } = tirs[0].inst(concat).data else {
+        unreachable!("concat carries binary operands");
+    };
+    assert!(
+        sidecar
+            .function(tirs[0].decl)
+            .expect("append cleanup")
+            .consumed_concat_lhs
+            .iter()
+            .any(Option::is_some),
+        "the source-level local-Var path must remain consuming"
+    );
+    let transformed = flows[0]
+        .transform()
+        .replace_value(
+            ryo_core::flow::ValueId::from_tir(concat),
+            ryo_core::tir::TirData::BinOp {
+                lhs: ryo_core::flow::ValueId::param(0),
+                rhs: ryo_core::flow::ValueId::from_tir(rhs),
+            },
+        )
+        .finish(context.pool())
+        .expect("direct parameter concat remains availability-valid");
+
+    let mut transformed_flows = flows.clone();
+    transformed_flows[0] = transformed;
+    let error =
+        super::input::require_backend_input(&tirs, &transformed_flows, &sidecar, context.pool())
+            .err()
+            .expect("transformed direct parameter execution must be rejected before lowering");
+    assert!(
+        error.contains("Flow execution changed after publication; rebuild its source body"),
+        "{error}"
+    );
+}
+
+#[test]
 fn backend_rejects_missing_cleanup_artifact_at_raw_input() {
     let (tirs, flows, context, _sidecar) = analyze("fn main():\n\tprint(1)\n");
     let sidecar = ryo_core::ownership::OwnershipSidecar::default();
@@ -825,6 +872,11 @@ fn split_releases_preserve_promotion_and_inline_indices() {
         (0..plan.releases.len() + cleanup.promotion_frees.len()).collect::<Vec<_>>(),
         "regular and promotion entries must each occupy one combined-index bucket"
     );
+    assert!(
+        cleanup.consumed_concat_lhs.iter().all(Option::is_none),
+        "the initialization-only concat must not record allocation reuse: {:?}",
+        cleanup.consumed_concat_lhs
+    );
 
     for optimized in [true, false] {
         let mut jit = Codegen::new_jit_with_optimizations(optimized).expect("JIT");
@@ -1319,6 +1371,58 @@ fn after_edge_cleanup_emits_on_the_retaining_short_circuit_edge() {
             .compile(&tirs, &flows, pool, &sidecar, false)
             .expect("edge-block emission");
         assert_eq!(jit.execute(main, &[]).expect("edge-block execution"), 0);
+    }
+}
+
+#[test]
+fn after_edge_parameter_cleanup_forwards_only_the_explicit_bool() {
+    let src = "fn run(choice: bool, move owned: str) -> bool:\n\treturn choice and choice\n\nfn main():\n\tassert(run(false, \"heap payload that needs cleanup\" + \"!\") == false, \"short circuit\")\n";
+    let (tirs, flows, context, mut sidecar) = analyze(src);
+    let pool = context.pool();
+    let run = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let tir = &tirs[run];
+    let flow = &flows[run];
+    let condition = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::BoolAnd)
+        .expect("short-circuit condition");
+    let join = flow.step_block_of(condition).expect("short-circuit join");
+    let from = flow
+        .predecessors(join)
+        .iter()
+        .copied()
+        .find(|&block| flow.successors(block).len() > 1)
+        .expect("branching short-circuit predecessor");
+    let home = flow
+        .resolve(BindingId::from_index(1))
+        .expect("owning parameter home");
+    let cleanup = sidecar.function_mut(tir.decl).expect("run cleanup");
+    cleanup.drops.clear();
+    cleanup.drops.push(ryo_core::flow::DropOp {
+        position: ryo_core::flow::DropPosition::AfterEdge { from, to: join },
+        target: ryo_core::flow::ValueId::param(1),
+        binding: Some(home),
+        span: ryo_core::span::Span::EMPTY,
+    });
+    cleanup.seal();
+    let cleanup = sidecar.function(tir.decl).expect("run cleanup");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("explicit edge cleanup plan");
+    assert_eq!(plan.releases.len(), 1, "{:?}", plan.releases);
+    assert_eq!(
+        plan.releases[0].position,
+        ryo_core::flow::DropPosition::AfterEdge { from, to: join }
+    );
+
+    for optimized in [true, false] {
+        let mut jit = Codegen::new_jit_with_optimizations(optimized).expect("JIT");
+        let (main, _) = jit
+            .compile(&tirs, &flows, pool, &sidecar, false)
+            .expect("edge cleanup must preserve the explicit Boolean argument count");
+        assert_eq!(jit.execute(main, &[]).expect("execution"), 0);
     }
 }
 
