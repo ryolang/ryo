@@ -342,7 +342,7 @@ impl CleanupPlan {
 
 - [ ] **Step 1: Add the source-valid double-free and shared-destination regressions**
 
-Add this Ryo fixture and assert identical output on both arms, plus successful debug cleanup validation:
+Add this Ryo fixture and assert that `finish(false)` prints nothing while `finish(true)` prints the replacement string twice, plus successful debug cleanup validation:
 
 ```ryo
 fn finish(replace: bool):
@@ -500,7 +500,7 @@ CARGO_INCREMENTAL=0 cargo test --workspace
 ./scripts/run_linux_tests.sh
 ```
 
-Expected: all pass. Both source fixture arms print identical replacement strings. Shared producers use arm-local destinations. No leak, double free, or validation abort remains.
+Expected: all pass. `finish(false)` prints nothing, and `finish(true)` prints the replacement string twice, so the combined program prints two replacement lines in both JIT and AOT. Shared producers use arm-local destinations. No leak, double free, or validation abort remains.
 
 - [ ] **Step 6: Commit**
 

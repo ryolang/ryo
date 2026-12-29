@@ -376,13 +376,15 @@ fn collect_arm_reseats(
                 continue;
             }
             let value = regions.assign_view(step.inst).value;
-            if !needs_tracking(regions.ty(value), pool)
-                || (!value.is_param()
-                    && regions.inst(value).tag == TirTag::Var
+            let self_alias = if value.is_param() {
+                parameter_owner_place(flow, value) == Some(write.place)
+            } else {
+                regions.inst(value).tag == TirTag::Var
                     && flow
                         .step_of(value)
-                        .is_some_and(|rhs| rhs.facts.read == Some(write.place)))
-            {
+                        .is_some_and(|rhs| rhs.facts.read == Some(write.place))
+            };
+            if !needs_tracking(regions.ty(value), pool) || self_alias {
                 continue;
             }
             let place = if parameter_owner_place(flow, value).is_some() {

@@ -1296,6 +1296,75 @@ fn direct_parameter_declaration_conditional_reseat_storage() {
 }
 
 #[test]
+fn conditional_direct_parameter_self_assignment_has_one_cleanup() {
+    let mut pool = InternPool::new();
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let main = pool.intern_str("main");
+    let params = vec![
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("s"),
+            str_ty,
+            ParamMode::Move,
+            Span::EMPTY,
+        ),
+        TirParam::new(
+            BindingId::from_index(1),
+            pool.intern_str("c"),
+            bool_ty,
+            ParamMode::Borrow,
+            Span::EMPTY,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, pool.void(), Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let assignment = builder.assign(BindingId::from_index(0), str_ty, read, Span::EMPTY);
+    let replacement = builder.assign(
+        BindingId::from_index(0),
+        str_ty,
+        TirRef::param(0),
+        Span::EMPTY,
+    );
+    let condition = builder.var(BindingId::from_index(1), bool_ty, Span::EMPTY);
+    let if_inst = builder.if_stmt(
+        condition,
+        &[assignment],
+        &[],
+        None,
+        pool.void(),
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[if_inst]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, assignment, replacement);
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(!sink.has_errors(), "{:?}", sink.into_diags());
+    let sidecar = take_function_sidecar(&mut sidecar, tir.decl);
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            sidecar.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "both conditional paths must have exactly one parameter release: {sidecar:?}"
+        );
+    }
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sidecar, &pool)
+        .expect("conditional self-assignment cleanup");
+    let releases: Vec<_> = plan
+        .releases
+        .iter()
+        .filter(|release| sidecar.drops[release.drop].target == ValueId::param(0))
+        .collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "self-assignment is a no-op on both paths and needs only the ordinary parameter release: {releases:?} / {:?}",
+        sidecar.drops
+    );
+}
+
+#[test]
 fn direct_error_union_match_scrutinee_is_rejected() {
     let mut pool = InternPool::new();
     let str_ty = pool.str_();

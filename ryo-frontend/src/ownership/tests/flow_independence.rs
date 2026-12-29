@@ -1185,7 +1185,7 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
     cleanup
         .transfers
         .push(ryo_core::ownership::StorageTransfer {
-            source: flow.temp_of(original).expect("original producer place"),
+            source: a_home,
             target: ValueId::from_tir(original),
             site: ValueId::from_tir(b_declaration),
         });
@@ -1217,9 +1217,28 @@ fn read_value_keeps_generation_from_read_step_after_replacement() {
         "b must retain the generation produced before the read: {b_generations:?}"
     );
     assert!(
-        a_generations.contains(&ValueId::from_tir(replacement)),
+        a_generations.contains(&ValueId::from_tir(replacement))
+            && !a_generations.contains(&ValueId::from_tir(original)),
         "a must own only its replacement at this point: {a_generations:?}"
     );
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("saved-read cleanup plan");
+    for (target, home) in [(original, b_home), (replacement, a_home)] {
+        let target = ValueId::from_tir(target);
+        let covered = plan.releases.iter().any(|release| {
+            let drop = &cleanup.drops[release.drop];
+            drop.target == target
+                && drop.binding == Some(home)
+                && analysis
+                    .release_generations_at(release.point, home, drop)
+                    .is_ok_and(|generations| generations.contains(&target))
+        });
+        assert!(
+            covered,
+            "{target:?} must retain its independent cleanup obligation: {:?}",
+            plan.releases
+        );
+    }
 }
 
 #[test]

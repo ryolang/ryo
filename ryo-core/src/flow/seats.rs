@@ -220,6 +220,8 @@ struct Relevance {
     steps: BTreeSet<ValueId>,
 }
 
+type TransferSites = BTreeMap<ValueId, Vec<StorageTransfer>>;
+
 pub struct SeatAnalysis {
     states: Vec<BlockStates>,
     known_targets: BTreeSet<ValueId>,
@@ -231,6 +233,13 @@ pub struct SeatAnalysis {
 impl SeatAnalysis {
     pub fn analyze(flow: &Flow, cleanup: &FunctionSidecar) -> Result<Self, String> {
         let relevance = relevance(flow, cleanup);
+        let mut transfer_sites = TransferSites::new();
+        for &transfer in &cleanup.transfers {
+            transfer_sites
+                .entry(transfer.site)
+                .or_default()
+                .push(transfer);
+        }
         let initial = initial_state(flow, &relevance);
         let mut entries: Vec<Option<SeatState>> = vec![None; flow.blocks.len()];
         entries[flow.entry.0 as usize] = Some(initial.clone());
@@ -264,10 +273,17 @@ impl SeatAnalysis {
                 .clone()
                 .expect("scheduled block has an entry state");
             let (block_states, final_state) =
-                simulate_block(flow, cleanup, &relevance, block, entry)?;
+                simulate_block(flow, cleanup, &relevance, &transfer_sites, block, entry)?;
             states[block.0 as usize] = block_states;
             for &successor in flow.successors(block) {
-                let edge = edge_state(flow, cleanup, &relevance, block, successor, &final_state)?;
+                let edge = edge_state(
+                    flow,
+                    &relevance,
+                    &transfer_sites,
+                    block,
+                    successor,
+                    &final_state,
+                )?;
                 let slot = &mut entries[successor.0 as usize];
                 let (next, changed) = match slot.take() {
                     Some(previous) => {
@@ -623,6 +639,7 @@ fn simulate_block(
     flow: &Flow,
     cleanup: &FunctionSidecar,
     relevance: &Relevance,
+    transfer_sites: &TransferSites,
     block: BlockId,
     state: SeatState,
 ) -> Result<(BlockStates, SeatState), String> {
@@ -630,10 +647,17 @@ fn simulate_block(
     let mut state = TrackedState::new(state);
     let mut states = BlockStates::new(&state, steps.len() + 1);
     for (index, step) in steps.iter().enumerate() {
-        process_step(flow, cleanup, relevance, &mut state, step.inst)?;
+        process_step(
+            flow,
+            cleanup,
+            relevance,
+            transfer_sites,
+            &mut state,
+            step.inst,
+        )?;
         state.record(&mut states, index as u32 + 1);
     }
-    process_terminator(flow, cleanup, block, &mut state)?;
+    process_terminator(flow, transfer_sites, block, &mut state)?;
     state.record(&mut states, steps.len() as u32);
     Ok((states, state.into_inner()))
 }
@@ -642,6 +666,7 @@ fn process_step(
     flow: &Flow,
     cleanup: &FunctionSidecar,
     relevance: &Relevance,
+    transfer_sites: &TransferSites,
     state: &mut TrackedState,
     inst: ValueId,
 ) -> Result<(), String> {
@@ -668,6 +693,7 @@ fn process_step(
         }
     }
     let mut destination = None;
+    let mut transferred_read = None;
     if let Some(write) = flow.step_of(inst).and_then(|step| step.facts.write)
         && matches!(write.kind, WriteKind::Init | WriteKind::Replace)
         && !matches!(flow.place(write.place), Place::View { .. })
@@ -683,6 +709,12 @@ fn process_step(
                 ));
             }
         };
+        if flow
+            .step_of(value)
+            .is_some_and(|step| step.facts.read.is_some())
+        {
+            transferred_read = Some(value);
+        }
         let parameter_sourced = value.is_param()
             || flow.step_of(value).is_some_and(|step| {
                 step.facts
@@ -734,13 +766,13 @@ fn process_step(
         }
     }
     if tag != TirTag::Match {
-        for transfer in transfers_at(cleanup, inst) {
+        for transfer in transfers_at(transfer_sites, inst) {
             let preserve = if matches!(tag, TirTag::VarDecl | TirTag::Assign) {
                 destination
             } else {
                 None
             };
-            retire_transfer(state, transfer, preserve);
+            retire_transfer(flow, state, transfer, preserve, transferred_read);
         }
     }
     Ok(())
@@ -748,7 +780,7 @@ fn process_step(
 
 fn process_terminator(
     flow: &Flow,
-    cleanup: &FunctionSidecar,
+    transfer_sites: &TransferSites,
     block: BlockId,
     state: &mut TrackedState,
 ) -> Result<(), String> {
@@ -759,8 +791,8 @@ fn process_terminator(
         _ => None,
     };
     if let Some(site) = payload {
-        for transfer in transfers_at(cleanup, site) {
-            retire_transfer(state, transfer, None);
+        for transfer in transfers_at(transfer_sites, site) {
+            retire_transfer(flow, state, transfer, None, None);
         }
     }
     Ok(())
@@ -768,8 +800,8 @@ fn process_terminator(
 
 fn edge_state(
     flow: &Flow,
-    cleanup: &FunctionSidecar,
     relevance: &Relevance,
+    transfer_sites: &TransferSites,
     predecessor: BlockId,
     successor: BlockId,
     final_state: &SeatState,
@@ -864,9 +896,9 @@ fn edge_state(
                 seat_home(&mut state, *generation, result_place);
             }
         }
-        for transfer in transfers_at(cleanup, join.result) {
+        for transfer in transfers_at(transfer_sites, join.result) {
             if generations.contains(&transfer.target) {
-                retire_transfer(&mut state, transfer, Some(result_place));
+                retire_transfer(flow, &mut state, transfer, Some(result_place), None);
             }
         }
     }
@@ -874,14 +906,10 @@ fn edge_state(
 }
 
 fn transfers_at(
-    cleanup: &FunctionSidecar,
+    transfer_sites: &TransferSites,
     site: ValueId,
 ) -> impl Iterator<Item = StorageTransfer> + '_ {
-    cleanup
-        .transfers
-        .iter()
-        .copied()
-        .filter(move |transfer| transfer.site == site)
+    transfer_sites.get(&site).into_iter().flatten().copied()
 }
 
 fn initializer_is_view(flow: &Flow, inst: ValueId, tag: TirTag) -> bool {
@@ -954,12 +982,25 @@ fn retire_home(
     }
 }
 
-fn retire_transfer(state: &mut TrackedState, transfer: StorageTransfer, preserve: Option<PlaceId>) {
-    let mut generations = state
-        .current
-        .get(&transfer.source)
-        .cloned()
-        .unwrap_or_default();
+fn retire_transfer(
+    flow: &Flow,
+    state: &mut TrackedState,
+    transfer: StorageTransfer,
+    preserve: Option<PlaceId>,
+    transferred_read: Option<ValueId>,
+) {
+    // A saved read keeps the generations recorded at its own step. Its
+    // source home may have been replaced since then; that newer generation
+    // remains live and keeps its separate cleanup obligation.
+    let mut generations = transferred_read
+        .map(|value| value_generations(flow, state, value))
+        .unwrap_or_else(|| {
+            state
+                .current
+                .get(&transfer.source)
+                .cloned()
+                .unwrap_or_default()
+        });
     for values in state.current.values() {
         if values.contains(&transfer.target) {
             generations.extend(values.iter().copied());
@@ -968,6 +1009,11 @@ fn retire_transfer(state: &mut TrackedState, transfer: StorageTransfer, preserve
     if state.seats.contains_key(&transfer.target) {
         generations.insert(transfer.target);
     }
+    let preserve_replaced_source = transferred_read.is_some()
+        && state
+            .current
+            .get(&transfer.source)
+            .is_some_and(|values| values.is_disjoint(&generations));
     for generation in generations {
         let seats = state.seats_entry(generation).or_default();
         seats.remove(&Seat::Value(generation));
@@ -993,7 +1039,7 @@ fn retire_transfer(state: &mut TrackedState, transfer: StorageTransfer, preserve
         state.current_remove(&source);
         state.uninitialized_insert(source);
     }
-    if Some(transfer.source) != preserve {
+    if Some(transfer.source) != preserve && !preserve_replaced_source {
         state.current_remove(&transfer.source);
         state.uninitialized_insert(transfer.source);
     }
@@ -1061,4 +1107,73 @@ fn merge(mut left: SeatState, right: SeatState) -> SeatState {
     left.current.retain(|_, values| !values.is_empty());
     left.seats.retain(|_, seats| !seats.is_empty());
     left
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_sites_preserve_record_order() {
+        let site = ValueId::from_raw(1);
+        let other = ValueId::from_raw(2);
+        let transfer = |site, target| StorageTransfer {
+            source: PlaceId(0),
+            target: ValueId::from_raw(target),
+            site,
+        };
+        let records = [transfer(site, 10), transfer(other, 11), transfer(site, 12)];
+        let mut sites = TransferSites::new();
+        for &record in &records {
+            sites.entry(record.site).or_default().push(record);
+        }
+        let selected: Vec<_> = transfers_at(&sites, site).collect();
+        assert_eq!(selected, [records[0], records[2]]);
+        assert!(transfers_at(&sites, ValueId::from_raw(3)).next().is_none());
+    }
+
+    #[test]
+    fn transfer_site_lookup_scaling_is_not_quadratic() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        fn median_lookup_time(count: usize) -> std::time::Duration {
+            let mut sites = TransferSites::new();
+            for index in 1..=count {
+                let site = ValueId::from_raw(index as u32);
+                sites.entry(site).or_default().push(StorageTransfer {
+                    source: PlaceId(0),
+                    target: site,
+                    site,
+                });
+            }
+            let keys: Vec<_> = sites.keys().copied().collect();
+            for &site in &keys {
+                std::hint::black_box(transfers_at(&sites, site).count());
+            }
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                for &site in &keys {
+                    std::hint::black_box(transfers_at(&sites, site).count());
+                }
+                samples.push(started.elapsed());
+            }
+            samples.sort_unstable();
+            samples[2]
+        }
+
+        let small = median_lookup_time(500);
+        let large = median_lookup_time(8_000);
+        println!(
+            "transfer lookups: N=500 {:?}; N=8000 {:?}; ratio {:.2}",
+            small,
+            large,
+            large.as_secs_f64() / small.as_secs_f64()
+        );
+        assert!(
+            large.as_secs_f64() <= small.as_secs_f64() * 24.0,
+            "16x transfer sites took {small:.3?} -> {large:.3?}; lookup remains quadratic"
+        );
+    }
 }

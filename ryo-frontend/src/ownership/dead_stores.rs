@@ -447,11 +447,14 @@ fn build_transfers(
             };
             kill_home(home, by_home, transfer);
             let inout = matches!(flow.place(home), Place::Param { index, .. } if regions.params()[*index as usize].mode == ParamMode::Inout);
-            let self_assignment = regions.inst(r).tag == TirTag::Assign
-                && needs_tracking(regions.ty(regions.assign_view(r).value), pool)
-                && flow
-                    .step_of(regions.assign_view(r).value)
-                    .is_some_and(|value_step| value_step.facts.read == Some(home));
+            let self_assignment = regions.inst(r).tag == TirTag::Assign && {
+                let value = regions.assign_view(r).value;
+                needs_tracking(regions.ty(value), pool)
+                    && (flow
+                        .step_of(value)
+                        .is_some_and(|value_step| value_step.facts.read == Some(home))
+                        || parameter_owner_place(flow, value) == Some(home))
+            };
             if !inout && !self_assignment {
                 let id =
                     generation_at(generations, r, home).expect("collected assignment generation");
