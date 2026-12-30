@@ -54,7 +54,7 @@ fn disjoint_aggregate_parameter_matches_keep_their_own_transfer_arms() {
             .map(TirRef::from_raw)
             .filter(|&r| tir.inst(r).tag == TirTag::Match)
         {
-            let mut values = std::collections::HashSet::new();
+            let mut values = hashbrown::HashSet::new();
             regions.collect(match_inst.into(), &mut values);
             let field = values
                 .into_iter()

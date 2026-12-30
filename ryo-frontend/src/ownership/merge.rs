@@ -1,8 +1,8 @@
 //! Branch-state merging — split from `mod.rs`; see module docs there.
 
 use super::{Owner, OwnerState, Ownership};
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::{PlaceId, ValueId};
-use std::collections::{HashMap, HashSet};
 
 /// The five non-monotone `Ownership` fields, extracted as a unit for
 /// per-arm / per-loop-pass snapshot and restore. Everything else in

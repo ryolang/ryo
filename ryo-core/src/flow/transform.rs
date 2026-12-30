@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 use super::{BlockId, BranchArms, Flow, Terminator, ValueId};
 use crate::tir::TirData;

@@ -5,12 +5,12 @@ use super::super::{
     owner_sort_key,
 };
 use super::owner_binding_decl;
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::{DropOp, DropPosition, Flow, ValueId};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 
 pub(crate) struct LoopExitCtx<'a> {
     inside_loop: HashSet<ValueId>,

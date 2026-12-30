@@ -1401,10 +1401,10 @@ fn outer_arm_producer_releases_at_inner_match_join() {
 
 #[test]
 fn match_exit_dedup_preserves_preceding_block_positioned_drops() {
+    use hashbrown::HashMap;
     use ryo_core::flow::{DropOp, DropPosition};
     use ryo_core::span::Span;
     use ryo_core::tir::{Discriminant, TirBuilder, TypedMatchArm, TypedMatchBody};
-    use std::collections::HashMap;
 
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
@@ -1511,10 +1511,10 @@ fn match_exit_dedup_preserves_preceding_block_positioned_drops() {
 
 #[test]
 fn sibling_arm_release_does_not_suppress_break_cleanup() {
+    use hashbrown::HashMap;
     use ryo_core::flow::{DropOp, DropPosition};
     use ryo_core::span::Span;
     use ryo_core::tir::TirBuilder;
-    use std::collections::HashMap;
 
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");

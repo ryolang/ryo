@@ -67,12 +67,13 @@ pub(crate) use walk::*;
 #[cfg(test)]
 pub(crate) use walk::{BORROW_OPERAND_VISITS, SAVED_READ_SCANNED_STEPS};
 
+use hashbrown::{HashMap, HashSet};
 pub use ryo_core::ownership::{FunctionSidecar, OwnershipSidecar, PromoFree};
 #[cfg(test)]
 use ryo_core::tir::TirRef;
 use ryo_core::tir::{ParamMode, Span, Tir, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeId};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 // ---------- Classification ----------
 
@@ -816,7 +817,7 @@ fn try_check_flows_with_optimizations(
     loop_height_cap_override: Option<LoopHeightCapOverride>,
 ) -> Result<OwnershipSidecar, OwnershipError> {
     for flow in flows {
-        flow.require_analysis(pool)?;
+        // Includes the layout and current-content checks of `require_analysis`.
         flow.require_available(pool)?;
     }
     #[cfg(all(test, debug_assertions))]

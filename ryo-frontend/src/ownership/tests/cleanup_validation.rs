@@ -591,7 +591,7 @@ pub(in crate::ownership) fn reassign_orders_for(
     tir: &ryo_core::tir::Tir,
     flow: &Flow,
     sc: &FunctionSidecar,
-) -> std::collections::HashMap<ValueId, Vec<ValueId>> {
+) -> hashbrown::HashMap<ValueId, Vec<ValueId>> {
     let order: Vec<u32> = (0..tir.instructions.len() as u32)
         .map(|i| {
             if i == 0 {

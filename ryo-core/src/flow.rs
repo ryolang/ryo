@@ -40,7 +40,7 @@
 //!    pre-terminator); conditionality is block membership, so arm-gated
 //!    frees are drops *inside* arm blocks, not metadata-checked anchors.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::ops::Range;
 
 use crate::extra::ExtraRange;
@@ -637,10 +637,11 @@ impl Flow {
         if self.source_body != tir.identity() || self.source_stamp != tir.representation_stamp() {
             return Err("Flow belongs to a different typed body version".into());
         }
-        if self.source_execution_stamp != self.representation_stamp() {
+        let stamp = self.representation_stamp();
+        if self.source_execution_stamp != stamp {
             return Err("Flow execution changed after publication; rebuild its source body".into());
         }
-        self.require_current_values()
+        self.require_current_values_at(stamp)
     }
 
     pub fn require_analysis(&self, pool: &InternPool) -> Result<(), String> {
@@ -649,8 +650,14 @@ impl Flow {
     }
 
     fn require_current_values(&self) -> Result<(), String> {
+        self.require_current_values_at(self.representation_stamp())
+    }
+
+    /// `stamp` must be `self.representation_stamp()`, computed by the caller
+    /// when it also needs the stamp for another check.
+    fn require_current_values_at(&self, stamp: u64) -> Result<(), String> {
         self.values.require_source(self.source_stamp)?;
-        if self.content_stamp != self.representation_stamp() {
+        if self.content_stamp != stamp {
             return Err("Flow changed after publication; rebuild its analysis and cleanup".into());
         }
         Ok(())

@@ -17,6 +17,7 @@ use super::{
     binding_state_writes, branch_states_differ, collect_region, flow_owner_place, merge_loop_plain,
     merge_non_monotone, remove_loop_deferred_views,
 };
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::DiagSink;
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
@@ -25,7 +26,6 @@ use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{BindingId, TirTag};
 use ryo_core::types::{InternPool, StringId};
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 
 mod jumps;
 pub(crate) use jumps::*;

@@ -15,13 +15,13 @@ use super::super::{
     walk_if_arm,
 };
 use super::Walk;
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::DiagSink;
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::{HashMap, HashSet};
 /// The `check_use_moved` half of the old `recurse_operands`: operand
 /// steps already ran (block iteration order), so only the parent's
 /// use-safety checks remain. Mirrors the old recursion's shapes.

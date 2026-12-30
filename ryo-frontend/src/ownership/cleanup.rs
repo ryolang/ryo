@@ -11,6 +11,7 @@ use super::{
     schedule_loop_exit_frees_in, schedule_return_epilogue_frees, schedule_unchanged_reseat_frees,
     suppress_redundant_exit_frees,
 };
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::FirePoints;
@@ -19,7 +20,6 @@ use ryo_core::ownership::{FunctionSidecar, PromoFree};
 use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 
 pub(crate) struct CleanupContext<'a> {
     pub(super) regions: &'a FlowRegions<'a>,

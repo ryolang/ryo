@@ -7,7 +7,7 @@
 //! [`Terminator`] payload (match/if/loop/return/…), or a registered
 //! by-move owner token (never evaluated by the backend).
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::ops::Range;
 
 use super::{

@@ -12,8 +12,8 @@ use super::{
     Coverage, Ctx, Event, EventKind, ValidationSummary, covered_from, must_fixup, position_points,
     reachable_blocks,
 };
+use hashbrown::HashMap;
 use ryo_core::flow::ValueId;
-use std::collections::HashMap;
 
 /// Per base: every path from an allocation to an exit passes a release
 /// of that base (a must-analysis over a synthetic event set; the
