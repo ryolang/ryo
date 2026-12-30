@@ -1,6 +1,7 @@
 //! Cleanup scheduling and destruction anchors.
 
 use super::FlowRegions;
+use super::exit_frees::every_path_passes_through;
 use super::{
     DeadStoreAnalysis, Dominators, HazardKind, Owner, OwnerState, Ownership, PromoCandidate,
     UNTRACKED_PLACE, anchored_after, body_may_return, branch_may_not_return,
@@ -67,7 +68,7 @@ fn instruction_last_use_drop(
     if own.saved_read_moved_on_merged_paths(ctx.flow, after) {
         return None;
     }
-    let after = if Ownership::dense_get(&own.generation_at_read, after).is_some() {
+    let after = if own.generations_at_read(after).is_some() {
         ctx.flow
             .uses_of(after)
             .iter()
@@ -240,21 +241,36 @@ pub(crate) fn schedule_last_use_frees(
             Some(r) => instruction_last_use_drop(ctx, own, sidecar, *owner, r),
             None => param_last_use_drop(ctx, own, *owner),
         };
-        if let Some(drop) = drop {
+        if let Some(mut drop) = drop {
+            if own.current_owner.get(&owner.0) == Some(owner)
+                && own
+                    .current_generations
+                    .get(&owner.0)
+                    .is_some_and(|generations| generations.len() > 1)
+            {
+                drop.binding = Some(owner.0);
+            }
             sidecar.drops.push(drop);
         }
     }
+    // Joined alternatives share the owner pass's single current-home release.
     let mut current_home_writes: Vec<_> = own
         .current_generations
         .iter()
-        .filter(|(home, write)| {
-            let owner = Owner(**home);
-            own.replaced_read_homes.contains(home)
-                && own.current_owner.get(*home) == Some(&owner)
-                && matches!(own.states.get(&owner), Some(OwnerState::Valid))
-                && **write != owner.value(ctx.flow)
+        .filter_map(|(home, writes)| {
+            if writes.len() == 1 {
+                writes.first().map(|write| (*home, *write))
+            } else {
+                None
+            }
         })
-        .map(|(home, write)| (*home, *write))
+        .filter(|(home, write)| {
+            let owner = Owner(*home);
+            own.replaced_read_homes.contains(home)
+                && own.current_owner.get(home) == Some(&owner)
+                && matches!(own.states.get(&owner), Some(OwnerState::Valid))
+                && *write != owner.value(ctx.flow)
+        })
         .collect();
     current_home_writes.sort_by_key(|(home, write)| (home.0, write.raw()));
     for (home, write) in current_home_writes {
@@ -311,7 +327,11 @@ pub(crate) fn schedule_anonymous_temp_frees(
                     .copied()
                     .max_by_key(|consumer| ctx.order.get(consumer.index()).copied().unwrap_or(0))
             })
-            .or_else(|| ctx.flow.statement_root(t).filter(|&root| root != t));
+            .or_else(|| {
+                ctx.flow
+                    .statement_root(t)
+                    .filter(|&root| root != t || matches!(ctx.regions.inst(t).tag, TirTag::Call))
+            });
         if let Some(consumer) = consumer {
             // P5 (final spec §3.2): a sliced temp stays alive until
             // the projection's last use (e.g. `v = (a + b)[0:1]` keeps
@@ -575,7 +595,17 @@ pub(crate) fn drain_dead_stores(
         {
             continue;
         }
-        if ctx.reassign_targets.contains(owner) {
+        let saved_initializer =
+            if !decl_inst.is_param() && ctx.regions.inst(*decl_inst).tag == TirTag::VarDecl {
+                let initializer = ctx.regions.var_decl_view(*decl_inst).initializer;
+                (!initializer.is_param()
+                    && *home != owner.0
+                    && own.generations_at_read(initializer).is_some())
+                .then_some(initializer)
+            } else {
+                None
+            };
+        if ctx.reassign_targets.contains(owner) && saved_initializer.is_none() {
             // The reassignment Free already covers this owner;
             // emitting another dead-store Free would double-free.
             continue;
@@ -618,15 +648,15 @@ pub(crate) fn drain_dead_stores(
         };
         sidecar.drops.push(DropOp {
             position: DropPosition::AfterStep { inst: anchor },
-            target: owner.value(ctx.flow),
-            binding: None,
+            target: saved_initializer.unwrap_or_else(|| owner.value(ctx.flow)),
+            binding: saved_initializer.is_some().then_some(*home),
             span: *span,
         });
         if also_in_body {
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: *decl_inst },
-                target: owner.value(ctx.flow),
-                binding: None,
+                target: saved_initializer.unwrap_or_else(|| owner.value(ctx.flow)),
+                binding: saved_initializer.is_some().then_some(*home),
                 span: *span,
             });
         }
@@ -731,6 +761,13 @@ fn schedule_short_circuit_frees(
                             && other_kind == HazardKind::Move
                             && other_site != site
                             && ctx.order[other_site.index()] > ctx.order[bool_inst.index()]
+                            && ctx
+                                .flow
+                                .step_block_of(other_site)
+                                .or_else(|| ctx.flow.term_block_of(other_site))
+                                .is_some_and(|block| {
+                                    every_path_passes_through(ctx.flow, join, block)
+                                })
                     });
             if transferred_later || !seen.insert((owner, join)) {
                 continue;

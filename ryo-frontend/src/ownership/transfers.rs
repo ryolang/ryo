@@ -96,7 +96,7 @@ pub(crate) fn consume_underlying(
         return;
     }
     let underlying = own.underlying_owner(operand);
-    let saved_generation = own.saved_generation_at_operand(regions.flow(), operand, underlying);
+    let saved_generations = own.saved_generations_at_operand(regions.flow(), operand, underlying);
     let mut state = own
         .owner_state_at_operand(regions.flow(), operand, underlying)
         .unwrap_or(OwnerState::NotTracked);
@@ -108,14 +108,14 @@ pub(crate) fn consume_underlying(
     }
     match state {
         OwnerState::Valid => {
-            if !operand.is_param()
-                && Ownership::dense_get(&own.generation_at_read, operand).is_some()
-            {
+            if !operand.is_param() && own.generations_at_read(operand).is_some() {
                 own.moved_saved_reads.insert(operand);
             }
-            if let Some(generation) = saved_generation {
-                own.displaced_generation_states
-                    .insert(generation, OwnerState::Moved { moved_at: span });
+            if let Some(generations) = saved_generations {
+                for generation in generations {
+                    own.displaced_generation_states
+                        .insert(generation, OwnerState::Moved { moved_at: span });
+                }
             } else {
                 own.states
                     .insert(underlying, OwnerState::Moved { moved_at: span });

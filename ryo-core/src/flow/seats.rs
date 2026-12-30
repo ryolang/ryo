@@ -1281,12 +1281,34 @@ fn transfers_at(
 fn saved_read_outlives_write(flow: &Flow, home: PlaceId, write: ValueId) -> bool {
     let write_order = flow.order_of(write).unwrap_or(0);
     flow.steps.iter().any(|step| {
-        if step.facts.read != Some(home) || flow.order_of(step.inst).unwrap_or(0) >= write_order {
+        if step.facts.read != Some(home) {
             return false;
         }
+        let read_order = flow.order_of(step.inst).unwrap_or(0);
+        let boundary = if read_order < write_order {
+            write_order
+        } else if read_order > write_order {
+            let Some(next_replacement) = flow
+                .steps
+                .iter()
+                .filter(|candidate| {
+                    candidate.facts.write.is_some_and(|write| {
+                        write.place == home && write.kind == WriteKind::Replace
+                    })
+                })
+                .filter_map(|candidate| flow.order_of(candidate.inst))
+                .filter(|&order| order > read_order)
+                .min()
+            else {
+                return false;
+            };
+            next_replacement
+        } else {
+            return false;
+        };
         flow.uses_of(step.inst)
             .iter()
-            .any(|usage| flow.order_of(usage.user).unwrap_or(0) > write_order)
+            .any(|usage| flow.order_of(usage.user).unwrap_or(0) > boundary)
     })
 }
 

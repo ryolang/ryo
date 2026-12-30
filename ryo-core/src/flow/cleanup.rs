@@ -221,6 +221,7 @@ fn plan_point(
         };
         let edge_options = analysis.storage_options_at(edge, drop)?;
         if edge_options.len() != 1
+            && !has_exact_alternative(drop, &edge_options)
             && edge_options
                 .iter()
                 .flatten()
@@ -274,7 +275,7 @@ fn push_options(
             drop.target
         ));
     }
-    if let Some(storage) = options.first().copied().flatten().or(force) {
+    for storage in options.into_iter().flatten().chain(force) {
         releases.push(PlannedRelease {
             drop: index,
             position,
@@ -283,6 +284,12 @@ fn push_options(
         });
     }
     Ok(())
+}
+
+fn has_exact_alternative(drop: &super::DropOp, options: &[Option<ReleaseStorage>]) -> bool {
+    options.iter().flatten().any(|storage| {
+        matches!(storage, ReleaseStorage::Value(target) if *target == drop.target && !target.is_param())
+    })
 }
 
 fn payload_storage(flow: &Flow, drop: &super::DropOp) -> ReleaseStorage {

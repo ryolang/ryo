@@ -15,7 +15,7 @@ pub(crate) struct BranchState {
     /// declaration mints a new place, so same-named bindings in
     /// different scopes never collide).
     pub current_owner: HashMap<PlaceId, Owner>,
-    pub current_generations: HashMap<PlaceId, ValueId>,
+    pub current_generations: HashMap<PlaceId, super::GenerationSet>,
     pub displaced_generation_states: HashMap<ValueId, OwnerState>,
     pub live_projections: HashMap<Owner, Vec<Owner>>,
 }
@@ -71,6 +71,8 @@ impl Ownership {
     ///   uses with E0020.
     /// - `current_owner`: first-write-wins across branches; reseats
     ///   inside a branch survive the join.
+    /// - `current_generations`: union across fallthrough arms. Each arm's
+    ///   snapshot retains the entry generation only when that arm leaves it seated.
     /// - `live_projections`: union per root — a view live on any branch is
     ///   live at the join (P2). `analyze_if_stmt` prunes views whose last
     ///   use is inside the branch afterwards (they are dead on every path
@@ -110,17 +112,20 @@ impl Ownership {
                 merge_states_any_moved_wins(&mut self.states, &b.states);
             }
         }
+        let mut current_generations = HashMap::new();
+        let mut has_fallthrough = false;
         for (b, &ft) in branches.iter().zip(falls_through) {
             if ft {
                 merge_states_any_moved_wins(
                     &mut self.displaced_generation_states,
                     &b.displaced_generation_states,
                 );
-                merge_current_generations_first_wins(
-                    &mut self.current_generations,
-                    &b.current_generations,
-                );
+                merge_current_generations(&mut current_generations, &b.current_generations);
+                has_fallthrough = true;
             }
+        }
+        if has_fallthrough {
+            self.current_generations = current_generations;
         }
         for b in &branches {
             merge_current_owner_first_wins(&mut self.current_owner, &b.current_owner);
@@ -175,12 +180,12 @@ pub(crate) fn merge_current_owner_first_wins(
     }
 }
 
-fn merge_current_generations_first_wins(
-    dst: &mut HashMap<PlaceId, ValueId>,
-    src: &HashMap<PlaceId, ValueId>,
+fn merge_current_generations(
+    dst: &mut HashMap<PlaceId, super::GenerationSet>,
+    src: &HashMap<PlaceId, super::GenerationSet>,
 ) {
-    for (&place, &generation) in src {
-        dst.entry(place).or_insert(generation);
+    for (&place, generations) in src {
+        dst.entry(place).or_default().extend(generations);
     }
 }
 
@@ -417,9 +422,8 @@ pub(crate) fn merge_non_monotone(
 }
 
 /// The plain loop-entry join — MONOTONE (G3): per-owner any-Moved-wins
-/// (Moved is absorbing; first-observed otherwise), home/binding maps
-/// first-wins (the entry side is fixed, so these never change after the
-/// first merge), projection union. Returns
+/// (Moved is absorbing; first-observed otherwise), first-wins current owners,
+/// current-generation and projection set unions. Returns
 /// the binding-aware override writes UNAPPLIED so the caller decides
 /// (iteration: discard; final polish/merge: apply once, no feedback).
 ///
@@ -471,12 +475,12 @@ pub(crate) fn merge_loop_plain(
         &after.displaced_generation_states,
     );
 
-    // 2. Merge current_owner: first-wins.
+    // 2. Merge current owners first-wins and union current generations.
     let mut merged_current_owner = entry.current_owner;
     merge_current_owner_first_wins(&mut merged_current_owner, &after.current_owner);
     let mut current_generations = entry.current_generations;
     if after_flows_off_end {
-        merge_current_generations_first_wins(&mut current_generations, &after.current_generations);
+        merge_current_generations(&mut current_generations, &after.current_generations);
     }
 
     // 3. Merge live_projections: union per root (P2 freeze ranges,

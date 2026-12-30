@@ -1761,8 +1761,8 @@ fn returning_arm_write_is_not_captured_by_join_read() {
         let own = super::super::cleanup_validation::take_test_ownership(tir.name)
             .expect("captured ownership");
         assert_eq!(
-            Ownership::dense_get(&own.generation_at_read, join_read.into()),
-            Some(ValueId::param(1)),
+            own.generations_at_read(join_read.into()).cloned(),
+            Some(GenerationSet::from([ValueId::param(1)])),
             "the fallthrough read must capture the original parameter, not the returning arm's write"
         );
     }
@@ -1900,8 +1900,9 @@ fn conditional_saved_read_move_releases_retaining_arm() {
             release.storage == ReleaseStorage::Value(original)
                 && release.position == DropPosition::PreTerminator { block: else_block }
         }),
-        "the retaining arm must release saved-p as an exact generation: {:?}",
-        plan.releases
+        "the retaining arm must release saved-p as an exact generation: {:?}; schedule={:?}",
+        plan.releases,
+        cleanup.drops
     );
     let saved_home = flow.local_of_decl(saved_declaration).expect("saved home");
     let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("seat analysis");

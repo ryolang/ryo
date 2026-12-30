@@ -9,9 +9,10 @@
 
 use super::super::FlowRegions;
 use super::super::{
-    BranchState, Owner, OwnerState, Ownership, RegionStop, ReseatDrop, UNTRACKED_PLACE,
-    check_use_moved, collect_region, drain_dying_views, needs_tracking, owner_sort_key,
-    parameter_owner_place, prune_branch_dead_projections, saved_read_replaced, walk_if_arm,
+    BranchState, GenerationSet, Owner, OwnerState, Ownership, RegionStop, ReseatDrop,
+    UNTRACKED_PLACE, check_use_moved, collect_region, drain_dying_views, needs_tracking,
+    owner_sort_key, parameter_owner_place, prune_branch_dead_projections, saved_read_replaced,
+    walk_if_arm,
 };
 use super::Walk;
 use ryo_core::diag::DiagSink;
@@ -296,58 +297,65 @@ pub(super) fn analyze_if_cascade(
         if Ownership::dense_get(&own.owner_at_read, read) != Some(Owner(home)) {
             continue;
         }
-        let Some(generation) = Ownership::dense_get(&own.generation_at_read, read) else {
+        let Some(generations) = own.saved_generations_at_operand(w.flow, read, Owner(home)) else {
             continue;
         };
-        let Some(moved_generation) = own.saved_generation_at_operand(w.flow, read, Owner(home))
-        else {
-            continue;
-        };
-        let any_moved = branch_results
-            .iter()
-            .zip(&falls_through)
-            .any(|(state, &ft)| {
-                ft && matches!(
-                    state.displaced_generation_states.get(&moved_generation),
-                    Some(OwnerState::Moved { .. })
-                )
-            });
-        if !any_moved {
-            continue;
-        }
-        for (index, state) in branch_results.iter().enumerate() {
-            if !falls_through[index]
-                || matches!(
-                    state.displaced_generation_states.get(&moved_generation),
-                    Some(OwnerState::Moved { .. })
-                )
-            {
-                continue;
-            }
-            let position = match arm_lasts[index] {
-                Some(after) => DropPosition::AfterStep { inst: after },
-                None => {
-                    let Some(&exit) = arm_regions[index].iter().rev().find(|&&block| {
-                        matches!(w.flow.term(block), Terminator::Goto { target } if *target == join)
-                    }) else {
-                        continue;
-                    };
-                    DropPosition::PreTerminator { block: exit }
-                }
-            };
-            if sidecar
-                .drops
+        for generation in generations {
+            let any_moved = branch_results
                 .iter()
-                .any(|drop| drop.position == position && drop.target == generation)
-            {
+                .zip(&falls_through)
+                .any(|(state, &ft)| {
+                    ft && matches!(
+                        state.displaced_generation_states.get(&generation),
+                        Some(OwnerState::Moved { .. })
+                    )
+                });
+            if !any_moved {
                 continue;
             }
-            sidecar.drops.push(DropOp {
-                position,
-                target: generation,
-                binding: None,
-                span: w.regions.span(read),
-            });
+            for (index, state) in branch_results.iter().enumerate() {
+                if !falls_through[index]
+                    || !generation_established_on_arm(
+                        w.flow,
+                        generation,
+                        state,
+                        home,
+                        &arm_regions[index],
+                        fb,
+                        &cascade_set,
+                    )
+                    || matches!(
+                        state.displaced_generation_states.get(&generation),
+                        Some(OwnerState::Moved { .. })
+                    )
+                {
+                    continue;
+                }
+                let position = match arm_lasts[index] {
+                    Some(after) => DropPosition::AfterStep { inst: after },
+                    None => {
+                        let Some(&exit) = arm_regions[index].iter().rev().find(|&&block| {
+                            matches!(w.flow.term(block), Terminator::Goto { target } if *target == join)
+                        }) else {
+                            continue;
+                        };
+                        DropPosition::PreTerminator { block: exit }
+                    }
+                };
+                if sidecar
+                    .drops
+                    .iter()
+                    .any(|drop| drop.position == position && drop.target == generation)
+                {
+                    continue;
+                }
+                sidecar.drops.push(DropOp {
+                    position,
+                    target: generation,
+                    binding: None,
+                    span: w.regions.span(read),
+                });
+            }
         }
     }
 
@@ -425,6 +433,29 @@ pub(super) fn analyze_if_cascade(
     Ok(Some(join))
 }
 
+fn generation_established_on_arm(
+    flow: &Flow,
+    generation: ValueId,
+    state: &BranchState,
+    home: PlaceId,
+    arm_region: &[BlockId],
+    cascade_entry: BlockId,
+    cascade_blocks: &HashSet<BlockId>,
+) -> bool {
+    if state
+        .current_generations
+        .get(&home)
+        .is_some_and(|current| current.contains(&generation))
+        || generation.is_param()
+    {
+        return true;
+    }
+    let Some(block) = flow.step_block_of(generation) else {
+        return false;
+    };
+    block == cascade_entry || !cascade_blocks.contains(&block) || arm_region.contains(&block)
+}
+
 /// Collect replacements by storage place, including writes in nested arms.
 fn collect_arm_reseats(
     regions: &FlowRegions,
@@ -500,7 +531,8 @@ pub(crate) fn rebind_to_init(
         own.states.insert(owner, OwnerState::Valid);
     }
     own.current_owner.insert(home, owner);
-    own.current_generations.insert(home, write);
+    own.current_generations
+        .insert(home, GenerationSet::from([write]));
     owner
 }
 

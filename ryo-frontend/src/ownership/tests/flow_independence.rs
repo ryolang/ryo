@@ -1780,3 +1780,219 @@ fn ordinary_replacements_do_not_rescan_flow_steps_per_assignment() {
         "saved-read lookup must not scan every step per assignment: A=8 {small}, A=16 {large}"
     );
 }
+
+#[test]
+fn mixed_exact_storage_alternatives_stay_exact() {
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = ryo_core::span::Span::EMPTY;
+    let params = vec![
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(0),
+            pool.intern_str("choice"),
+            bool_ty,
+            ParamMode::Borrow,
+            span,
+        ),
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(1),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(2),
+            pool.intern_str("q"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let original = builder.var(ryo_core::tir::BindingId::from_index(1), str_ty, span);
+    let direct_declaration = builder.var_decl(x, true, str_ty, TirRef::param(1), span);
+    let declaration = builder.var_decl(x, true, str_ty, original, span);
+    let saved_read = builder.var(x, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let q_value = builder.var(ryo_core::tir::BindingId::from_index(2), str_ty, span);
+    let q_assignment = builder.assign(x, str_ty, q_value, span);
+    let direct_q_assignment = builder.assign(x, str_ty, TirRef::param(2), span);
+    let condition = builder.var(ryo_core::tir::BindingId::from_index(0), bool_ty, span);
+    let branch = builder.if_stmt(condition, &[q_assignment], &[], None, void, span);
+    let current_read = builder.var(x, str_ty, span);
+    let saved_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[current_read],
+        &all_borrow(&[current_read]),
+        void,
+        span,
+    );
+    let replacement_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[saved_read],
+        &all_borrow(&[saved_read]),
+        void,
+        span,
+    );
+    let final_read = builder.var(x, str_ty, span);
+    let final_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, saved_statement, branch, saved_call, final_call]);
+    let flow = build_flow(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(declaration),
+            flow.values()
+                .inst(ValueId::from_tir(direct_declaration))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(q_assignment),
+            flow.values()
+                .inst(ValueId::from_tir(direct_q_assignment))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(saved_call),
+            flow.values().inst(ValueId::from_tir(replacement_call)).data,
+        )
+        .finish(&pool)
+        .expect("conditional saved borrow must publish");
+    flow.require_available(&pool)
+        .expect("conditional saved borrow must remain available");
+    let outer_join_call = saved_call;
+    let old_init = declaration;
+    let mut cleanup = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
+    cleanup.assign_binding[q_assignment.index()] = Some(declaration.into());
+    cleanup.drops.clear();
+    cleanup.drops.push(ryo_core::flow::DropOp {
+        position: ryo_core::flow::DropPosition::AfterStep {
+            inst: outer_join_call.into(),
+        },
+        target: ValueId::from_tir(old_init),
+        binding: None,
+        span: tir.span(outer_join_call),
+    });
+    cleanup.seal();
+    let order: Vec<u32> = (0..tir.instructions.len() as u32)
+        .map(|index| {
+            if index == 0 {
+                0
+            } else {
+                flow.order_of(TirRef::from_raw(index)).unwrap_or(0)
+            }
+        })
+        .collect();
+    let (reassign_orders, _, decl_of_init, assign_value_of) =
+        binding_value_maps(&FlowRegions::new(&flow), &cleanup, &order);
+    exit_frees::canonicalize_current_home_releases(
+        &FlowRegions::new(&flow),
+        &flow,
+        &Ownership::default(),
+        &order,
+        &mut cleanup,
+        &decl_of_init,
+        &assign_value_of,
+        &reassign_orders,
+    );
+    cleanup.seal();
+    let exact = cleanup
+        .drops
+        .iter()
+        .find(|drop| drop.target == ValueId::from_tir(old_init))
+        .expect("exact release");
+    assert_eq!(
+        exact.binding, None,
+        "mixed Binding(home) and Value(old) alternatives must remain exact: {exact:?}"
+    );
+
+    let late_error = match ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool) {
+        Ok(plan) => panic!(
+            "a later point must not emit mixed storage alternatives together: {:?}",
+            plan.releases
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        late_error.contains("noncanonical cleanup choices"),
+        "unexpected resolver error: {late_error}"
+    );
+
+    let arms = flow.branch_arm_blocks(branch);
+    let exact_index = cleanup
+        .drops
+        .iter()
+        .position(|drop| drop.target == ValueId::from_tir(old_init))
+        .expect("exact release index");
+    cleanup.drops[exact_index].position =
+        ryo_core::flow::DropPosition::BlockStart { block: arms.join };
+    cleanup.seal();
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("predecessor entry points must retain their path-specific storage");
+    let releases: Vec<_> = plan.releases_for(exact_index).collect();
+    assert_eq!(
+        releases.len(),
+        2,
+        "one release per incoming edge: {releases:?}"
+    );
+    let x_home = flow.local_of_decl(declaration).expect("x home");
+    assert!(
+        releases.iter().any(|release| {
+            release.position
+                == ryo_core::flow::DropPosition::AfterEdge {
+                    from: arms.then_block,
+                    to: arms.join,
+                }
+                && release.storage
+                    == ryo_core::flow::cleanup::ReleaseStorage::Value(ValueId::from_tir(old_init))
+        }),
+        "the replacement edge must release exact old storage without touching q: {releases:?}"
+    );
+    assert!(
+        releases.iter().any(|release| {
+            release.position
+                == ryo_core::flow::DropPosition::AfterEdge {
+                    from: arms.else_block,
+                    to: arms.join,
+                }
+                && release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(x_home)
+        }),
+        "the unchanged edge must release the old home contents: {releases:?}"
+    );
+    let final_block = flow.step_block_of(final_call).expect("final call block");
+    let final_ordinal = flow
+        .block_steps(final_block)
+        .iter()
+        .position(|step| step.inst == ValueId::from_tir(final_call))
+        .expect("final call step") as u32;
+    let final_generations = analysis
+        .current_generations_at(
+            ryo_core::flow::fire_points::FirePoint {
+                block: final_block,
+                ordinal: final_ordinal,
+            },
+            x_home,
+        )
+        .expect("generations before the final read");
+    assert!(
+        final_generations.contains(&ValueId::from_tir(q_assignment)),
+        "q must remain alive through its final read: {final_generations:?}; {releases:?}"
+    );
+}

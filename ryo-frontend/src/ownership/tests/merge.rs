@@ -777,8 +777,10 @@ fn main():
 fn loop_convergence_detects_current_generation_change() {
     let mut own = Ownership::default();
     let previous = own.snapshot_branch();
-    own.current_generations
-        .insert(ryo_core::flow::PlaceId(0), ValueId::from_raw(1));
+    own.current_generations.insert(
+        ryo_core::flow::PlaceId(0),
+        GenerationSet::from([ValueId::from_raw(1)]),
+    );
     assert!(
         branch_states_differ(&previous, &own),
         "a current-write-only change must force another loop pass"

@@ -1038,7 +1038,7 @@ fn group_path_events(
             by_root
                 .entry((roots[place.0 as usize], allocation))
                 .or_default()
-                .push(*event);
+                .push(event.clone());
         }
     }
     by_root
@@ -1107,48 +1107,181 @@ fn index_events_by_point(events: &[Event]) -> HashMap<Point, Vec<usize>> {
         })
 }
 
-fn future_event_indices(
-    flow: &Flow,
-    cuts: &HashMap<BlockId, Vec<u32>>,
-    events: &[Event],
-) -> (HashMap<Point, usize>, Vec<Vec<u64>>) {
-    let by_point = index_events_by_point(events);
-    let points: Vec<_> = by_point.keys().copied().collect();
-    let indices: HashMap<_, _> = points
-        .iter()
-        .enumerate()
-        .map(|(index, point)| (*point, index))
-        .collect();
-    let words = events.len().div_ceil(64);
-    let mut future = vec![vec![0u64; words]; points.len()];
-    for (index, point) in points.iter().enumerate() {
-        for &event in &by_point[point] {
-            future[index][event / 64] |= 1 << (event % 64);
-        }
-    }
-    loop {
-        let mut changed = false;
+struct FutureEvents {
+    indices: HashMap<Point, usize>,
+    block_nodes: Vec<usize>,
+    future: Vec<Vec<u64>>,
+    words: usize,
+}
+
+impl FutureEvents {
+    fn new(flow: &Flow, cuts: &HashMap<BlockId, Vec<u32>>, events: &[Event]) -> Self {
+        let by_point = index_events_by_point(events);
+        let points: Vec<_> = by_point.keys().copied().collect();
+        let indices: HashMap<_, _> = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (*point, index))
+            .collect();
+        let block_nodes: Vec<_> = (0..flow.blocks.len())
+            .map(|block| {
+                let point = Point {
+                    block: BlockId(block as u32),
+                    ordinal: 0,
+                };
+                indices.get(&point).copied().unwrap_or(points.len() + block)
+            })
+            .collect();
+        let words = events.len().div_ceil(64);
+        let node_count = points.len() + flow.blocks.len();
+        let mut future = vec![vec![0u64; words]; node_count];
         for (index, point) in points.iter().enumerate() {
-            let mut next = future[index].clone();
-            let mut successors = Vec::new();
-            push_successors(flow, Some(cuts), *point, &mut successors);
-            for successor in successors {
-                if let Some(&other) = indices.get(&successor) {
+            for &event in &by_point[point] {
+                future[index][event / 64] |= 1 << (event % 64);
+            }
+        }
+
+        // Event-free block entries are virtual nodes. Edges scan through
+        // event-free ordinals instead of allocating one event bitset per step.
+        let mut successors = vec![Vec::new(); node_count];
+        for (index, point) in points.iter().enumerate() {
+            let mut starts = Vec::new();
+            push_successors(flow, Some(cuts), *point, &mut starts);
+            for start in starts {
+                represented_successors(
+                    flow,
+                    cuts,
+                    start,
+                    &indices,
+                    &block_nodes,
+                    true,
+                    &mut successors[index],
+                );
+            }
+        }
+        for (block, &node) in block_nodes.iter().enumerate() {
+            if node < points.len() {
+                continue;
+            }
+            represented_successors(
+                flow,
+                cuts,
+                Point {
+                    block: BlockId(block as u32),
+                    ordinal: 0,
+                },
+                &indices,
+                &block_nodes,
+                false,
+                &mut successors[node],
+            );
+        }
+
+        loop {
+            let mut changed = false;
+            for index in 0..node_count {
+                let mut next = future[index].clone();
+                for &other in &successors[index] {
                     for word in 0..words {
                         next[word] |= future[other][word];
                     }
                 }
+                if next != future[index] {
+                    future[index] = next;
+                    changed = true;
+                }
             }
-            if next != future[index] {
-                future[index] = next;
-                changed = true;
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
+        Self {
+            indices,
+            block_nodes,
+            future,
+            words,
         }
     }
-    (indices, future)
+
+    fn candidates(
+        &self,
+        flow: &Flow,
+        cuts: &HashMap<BlockId, Vec<u32>>,
+        event: &Event,
+    ) -> Vec<u64> {
+        let mut candidates = vec![0u64; self.words];
+        let mut starts = Vec::new();
+        push_event_successors(flow, Some(cuts), event, &mut starts);
+        let mut nodes = Vec::new();
+        for start in starts {
+            represented_successors(
+                flow,
+                cuts,
+                start,
+                &self.indices,
+                &self.block_nodes,
+                true,
+                &mut nodes,
+            );
+        }
+        for node in nodes {
+            for word in 0..self.words {
+                candidates[word] |= self.future[node][word];
+            }
+        }
+        candidates
+    }
+}
+
+fn represented_successors(
+    flow: &Flow,
+    cuts: &HashMap<BlockId, Vec<u32>>,
+    mut point: Point,
+    indices: &HashMap<Point, usize>,
+    block_nodes: &[usize],
+    include_block_entry: bool,
+    out: &mut Vec<usize>,
+) {
+    if let Some(&index) = indices.get(&point) {
+        out.push(index);
+        return;
+    }
+    if include_block_entry && point.ordinal == 0 {
+        out.push(block_nodes[point.block.0 as usize]);
+        return;
+    }
+    loop {
+        let steps = flow.block_steps(point.block).len() as u32;
+        if point.ordinal < steps {
+            if in_ordinal_table(Some(cuts), point.block, point.ordinal) {
+                return;
+            }
+            point.ordinal += 1;
+            if let Some(&index) = indices.get(&point) {
+                out.push(index);
+                return;
+            }
+            continue;
+        }
+        if !matches!(
+            flow.term(point.block),
+            Terminator::Backedge { .. } | Terminator::Continue { .. }
+        ) {
+            for &successor in flow.successors(point.block) {
+                let start = Point {
+                    block: successor,
+                    ordinal: 0,
+                };
+                out.push(
+                    indices
+                        .get(&start)
+                        .copied()
+                        .unwrap_or(block_nodes[successor.0 as usize]),
+                );
+            }
+        }
+        return;
+    }
 }
 
 fn witness_path(
@@ -1197,10 +1330,8 @@ fn check_path_event_group(
     cuts: &HashMap<BlockId, Vec<u32>>,
     summary: &mut ValidationSummary,
 ) {
-    let place_cuts = Some(cuts);
     let cyclic = cyclic_blocks(flow);
-    let (indices, future) = future_event_indices(flow, cuts, events);
-    let words = events.len().div_ceil(64);
+    let reachability = FutureEvents::new(flow, cuts, events);
     for e1 in events {
         if !reachable.contains(&e1.point.block) {
             // Never fires — excluded from the path checks, counted
@@ -1208,16 +1339,7 @@ fn check_path_event_group(
             summary.events_unreachable += 1;
             continue;
         }
-        let mut candidates = vec![0u64; words];
-        let mut starts = Vec::new();
-        push_event_successors(flow, place_cuts, e1, &mut starts);
-        for start in starts {
-            if let Some(&index) = indices.get(&start) {
-                for word in 0..words {
-                    candidates[word] |= future[index][word];
-                }
-            }
-        }
+        let candidates = reachability.candidates(flow, cuts, e1);
         for (word_index, bits) in candidates.into_iter().enumerate() {
             for bit in 0..64 {
                 if bits & (1 << bit) == 0 {
@@ -1294,12 +1416,12 @@ fn is_path_double_destruction_candidate(cyclic: &[bool], first: &Event, second: 
     if first.field != second.field {
         return false;
     }
-    // Seat analysis can prove that two releases name different generations.
+    // Seat analysis can prove that two releases name disjoint generations.
     if first.is_release()
         && second.is_release()
-        && let Some(first_generation) = first.generation
-        && let Some(second_generation) = second.generation
-        && first_generation != second_generation
+        && let Some(first_generation) = first.generation.as_ref()
+        && let Some(second_generation) = second.generation.as_ref()
+        && first_generation.is_disjoint(second_generation)
     {
         return false;
     }
@@ -1479,7 +1601,7 @@ pub(crate) fn validate_path_coverage(
         // Merged events, establishments, and cuts of the whole group.
         let group_events: Vec<Event> = group
             .iter()
-            .flat_map(|p| events.get(p).into_iter().flatten().copied())
+            .flat_map(|p| events.get(p).into_iter().flatten().cloned())
             .collect();
         let mut group_est: HashMap<BlockId, Vec<u32>> = HashMap::new();
         let mut group_cuts: HashMap<BlockId, Vec<u32>> = HashMap::new();
@@ -1667,5 +1789,95 @@ pub(crate) fn covered_from(
             })
             .min()
             .unwrap_or(Coverage::Proven),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ownership::tests::common::check_src_full_with_flows;
+
+    fn separated_event_fixture(src: &str, empty_middle: bool) -> (Flow, [Event; 2], BlockId) {
+        let (diags, _, _, flows, _) = check_src_full_with_flows(src);
+        assert!(diags.is_empty(), "fixture must compile cleanly: {diags:?}");
+        let flow = flows.into_iter().next().expect("main Flow");
+        let (first, middle, last) = (0..flow.blocks.len())
+            .map(|index| BlockId(index as u32))
+            .find_map(|first| {
+                flow.successors(first).iter().find_map(|&middle| {
+                    if flow.block_steps(middle).is_empty() != empty_middle {
+                        return None;
+                    }
+                    flow.successors(middle)
+                        .first()
+                        .map(|&last| (first, middle, last))
+                })
+            })
+            .expect("a first -> middle -> last path with the requested middle shape");
+        let target = ValueId::from_raw(1);
+        let first_event = Event {
+            point: Point {
+                block: first,
+                ordinal: flow.block_steps(first).len() as u32,
+            },
+            target,
+            kind: EventKind::Destroy,
+            pos: DropPosition::PreTerminator { block: first },
+            exact: true,
+            generation: None,
+            field: None,
+        };
+        let second_event = Event {
+            point: Point {
+                block: last,
+                ordinal: 0,
+            },
+            target,
+            kind: EventKind::Destroy,
+            pos: DropPosition::BlockStart { block: last },
+            exact: true,
+            generation: None,
+            field: None,
+        };
+        (flow, [first_event, second_event], middle)
+    }
+
+    #[test]
+    fn shared_reachability_crosses_an_empty_intermediate_block() {
+        let (flow, events, _) = separated_event_fixture(
+            "fn main():\n\tif true:\n\t\tif true:\n\t\t\tprint(\"inner\")\n",
+            true,
+        );
+        let regions = FlowRegions::new(&flow);
+        let reachable = reachable_blocks(&flow);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_path_event_group(
+                &regions,
+                &flow,
+                &reachable,
+                0,
+                &events,
+                &HashMap::new(),
+                &mut ValidationSummary::default(),
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "an event-free block must not hide a reachable second release"
+        );
+    }
+
+    #[test]
+    fn shared_reachability_stops_at_an_event_free_generation_cut() {
+        let (flow, events, middle) = separated_event_fixture(
+            "fn main():\n\tif true:\n\t\tif true:\n\t\t\tprint(\"inner\")\n\t\tprint(\"after\")\n",
+            false,
+        );
+        let cuts = HashMap::from([(middle, vec![0])]);
+        let regions = FlowRegions::new(&flow);
+        let reachable = reachable_blocks(&flow);
+        let mut summary = ValidationSummary::default();
+        check_path_event_group(&regions, &flow, &reachable, 0, &events, &cuts, &mut summary);
+        assert_eq!(summary.pairs_examined, 0);
     }
 }

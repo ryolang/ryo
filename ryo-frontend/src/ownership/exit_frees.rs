@@ -265,7 +265,7 @@ fn exact_single_point(verdict: FireVerdict) -> Option<FirePoint> {
     }
 }
 
-fn every_return_path_passes_through(flow: &Flow, start: BlockId, target: BlockId) -> bool {
+pub(crate) fn every_path_passes_through(flow: &Flow, start: BlockId, target: BlockId) -> bool {
     let mut seen = HashSet::new();
     let mut pending = vec![start];
     while let Some(block) = pending.pop() {
@@ -722,6 +722,8 @@ fn use_current_home_after_displacement(
     let binding_of = |t: ValueId| decl_of_init.get(&t).or(assign_value_of.get(&t)).copied();
     let displaced_targets: HashSet<ValueId> =
         sidecar.free_on_reassign.iter().flatten().copied().collect();
+    let fire_points = FirePoints::new(flow);
+    let mut analysis = None;
     for i in 0..sidecar.drops.len() {
         if drop.contains(&i) {
             continue;
@@ -762,6 +764,14 @@ fn use_current_home_after_displacement(
         if redundant_at_anchor {
             drop.insert(i);
         } else if let Some(home) = home {
+            if analysis.is_none() {
+                analysis = SeatAnalysis::analyze(flow, sidecar).ok();
+            }
+            if analysis.as_ref().is_some_and(|analysis| {
+                exact_target_has_other_home(analysis, &fire_points, &sidecar.drops[i], home)
+            }) {
+                continue;
+            }
             sidecar.drops[i].binding = Some(home);
         }
     }
@@ -831,16 +841,19 @@ fn exact_target_unique_binding_home(
     let point = exact_single_point(fire_points.resolve(drop.position))?;
     let mut exact = *drop;
     exact.binding = None;
-    let mut homes = analysis
-        .storage_options_at(point, &exact)
-        .ok()?
-        .into_iter()
-        .filter_map(|storage| match storage {
-            Some(ryo_core::flow::cleanup::ReleaseStorage::Binding(home)) => Some(home),
-            _ => None,
-        });
-    let home = homes.next()?;
-    homes.next().is_none().then_some(home)
+    let mut storages = analysis.storage_options_at(point, &exact).ok()?.into_iter();
+    let home = storages.next().and_then(|storage| match storage {
+        Some(ryo_core::flow::cleanup::ReleaseStorage::Binding(home)) => Some(home),
+        _ => None,
+    })?;
+    storages
+        .all(|storage| {
+            matches!(
+                storage,
+                Some(ryo_core::flow::cleanup::ReleaseStorage::Binding(other)) if other == home
+            )
+        })
+        .then_some(home)
 }
 
 fn exact_target_has_other_home(
@@ -850,20 +863,17 @@ fn exact_target_has_other_home(
     home: ryo_core::flow::PlaceId,
 ) -> bool {
     let Some(point) = exact_single_point(fire_points.resolve(drop.position)) else {
-        return false;
+        return true;
     };
     let mut exact = *drop;
     exact.binding = None;
-    analysis
-        .storage_options_at(point, &exact)
-        .is_ok_and(|options| {
-            options.into_iter().flatten().any(|storage| {
-                matches!(
-                    storage,
-                    ryo_core::flow::cleanup::ReleaseStorage::Binding(other) if other != home
-                )
-            })
-        })
+    match analysis.storage_options_at(point, &exact) {
+        Ok(options) => options.into_iter().flatten().any(|storage| match storage {
+            ryo_core::flow::cleanup::ReleaseStorage::Binding(other) => other != home,
+            ryo_core::flow::cleanup::ReleaseStorage::Value(_) => true,
+        }),
+        Err(_) => true,
+    }
 }
 
 fn is_saved_generation(
@@ -876,8 +886,11 @@ fn is_saved_generation(
         .iter()
         .enumerate()
         .skip(1)
-        .any(|(index, generation)| {
-            if *generation != Some(target) {
+        .any(|(index, generations)| {
+            if !generations
+                .as_ref()
+                .is_some_and(|generations| generations.contains(&target))
+            {
                 return false;
             }
             let read = ValueId::from_raw(index as u32);
@@ -946,7 +959,7 @@ pub(crate) fn canonicalize_current_home_releases(
                             .or_else(|| flow.term_block_of(later_anchor)),
                     )
                     .is_some_and(|(jump_block, later_block)| {
-                        every_return_path_passes_through(flow, jump_block, later_block)
+                        every_path_passes_through(flow, jump_block, later_block)
                     })
         });
         if covered {
@@ -1154,7 +1167,7 @@ pub(crate) fn schedule_unchanged_reseat_frees(
                     return existing.ordinal > point.ordinal;
                 }
                 return_block_reachable(flow, point.block, existing.block)
-                    && every_return_path_passes_through(flow, point.block, existing.block)
+                    && every_path_passes_through(flow, point.block, existing.block)
             });
             if covered_later {
                 continue;

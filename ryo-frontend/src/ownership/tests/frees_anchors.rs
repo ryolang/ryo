@@ -1602,3 +1602,48 @@ fn sibling_arm_release_does_not_suppress_break_cleanup() {
         sidecar.drops
     );
 }
+
+#[test]
+fn bare_heap_call_result_releases_each_loop_iteration() {
+    use ryo_core::span::Span;
+    use ryo_core::tir::TirBuilder;
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let mut builder = TirBuilder::new(main, vec![], void, span);
+    let call = builder.call(
+        DeclId::NONE,
+        pool.intern_str("int_to_str"),
+        &[],
+        &[],
+        str_ty,
+        span,
+    );
+    let condition = builder.bool_const(true, bool_ty, span);
+    let loop_inst = builder.while_loop(condition, &[call], void, span);
+    let tir = builder.finish(&[loop_inst]);
+    assert_eq!(
+        ryo_core::flow::Flow::build(&tir, &pool)
+            .uses_of(call.into())
+            .len(),
+        0,
+        "the bare call must have no consumers"
+    );
+    let mut sink = DiagSink::new();
+    let mut sidecar = check(
+        std::slice::from_ref(&tir),
+        &[ryo_core::flow::Flow::build(&tir, &pool)],
+        &pool,
+        &mut sink,
+    );
+    let schedule = take_function_sidecar(&mut sidecar, tir.decl);
+    assert!(
+        schedule.drops.iter().any(|drop| drop.target == call),
+        "a discarded heap-producing root call must be released per iteration: {:?}",
+        schedule.drops
+    );
+}

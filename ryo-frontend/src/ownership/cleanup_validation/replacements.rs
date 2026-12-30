@@ -26,19 +26,32 @@ pub(crate) fn validate_displacement(ctx: &Ctx<'_>, summary: &mut ValidationSumma
             .flow
             .step_of(site)
             .and_then(|step| step.facts.write)
-            .filter(|write| {
-                owner == super::super::Owner(write.place)
-                    && ctx.own.replaced_read_homes.contains(&write.place)
+            .filter(|write| owner == super::super::Owner(write.place))
+            .and_then(|write| {
+                ctx.own
+                    .generation_before_write
+                    .get(&site)
+                    .filter(|generations| {
+                        generations.len() > 1 || ctx.own.replaced_read_homes.contains(&write.place)
+                    })
             })
-            .and_then(|_| ctx.own.generation_before_write.get(&site).copied())
-            .unwrap_or_else(|| owner.value(ctx.flow));
-        let released = ctx
+            .cloned()
+            .unwrap_or_else(|| super::super::GenerationSet::from([owner.value(ctx.flow)]));
+        let free = ctx
             .sidecar
             .free_on_reassign
             .get(site.index())
             .copied()
-            .flatten()
-            == Some(expected);
+            .flatten();
+        let home = ctx.flow.step_of(site).and_then(|step| step.facts.write);
+        let released = |generation| {
+            free == Some(generation)
+                || ctx.sidecar.drops.iter().any(|drop| {
+                    drop.position == ryo_core::flow::DropPosition::BeforeStep { inst: site }
+                        && ((drop.target == generation && drop.binding.is_none())
+                            || home.is_some_and(|write| drop.binding == Some(write.place)))
+                })
+        };
         let consumed = ctx
             .sidecar
             .consumed_concat_lhs
@@ -47,8 +60,8 @@ pub(crate) fn validate_displacement(ctx: &Ctx<'_>, summary: &mut ValidationSumma
             .flatten()
             .is_some();
         debug_assert!(
-            released || consumed,
-            "displacement: the reassign at {site:?} displaces {owner:?} but names no              release (free_on_reassign missing, not a consumed concat) — the old              generation leaks"
+            consumed || expected.iter().copied().all(released),
+            "displacement: the reassign at {site:?} displaces {owner:?} but names no release for every generation in {expected:?}"
         );
     }
 }

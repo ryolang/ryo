@@ -9,6 +9,40 @@ pub(super) struct Graph {
     pub predecessors: Vec<Vec<BlockId>>,
 }
 
+trait GraphView {
+    fn len(&self) -> usize;
+    fn successors(&self, block: BlockId) -> &[BlockId];
+    fn predecessors(&self, block: BlockId) -> &[BlockId];
+}
+
+impl GraphView for Graph {
+    fn len(&self) -> usize {
+        self.successors.len()
+    }
+
+    fn successors(&self, block: BlockId) -> &[BlockId] {
+        &self.successors[block.0 as usize]
+    }
+
+    fn predecessors(&self, block: BlockId) -> &[BlockId] {
+        &self.predecessors[block.0 as usize]
+    }
+}
+
+impl GraphView for Flow {
+    fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn successors(&self, block: BlockId) -> &[BlockId] {
+        Flow::successors(self, block)
+    }
+
+    fn predecessors(&self, block: BlockId) -> &[BlockId] {
+        Flow::predecessors(self, block)
+    }
+}
+
 fn block_count(flow: &Flow) -> Result<usize, String> {
     if flow.blocks.is_empty() || flow.entry.0 as usize >= flow.blocks.len() {
         return Err("Flow has no valid entry block".into());
@@ -103,6 +137,10 @@ pub(super) fn refresh_graph(flow: &mut Flow) -> Result<(), String> {
 impl Flow {
     pub(crate) fn rebuild_derived(&mut self) -> Result<(), String> {
         refresh_graph(self)?;
+        self.rebuild_derived_from_current_graph()
+    }
+
+    pub(super) fn rebuild_derived_from_current_graph(&mut self) -> Result<(), String> {
         self.rebuild_instruction_locations()?;
         self.uses = self.build_use_table()?;
         self.rebuild_step_facts()?;
@@ -182,7 +220,7 @@ impl Flow {
 }
 
 fn validate_write_declarations(flow: &Flow) -> Result<(), String> {
-    let dominators = dominators(&graph(flow)?, flow.entry)?;
+    let mut dominator_state = None;
     for step in &flow.steps {
         let Some(write) = step.facts.write else {
             continue;
@@ -193,39 +231,44 @@ fn validate_write_declarations(flow: &Flow) -> Result<(), String> {
                 step.inst
             ));
         };
-        if !dominators.reachable[write_block.0 as usize] {
-            continue;
-        }
-        if write.kind == super::WriteKind::Init
-            && let Place::Local { decl, .. } = flow.place(write.place)
-            && *decl != step.inst
-        {
-            return Err(format!(
-                "Flow declaration {:?} does not match home declaration {decl:?}",
-                step.inst
-            ));
-        }
+        let init_mismatch = write.kind == super::WriteKind::Init
+            && matches!(flow.place(write.place), Place::Local { decl, .. } if *decl != step.inst);
         let declaration = match flow.place(write.place) {
             Place::Param { .. } => continue,
             Place::Local { decl, .. } | Place::Token { inst: decl, .. } => *decl,
             Place::LoopVar { loop_inst, .. } => *loop_inst,
             Place::Temp { .. } | Place::MatchResult { .. } | Place::View { .. } => continue,
         };
-        let Some(declaration_block) = flow
+        let declaration_block = flow
             .step_block_of(declaration)
-            .or_else(|| flow.term_block_of(declaration))
-        else {
+            .or_else(|| flow.term_block_of(declaration));
+        let ordered_in_block = declaration_block == Some(write_block)
+            && flow.order_of(declaration).unwrap_or(u32::MAX)
+                <= flow.order_of(step.inst).unwrap_or(0);
+        if !init_mismatch && ordered_in_block {
+            continue;
+        }
+        if dominator_state.is_none() {
+            dominator_state = Some(dominators(flow, flow.entry)?);
+        }
+        let dominators = dominator_state.as_ref().expect("dominators initialized");
+        if !dominators.reachable[write_block.0 as usize] {
+            continue;
+        }
+        if init_mismatch {
+            let Place::Local { decl, .. } = flow.place(write.place) else {
+                unreachable!("init mismatch requires a local declaration")
+            };
             return Err(format!(
-                "Flow write target declaration {declaration:?} does not dominate {:?}",
+                "Flow declaration {:?} does not match home declaration {decl:?}",
                 step.inst
             ));
-        };
-        if !dominators.reachable[declaration_block.0 as usize]
-            || !dominators.contains(declaration_block, write_block)
-            || (declaration_block == write_block
-                && flow.order_of(declaration).unwrap_or(u32::MAX)
-                    > flow.order_of(step.inst).unwrap_or(0))
-        {
+        }
+        if declaration_block.is_none_or(|declaration_block| {
+            !dominators.reachable[declaration_block.0 as usize]
+                || !dominators.contains(declaration_block, write_block)
+                || (declaration_block == write_block && !ordered_in_block)
+        }) {
             return Err(format!(
                 "Flow write target declaration {declaration:?} does not dominate {:?}",
                 step.inst
@@ -315,15 +358,14 @@ impl Dominators {
     }
 }
 
-fn reverse_postorder(graph: &Graph, entry: BlockId) -> Vec<BlockId> {
-    let mut seen = vec![false; graph.successors.len()];
+fn reverse_postorder<G: GraphView>(graph: &G, entry: BlockId) -> Vec<BlockId> {
+    let mut seen = vec![false; graph.len()];
     let mut postorder = Vec::new();
     let mut stack = vec![(entry, 0usize)];
     seen[entry.0 as usize] = true;
     while let Some((block, next)) = stack.last_mut() {
-        let index = block.0 as usize;
-        if *next < graph.successors[index].len() {
-            let successor = graph.successors[index][*next];
+        if *next < graph.successors(*block).len() {
+            let successor = graph.successors(*block)[*next];
             *next += 1;
             if !seen[successor.0 as usize] {
                 seen[successor.0 as usize] = true;
@@ -355,8 +397,8 @@ fn intersect(
     first
 }
 
-fn dominators(graph: &Graph, entry: BlockId) -> Result<Dominators, String> {
-    let count = graph.successors.len();
+fn dominators<G: GraphView>(graph: &G, entry: BlockId) -> Result<Dominators, String> {
+    let count = graph.len();
     let rpo = reverse_postorder(graph, entry);
     let mut order = vec![usize::MAX; count];
     let mut reachable = vec![false; count];
@@ -371,7 +413,7 @@ fn dominators(graph: &Graph, entry: BlockId) -> Result<Dominators, String> {
         for &block in rpo.iter().skip(1) {
             let index = block.0 as usize;
             let mut new_idom = BlockId::NONE;
-            for &pred in &graph.predecessors[index] {
+            for &pred in graph.predecessors(block) {
                 if idom[pred.0 as usize] == BlockId::NONE {
                     continue;
                 }

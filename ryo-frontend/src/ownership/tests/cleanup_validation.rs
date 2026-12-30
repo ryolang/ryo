@@ -793,7 +793,7 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::TransferReturn)
-        .map(|(place, event)| (place, *event))
+        .map(|(place, event)| (place, event.clone()))
         .expect("returning s creates a return-transfer event");
     let (place, mut release) = transfer;
     release.kind = cv::EventKind::Destroy;
@@ -854,7 +854,7 @@ fn path_double_destruction_checks_same_block_reentry() {
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::Destroy)
-        .map(|(place, event)| (place, *event))
+        .map(|(place, event)| (place, event.clone()))
         .expect("the allocated string has a scheduled release");
     let table = cv::generation_table(&FlowRegions::new(&flow), &flow, pool, &index, &sc);
     let roots = cv::place_roots(
@@ -904,7 +904,7 @@ fn path_double_destruction_checks_same_block_reentry() {
         })
         .expect("the loop body has a cyclic block with two uncut ordinals");
 
-    let mut first = template;
+    let mut first = template.clone();
     first.point = cv::Point { block, ordinal: 0 };
     first.pos = DropPosition::BlockStart { block };
     let mut second = template;

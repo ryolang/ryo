@@ -239,16 +239,16 @@ struct ConvergedLoop {
 // Moved (Moved absorbing; the join never distinguishes Valid vs Borrowed
 // once merged — entry first-observed wins — so the two form one class
 // below Moved), product-ordered over the owner set; plus live-projection
-// sets under union (membership grows in one direction only); plus the
-// first-wins home/binding maps (see `BranchState` — the four
-// merge-mutated fields).
+// and current-generation sets under union (membership grows in one
+// direction only); plus first-wins current owners (see `BranchState` — the
+// five merge-mutated fields).
 //
 // Operator monotonicity. Each pass merges `entry ⊔ post-body` with
 // `merge_loop_plain`: any-Moved-wins adds Moved-ness and inserts missing
-// keys; projections union; the maps keep the entry side. The four maps
-// (states, current_owner, live_projections) therefore
-// ASCEND the product order (never removes a Moved, never shrinks a
-// projection set, never changes a seated home).
+// keys; projections and generations union; current owners keep the entry
+// side. The five fields therefore ASCEND the product order (never removes
+// a Moved, never shrinks a projection or generation set, never changes a
+// seated home).
 //
 // Convergence test. `differ` compares the PREVIOUS entry against the
 // MERGED state now in `own` — the state the iteration actually feeds

@@ -1472,3 +1472,518 @@ fn direct_parameter_call_read_is_not_dead_store() {
         "a direct parameter operand is a real read, not W0001: {diags:?}"
     );
 }
+
+#[test]
+fn repeated_direct_parameter_writes_keep_generation_move_states_distinct() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let params = vec![
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(1),
+            pool.intern_str("q"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(2),
+            pool.intern_str("r0"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(3),
+            pool.intern_str("r1"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let p = ryo_core::tir::BindingId::from_index(0);
+    let first_saved = test_declare(&mut builder, pool.intern_str("first_saved"), str_ty, false);
+    let second_saved = test_declare(&mut builder, pool.intern_str("second_saved"), str_ty, false);
+    let p_value = builder.var(p, str_ty, span);
+    let direct_declaration = builder.var_decl(x, true, str_ty, TirRef::param(0), span);
+    let declaration = builder.var_decl(x, true, str_ty, p_value, span);
+    let first_read = builder.var(x, str_ty, span);
+    let first_statement = builder.unary(TirTag::ExprStmt, void, first_read, span);
+    let r_value = builder.var(BindingId::from_index(2), str_ty, span);
+    let first_replacement = builder.assign(x, str_ty, r_value, span);
+    let direct_first_replacement = builder.assign(x, str_ty, TirRef::param(2), span);
+    let current_first = builder.var(x, str_ty, span);
+    let first_declaration = builder.var_decl(first_saved, false, str_ty, current_first, span);
+    let replacement_first = builder.var_decl(first_saved, false, str_ty, first_read, span);
+    let q_value = builder.var(BindingId::from_index(1), str_ty, span);
+    let parameter_reseat = builder.assign(p, str_ty, q_value, span);
+    let direct_parameter_reseat = builder.assign(p, str_ty, TirRef::param(1), span);
+    let second_p_value = builder.var(p, str_ty, span);
+    let second_declaration = builder.assign(x, str_ty, second_p_value, span);
+    let direct_second_declaration = builder.assign(x, str_ty, TirRef::param(0), span);
+    let second_read = builder.var(x, str_ty, span);
+    let second_statement = builder.unary(TirTag::ExprStmt, void, second_read, span);
+    let second_r_value = builder.var(BindingId::from_index(3), str_ty, span);
+    let second_replacement = builder.assign(x, str_ty, second_r_value, span);
+    let direct_second_replacement = builder.assign(x, str_ty, TirRef::param(3), span);
+    let current_second = builder.var(x, str_ty, span);
+    let second_saved_declaration =
+        builder.var_decl(second_saved, false, str_ty, current_second, span);
+    let replacement_second = builder.var_decl(second_saved, false, str_ty, second_read, span);
+    let final_read = builder.var(x, str_ty, span);
+    let final_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[
+        declaration,
+        first_statement,
+        first_replacement,
+        first_declaration,
+        parameter_reseat,
+        second_declaration,
+        second_statement,
+        second_replacement,
+        second_saved_declaration,
+        final_call,
+    ]);
+    let flow = Flow::build(&tir, &pool);
+    let replacements = [
+        (declaration, direct_declaration),
+        (first_replacement, direct_first_replacement),
+        (first_declaration, replacement_first),
+        (parameter_reseat, direct_parameter_reseat),
+        (second_declaration, direct_second_declaration),
+        (second_replacement, direct_second_replacement),
+        (second_saved_declaration, replacement_second),
+    ];
+    let mut transform = flow.transform();
+    for (target, replacement) in replacements {
+        transform = transform.replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        );
+    }
+    let flow = transform
+        .finish(&pool)
+        .expect("repeated direct parameter writes must publish");
+    flow.require_available(&pool)
+        .expect("repeated direct parameter writes must remain available");
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "each direct-write generation must move independently: {diags:?}"
+    );
+    #[cfg(debug_assertions)]
+    {
+        let own = super::super::cleanup_validation::take_test_ownership(tir.name)
+            .expect("captured ownership");
+        let moved = own
+            .displaced_generation_states
+            .values()
+            .filter(|state| matches!(state, OwnerState::Moved { .. }))
+            .count();
+        assert_eq!(moved, 2, "both direct-write generations must be consumed");
+    }
+}
+
+#[test]
+fn both_arm_replacements_preserve_all_joined_generations() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let mut params: Vec<_> = (0..5)
+        .map(|index| {
+            TirParam::new(
+                BindingId::from_index(index),
+                pool.intern_str(&format!("p{index}")),
+                str_ty,
+                ParamMode::Move,
+                span,
+            )
+        })
+        .collect();
+    params.push(TirParam::new(
+        BindingId::from_index(5),
+        pool.intern_str("condition"),
+        bool_ty,
+        ParamMode::Borrow,
+        span,
+    ));
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let saved = test_declare(&mut builder, pool.intern_str("saved"), str_ty, false);
+    let p0 = builder.var(BindingId::from_index(0), str_ty, span);
+    let direct_declaration = builder.var_decl(x, true, str_ty, TirRef::param(0), span);
+    let declaration = builder.var_decl(x, true, str_ty, p0, span);
+    let p1 = builder.var(BindingId::from_index(1), str_ty, span);
+    let p1_assignment = builder.assign(x, str_ty, p1, span);
+    let direct_p1_assignment = builder.assign(x, str_ty, TirRef::param(1), span);
+    let p2 = builder.var(BindingId::from_index(2), str_ty, span);
+    let p2_assignment = builder.assign(x, str_ty, p2, span);
+    let direct_p2_assignment = builder.assign(x, str_ty, TirRef::param(2), span);
+    let condition = builder.var(BindingId::from_index(5), bool_ty, span);
+    let branch = builder.if_stmt(
+        condition,
+        &[p1_assignment],
+        &[],
+        Some(&[p2_assignment]),
+        void,
+        span,
+    );
+    let saved_read = builder.var(x, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let p3 = builder.var(BindingId::from_index(3), str_ty, span);
+    let p3_assignment = builder.assign(x, str_ty, p3, span);
+    let direct_p3_assignment = builder.assign(x, str_ty, TirRef::param(3), span);
+    let current_read = builder.var(x, str_ty, span);
+    let saved_declaration = builder.var_decl(saved, false, str_ty, current_read, span);
+    let replacement_declaration = builder.var_decl(saved, false, str_ty, saved_read, span);
+    let final_read = builder.var(x, str_ty, span);
+    let final_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[
+        declaration,
+        branch,
+        saved_statement,
+        p3_assignment,
+        saved_declaration,
+        final_call,
+    ]);
+    let flow = Flow::build(&tir, &pool);
+    let replacements = [
+        (declaration, direct_declaration),
+        (p1_assignment, direct_p1_assignment),
+        (p2_assignment, direct_p2_assignment),
+        (p3_assignment, direct_p3_assignment),
+        (saved_declaration, replacement_declaration),
+    ];
+    let mut transform = flow.transform();
+    for (target, replacement) in replacements {
+        transform = transform.replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        );
+    }
+    let flow = transform
+        .finish(&pool)
+        .expect("both-arm replacements must publish");
+    flow.require_available(&pool)
+        .expect("both-arm replacements must remain available");
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "the joined replacements and final generation must be valid: {diags:?}"
+    );
+    #[cfg(debug_assertions)]
+    {
+        let own = super::super::cleanup_validation::take_test_ownership(tir.name)
+            .expect("captured ownership");
+        let moved = own
+            .displaced_generation_states
+            .values()
+            .filter(|state| matches!(state, OwnerState::Moved { .. }))
+            .count();
+        assert_eq!(
+            moved, 2,
+            "both p1 and p2 must move independently, not pre-branch p0"
+        );
+    }
+}
+
+#[test]
+fn cross_arm_intermediate_generation_is_dropped_only_where_established() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let params = vec![
+        TirParam::new(
+            BindingId::from_index(0),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(1),
+            pool.intern_str("q"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(2),
+            pool.intern_str("r"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            BindingId::from_index(3),
+            pool.intern_str("condition"),
+            bool_ty,
+            ParamMode::Borrow,
+            span,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let saved = test_declare(&mut builder, pool.intern_str("saved"), str_ty, false);
+    let p = builder.var(BindingId::from_index(0), str_ty, span);
+    let declaration = builder.var_decl(x, true, str_ty, p, span);
+    let direct_declaration = builder.var_decl(x, true, str_ty, TirRef::param(0), span);
+    let q = builder.var(BindingId::from_index(1), str_ty, span);
+    let q_assignment = builder.assign(x, str_ty, q, span);
+    let direct_q_assignment = builder.assign(x, str_ty, TirRef::param(1), span);
+    let saved_read = builder.var(x, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let r = builder.var(BindingId::from_index(2), str_ty, span);
+    let r_assignment = builder.assign(x, str_ty, r, span);
+    let direct_r_assignment = builder.assign(x, str_ty, TirRef::param(2), span);
+    let current_read = builder.var(x, str_ty, span);
+    let saved_declaration = builder.var_decl(saved, false, str_ty, current_read, span);
+    let replacement_declaration = builder.var_decl(saved, false, str_ty, saved_read, span);
+    let condition = builder.var(BindingId::from_index(3), bool_ty, span);
+    let branch = builder.if_stmt(
+        condition,
+        &[
+            q_assignment,
+            saved_statement,
+            r_assignment,
+            saved_declaration,
+        ],
+        &[],
+        None,
+        void,
+        span,
+    );
+    let final_read = builder.var(x, str_ty, span);
+    let final_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, branch, final_call]);
+    let flow = Flow::build(&tir, &pool);
+    let replacements = [
+        (declaration, direct_declaration),
+        (q_assignment, direct_q_assignment),
+        (r_assignment, direct_r_assignment),
+        (saved_declaration, replacement_declaration),
+    ];
+    let mut transform = flow.transform();
+    for (target, replacement) in replacements {
+        transform = transform.replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        );
+    }
+    let flow = transform
+        .finish(&pool)
+        .expect("cross-arm intermediate generation must publish");
+    flow.require_available(&pool)
+        .expect("cross-arm intermediate generation must remain available");
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "the arm-local saved generation must be valid: {:?}",
+        sink.into_diags()
+    );
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let else_block = flow.branch_arm_blocks(branch).else_block;
+    assert!(
+        !cleanup.drops.iter().any(|drop| {
+            drop.target == ValueId::from_tir(q_assignment)
+                && drop.position
+                    == ryo_core::flow::DropPosition::PreTerminator { block: else_block }
+        }),
+        "the unchanged arm never establishes q and must not release it: {:?}",
+        cleanup.drops
+    );
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "the establishing arm must retain complete saved-generation cleanup: {cleanup:?}"
+        );
+    }
+    let saved_home = flow.local_of_decl(saved_declaration).expect("saved home");
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("cross-arm cleanup plan");
+    assert!(
+        plan.releases.iter().any(|release| {
+            release.storage == ryo_core::flow::cleanup::ReleaseStorage::Binding(saved_home)
+                && analysis
+                    .current_generations_at(release.point, saved_home)
+                    .is_ok_and(|generations| generations.contains(&ValueId::from_tir(q_assignment)))
+        }),
+        "the moving arm must still release q through saved: {:?}",
+        plan.releases
+    );
+}
+
+#[test]
+fn both_arm_replacements_displace_current_home_once() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = Span::EMPTY;
+    let mut params: Vec<_> = (0..4)
+        .map(|index| {
+            TirParam::new(
+                BindingId::from_index(index),
+                pool.intern_str(&format!("p{index}")),
+                str_ty,
+                ParamMode::Move,
+                span,
+            )
+        })
+        .collect();
+    params.push(TirParam::new(
+        BindingId::from_index(4),
+        pool.intern_str("condition"),
+        bool_ty,
+        ParamMode::Borrow,
+        span,
+    ));
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let x = test_declare(&mut builder, pool.intern_str("x"), str_ty, true);
+    let p0 = builder.var(BindingId::from_index(0), str_ty, span);
+    let declaration = builder.var_decl(x, true, str_ty, p0, span);
+    let direct_declaration = builder.var_decl(x, true, str_ty, TirRef::param(0), span);
+    let p1 = builder.var(BindingId::from_index(1), str_ty, span);
+    let p1_assignment = builder.assign(x, str_ty, p1, span);
+    let direct_p1_assignment = builder.assign(x, str_ty, TirRef::param(1), span);
+    let p2 = builder.var(BindingId::from_index(2), str_ty, span);
+    let p2_assignment = builder.assign(x, str_ty, p2, span);
+    let direct_p2_assignment = builder.assign(x, str_ty, TirRef::param(2), span);
+    let condition = builder.var(BindingId::from_index(4), bool_ty, span);
+    let branch = builder.if_stmt(
+        condition,
+        &[p1_assignment],
+        &[],
+        Some(&[p2_assignment]),
+        void,
+        span,
+    );
+    let p3 = builder.var(BindingId::from_index(3), str_ty, span);
+    let p3_assignment = builder.assign(x, str_ty, p3, span);
+    let direct_p3_assignment = builder.assign(x, str_ty, TirRef::param(3), span);
+    let final_read = builder.var(x, str_ty, span);
+    let final_call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[declaration, branch, p3_assignment, final_call]);
+    let flow = Flow::build(&tir, &pool);
+    let replacements = [
+        (declaration, direct_declaration),
+        (p1_assignment, direct_p1_assignment),
+        (p2_assignment, direct_p2_assignment),
+        (p3_assignment, direct_p3_assignment),
+    ];
+    let mut transform = flow.transform();
+    for (target, replacement) in replacements {
+        transform = transform.replace_value(
+            ValueId::from_tir(target),
+            flow.values().inst(ValueId::from_tir(replacement)).data,
+        );
+    }
+    let flow = transform
+        .finish(&pool)
+        .expect("joined displacement must publish");
+    flow.require_available(&pool)
+        .expect("joined displacement must remain available");
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "all joined generations must remain valid: {:?}",
+        sink.into_diags()
+    );
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let home = flow.local_of_decl(declaration).expect("x home");
+    let drop = cleanup
+        .drops
+        .iter()
+        .position(|drop| {
+            drop.position
+                == ryo_core::flow::DropPosition::BeforeStep {
+                    inst: ValueId::from_tir(p3_assignment),
+                }
+                && drop.binding == Some(home)
+        })
+        .expect("one current-home release must cover the joined overwrite");
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &cleanup, &pool)
+        .expect("joined displacement cleanup plan");
+    let released: GenerationSet = plan
+        .releases_for(drop)
+        .flat_map(|release| {
+            analysis
+                .current_generations_at(release.point, home)
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        released,
+        GenerationSet::from([ValueId::from_tir(declaration)]),
+        "direct parameter replacements share the current-home generation: {:?}",
+        plan.releases
+    );
+    assert_eq!(
+        plan.releases_for(drop).count(),
+        1,
+        "one dynamic current-home release must cover both incoming arms"
+    );
+    assert!(
+        cleanup.free_on_reassign[ValueId::from_tir(p3_assignment).index()].is_none(),
+        "the current-home drop replaces the single-target displacement free"
+    );
+}

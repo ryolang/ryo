@@ -203,7 +203,7 @@ fn aliased_binding_less_releases_share_generation_identity() {
         .values()
         .flatten()
         .filter(|event| event.target == first || event.target == second)
-        .map(|event| event.generation)
+        .map(|event| event.generation.clone())
         .collect();
     assert_eq!(
         generations.len(),

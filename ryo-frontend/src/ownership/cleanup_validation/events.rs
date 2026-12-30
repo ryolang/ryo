@@ -16,16 +16,16 @@ use ryo_core::flow::{DropPosition, Flow, Place, PlaceId, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
-use std::collections::HashMap;
-#[derive(Clone, Copy, Debug)]
+use std::collections::{BTreeSet, HashMap};
+#[derive(Clone, Debug)]
 pub(crate) struct Event {
     pub(crate) point: Point,
     pub(crate) target: ValueId,
     pub(crate) kind: EventKind,
     pub(crate) pos: DropPosition,
     pub(crate) exact: bool,
-    /// The single generation released here, when seat analysis proves it.
-    pub(crate) generation: Option<ValueId>,
+    /// All generation identities that can refer to the released storage.
+    pub(crate) generation: Option<BTreeSet<ValueId>>,
     /// Sub-identity for FIELD-targeted releases: two events naming
     /// different fields of one aggregate (or a field and the whole)
     /// free DIFFERENT buffers — never a double-free pair. `None` = the
@@ -266,8 +266,7 @@ impl EventCollector<'_> {
                                 .release_generations_at(release.point, place, fp)
                                 .ok()?,
                         };
-                        (generations.len() == 1)
-                            .then(|| generations.iter().next().copied().expect("one generation"))
+                        (!generations.is_empty()).then_some(generations)
                     }),
                     field: field_key(regions, fp.target),
                 },

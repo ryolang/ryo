@@ -17,12 +17,13 @@
 
 use super::FlowRegions;
 use super::{
-    BorrowedAction, HazardKind, Owner, OwnerState, Ownership, PromoCandidate, analyze_destructure,
-    analyze_enum_lit, analyze_loop, analyze_match_switch, check_field_target_projected,
-    check_source_projected, check_use_moved, consume_for_assignment, consume_struct_lit_fields,
-    consume_underlying, consumed_binding_name, drain_dying_views, field_path_of, needs_tracking,
-    owner_name_for_diag, owner_sort_key, parameter_owner_place, projection_root, push_unique,
-    record_return_epilogue, register_projection, rule7_owner_name, struct_base_name, struct_root,
+    BorrowedAction, GenerationSet, HazardKind, Owner, OwnerState, Ownership, PromoCandidate,
+    analyze_destructure, analyze_enum_lit, analyze_loop, analyze_match_switch,
+    check_field_target_projected, check_source_projected, check_use_moved, consume_for_assignment,
+    consume_struct_lit_fields, consume_underlying, consumed_binding_name, drain_dying_views,
+    field_path_of, needs_tracking, owner_name_for_diag, owner_sort_key, parameter_owner_place,
+    projection_root, push_unique, record_return_epilogue, register_projection, rule7_owner_name,
+    struct_base_name, struct_root,
 };
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
@@ -235,7 +236,7 @@ impl SavedReadUses {
     fn used_after(
         &self,
         replacement_order: u32,
-        generation_at_read: &[Option<ValueId>],
+        generation_at_read: &[Option<GenerationSet>],
         current_generation: ValueId,
     ) -> bool {
         let index = self
@@ -245,7 +246,10 @@ impl SavedReadUses {
             && self.latest_before[index - 1] > replacement_order
             && self.reads[..index].iter().any(|&(_, latest_use, read, _)| {
                 latest_use > replacement_order
-                    && Ownership::dense_get(generation_at_read, read) == Some(current_generation)
+                    && generation_at_read
+                        .get(read.index())
+                        .and_then(Option::as_ref)
+                        .is_some_and(|generations| generations.contains(&current_generation))
             })
     }
 
@@ -976,30 +980,68 @@ impl<'a> Walk<'a> {
                         "mutate",
                         Some(self.regions.binding_name(view.id)),
                     );
-                    let old_generation = own
-                        .current_generations
-                        .get(&home)
+                    let old_generations = if old_owner == Owner(home)
+                        || own.replaced_read_homes.contains(&home)
+                    {
+                        own.current_generations
+                            .get(&home)
+                            .cloned()
+                            .unwrap_or_else(|| GenerationSet::from([old_owner.value(self.flow)]))
+                    } else {
+                        GenerationSet::from([old_owner.value(self.flow)])
+                    };
+                    let displaced_generations: GenerationSet = old_generations
+                        .iter()
                         .copied()
-                        .unwrap_or_else(|| old_owner.value(self.flow));
-                    own.generation_before_write.insert(r, old_generation);
-                    let displacement_target =
-                        if old_owner == Owner(home) && own.replaced_read_homes.contains(&home) {
-                            old_generation
+                        .filter(|&generation| !self.saved_read_used_after(own, home, r, generation))
+                        .collect();
+                    if !displaced_generations.is_empty() {
+                        own.generation_before_write
+                            .insert(r, displaced_generations.clone());
+                        if displaced_generations.len() == 1 {
+                            let old_generation = *displaced_generations
+                                .first()
+                                .expect("one displaced generation");
+                            let displacement_target = if old_owner == Owner(home)
+                                && own.replaced_read_homes.contains(&home)
+                            {
+                                old_generation
+                            } else {
+                                old_owner.value(self.flow)
+                            };
+                            // `tirref` (not `inst_tirref`): an inout param's old
+                            // owner is a `Param`, resolved here to its virtual
+                            // ref — codegen caches that ref's repr at the
+                            // prologue.
+                            sidecar.free_on_reassign[r.index()] = Some(displacement_target);
                         } else {
-                            old_owner.value(self.flow)
-                        };
-                    if !self.saved_read_used_after(own, home, r, old_generation) {
-                        // `tirref` (not `inst_tirref`): an inout param's old
-                        // owner is a `Param`, resolved here to its virtual
-                        // ref — codegen caches that ref's repr at the
-                        // prologue.
-                        sidecar.free_on_reassign[r.index()] = Some(displacement_target);
+                            let releases_whole_home = displaced_generations == old_generations;
+                            let targets: Vec<_> = if releases_whole_home {
+                                vec![old_owner.value(self.flow)]
+                            } else {
+                                displaced_generations.into_iter().collect()
+                            };
+                            for target in targets {
+                                let drop = ryo_core::flow::DropOp {
+                                    position: ryo_core::flow::DropPosition::BeforeStep { inst: r },
+                                    target,
+                                    binding: releases_whole_home.then_some(home),
+                                    span: self.regions.span(r),
+                                };
+                                if !sidecar.drops.contains(&drop) {
+                                    sidecar.drops.push(drop);
+                                }
+                            }
+                        }
                         // Consuming concat: `s = s + suffix` where the lhs
                         // Var resolves to the dying owner and the rhs is a
                         // different owner.
                         let old_valid =
                             matches!(own.states.get(&old_owner), Some(OwnerState::Valid));
-                        if old_valid && !view.value.is_param() {
+                        if old_valid
+                            && sidecar.free_on_reassign[r.index()].is_some()
+                            && !view.value.is_param()
+                        {
                             let value_inst = self.regions.inst(view.value);
                             if matches!(value_inst.tag, TirTag::StrConcat | TirTag::BytesConcat)
                                 && let TirData::BinOp { lhs, rhs } = value_inst.data
@@ -1695,12 +1737,12 @@ impl<'a> Walk<'a> {
                 .is_some_and(|reads| reads.was_replaced(self.order(r)))
             {
                 own.replaced_read_homes.insert(read);
-                let generation = own
+                let generations = own
                     .current_generations
                     .get(&read)
-                    .copied()
-                    .unwrap_or_else(|| owner.value(self.flow));
-                Ownership::dense_set(&mut own.generation_at_read, r, generation);
+                    .cloned()
+                    .unwrap_or_else(|| GenerationSet::from([owner.value(self.flow)]));
+                Ownership::dense_set(&mut own.generation_at_read, r, generations);
             }
         } else if self.pool.is_view(inst.ty) {
             // P4 lift (final spec §3.2): record the read; when it is
@@ -1718,14 +1760,14 @@ impl<'a> Walk<'a> {
                 own.pending_dying.push(owner);
             }
         }
-        let last_use_key = |owner: Owner| {
+        let last_use_keys = |owner: Owner| {
             if owner == Owner(read) && own.replaced_read_homes.contains(&read) {
                 own.current_generations
                     .get(&read)
-                    .copied()
-                    .unwrap_or_else(|| owner.value(self.flow))
+                    .cloned()
+                    .unwrap_or_else(|| GenerationSet::from([owner.value(self.flow)]))
             } else {
-                owner.value(self.flow)
+                GenerationSet::from([owner.value(self.flow)])
             }
         };
         // Last-use recording (old `collect_last_uses` semantics): by
@@ -1741,7 +1783,9 @@ impl<'a> Walk<'a> {
                 // plain insert.
                 self.last_read_by_name.insert(name, r);
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    self.last_use.insert(last_use_key(o), r);
+                    for key in last_use_keys(o) {
+                        self.last_use.insert(key, r);
+                    }
                 }
             } else {
                 // Dead continuation blocks walk after everything but
@@ -1757,13 +1801,14 @@ impl<'a> Walk<'a> {
                     self.last_read_by_name.insert(name, r);
                 }
                 if let Some(o) = Ownership::dense_get(&own.owner_at_read, r) {
-                    let key = last_use_key(o);
-                    let later = match self.last_use.get(&key) {
-                        Some(&cur) => self.order(cur) < order,
-                        None => true,
-                    };
-                    if later {
-                        self.last_use.insert(key, r);
+                    for key in last_use_keys(o) {
+                        let later = match self.last_use.get(&key) {
+                            Some(&cur) => self.order(cur) < order,
+                            None => true,
+                        };
+                        if later {
+                            self.last_use.insert(key, r);
+                        }
                     }
                 }
             }

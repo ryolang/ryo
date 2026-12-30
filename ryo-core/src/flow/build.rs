@@ -1405,13 +1405,14 @@ impl FlowBuilder<'_> {
     ) -> Result<Flow, String> {
         // Computed before the struct is consumed by moves below.
         let branch_if = self.branch_if_map();
+        let source_stamp = self.tir.representation_stamp();
         // Single-block bodies need no separate reachability pass: the
         // entry block is trivially reachable.
         if self.blocks.len() == 1 {
             let mut flow = Flow {
                 identity: crate::artifact::ArtifactId::fresh(),
                 source_body: self.tir.identity(),
-                source_stamp: self.tir.representation_stamp(),
+                source_stamp,
                 content_stamp: 0,
                 source_execution_stamp: 0,
                 layout_context: self.pool.identity(),
@@ -1427,7 +1428,7 @@ impl FlowBuilder<'_> {
                     .collect(),
                 joins: self.joins,
                 join_args: self.join_args,
-                values: super::ValueTable::from_tir(self.tir),
+                values: super::ValueTable::from_tir_with_stamp(self.tir, source_stamp),
                 places: self
                     .places
                     .into_iter()
@@ -1449,12 +1450,12 @@ impl FlowBuilder<'_> {
                 uses: super::UseTable::default(),
                 token_places: self.token_places,
                 branch_arms: self.branch_arms,
-                branch_if: branch_if.clone(),
+                branch_if,
                 term_payload: self.term_payload,
                 place_write_ranges: Vec::new(),
                 place_write_list: Vec::new(),
             };
-            flow.rebuild_derived()?;
+            flow.rebuild_derived_from_current_graph()?;
             flow.content_stamp = flow.representation_stamp();
             flow.source_execution_stamp = flow.content_stamp;
             flow.validate(self.tir, self.pool);
@@ -1576,7 +1577,7 @@ impl FlowBuilder<'_> {
         let mut flow = Flow {
             identity: crate::artifact::ArtifactId::fresh(),
             source_body: self.tir.identity(),
-            source_stamp: self.tir.representation_stamp(),
+            source_stamp,
             content_stamp: 0,
             source_execution_stamp: 0,
             layout_context: self.pool.identity(),
@@ -1592,7 +1593,7 @@ impl FlowBuilder<'_> {
                 .collect(),
             joins: self.joins,
             join_args: self.join_args,
-            values: super::ValueTable::from_tir(self.tir),
+            values: super::ValueTable::from_tir_with_stamp(self.tir, source_stamp),
             places: self
                 .places
                 .into_iter()
@@ -1614,17 +1615,23 @@ impl FlowBuilder<'_> {
             uses: super::UseTable::default(),
             token_places: self.token_places,
             branch_arms: self.branch_arms,
-            branch_if: branch_if.clone(),
+            branch_if,
             term_payload: self.term_payload,
             place_write_ranges: Vec::new(),
             place_write_list: Vec::new(),
         };
+        let mut rewired = false;
         for (index, term) in flow.terms.iter_mut().enumerate() {
             if !visited[index] && matches!(term, Terminator::Goto { .. }) {
                 *term = Terminator::Unreachable;
+                rewired = true;
             }
         }
-        flow.rebuild_derived()?;
+        if rewired {
+            flow.rebuild_derived()?;
+        } else {
+            flow.rebuild_derived_from_current_graph()?;
+        }
         if has_literal_true_loop {
             refine_implicit_fallthrough(&mut flow, self.tir);
         }

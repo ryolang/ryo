@@ -38,7 +38,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         by_group
             .entry(root)
             .or_default()
-            .extend(evs.iter().copied());
+            .extend(evs.iter().cloned());
     }
     // Views per group: every view whose base chain reaches a member.
     // The view's FINAL USE bounds the base's earliest valid release.
@@ -57,7 +57,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         while let Some(next) = base_of(base) {
             base = next;
         }
-        let Some(root) = member_of.get(&base).copied() else {
+        let Some(root) = member_of.get(&base).cloned() else {
             continue;
         };
         let Place::View { producer, .. } = flow.place(view) else {
@@ -67,7 +67,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
             .own
             .view_last_use
             .get(producer.index())
-            .copied()
+            .cloned()
             .flatten()
         else {
             continue; // never read: projection lives to scope end
@@ -95,7 +95,11 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         ));
     }
     for (root, evs) in &by_group {
-        let releases: Vec<Event> = evs.iter().copied().filter(|e| e.is_release()).collect();
+        let releases: Vec<Event> = evs
+            .iter()
+            .filter(|event| event.is_release())
+            .cloned()
+            .collect();
         if releases.is_empty() {
             continue;
         }

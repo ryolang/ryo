@@ -1,5 +1,6 @@
 use super::{BlockId, Flow, ValueId};
 use crate::tir::TirTag;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UseKind {
@@ -16,34 +17,99 @@ pub struct UseSite {
 
 #[derive(Clone, Debug, Default)]
 pub struct UseTable {
-    by_value: Vec<Vec<UseSite>>,
-    by_param: Vec<Vec<UseSite>>,
+    by_value: Vec<Range<usize>>,
+    by_param: Vec<Range<usize>>,
+    sites: Vec<UseSite>,
 }
 
 impl UseTable {
     pub fn get(&self, value: ValueId) -> &[UseSite] {
-        if let Some(index) = value.as_param_index() {
-            return self.by_param.get(index as usize).map_or(&[], Vec::as_slice);
+        let range = if let Some(index) = value.as_param_index() {
+            self.by_param.get(index as usize)
+        } else {
+            self.by_value.get(value.index())
+        };
+        range.map_or(&[], |range| self.sites.get(range.clone()).unwrap_or(&[]))
+    }
+}
+
+struct UseTableBuilder {
+    by_value: Vec<usize>,
+    by_param: Vec<usize>,
+    indexed: Vec<(ValueId, UseSite)>,
+}
+
+impl UseTableBuilder {
+    fn new(values: usize, params: usize) -> Self {
+        Self {
+            by_value: vec![0; values],
+            by_param: vec![0; params],
+            indexed: Vec::new(),
         }
-        self.by_value.get(value.index()).map_or(&[], Vec::as_slice)
     }
 
     fn push(&mut self, value: ValueId, site: UseSite) -> Result<(), String> {
-        if let Some(index) = value.as_param_index() {
-            let uses = self
-                .by_param
+        let count = if let Some(index) = value.as_param_index() {
+            self.by_param
                 .get_mut(index as usize)
-                .ok_or_else(|| format!("Flow parameter index {index} is out of bounds"))?;
-            uses.push(site);
-            return Ok(());
-        }
-        let uses = self
-            .by_value
-            .get_mut(value.index())
-            .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
-        uses.push(site);
+                .ok_or_else(|| format!("Flow parameter index {index} is out of bounds"))?
+        } else {
+            self.by_value
+                .get_mut(value.index())
+                .ok_or_else(|| format!("Flow value {value:?} has no operation"))?
+        };
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| format!("Flow value {value:?} has too many uses"))?;
+        self.indexed.push((value, site));
         Ok(())
     }
+
+    fn finish(self) -> UseTable {
+        let mut total = 0;
+        let by_value = use_ranges(&self.by_value, &mut total);
+        let by_param = use_ranges(&self.by_param, &mut total);
+        debug_assert_eq!(total, self.indexed.len());
+        let mut value_cursors = self.by_value;
+        let mut param_cursors = self.by_param;
+        for (index, cursor) in value_cursors.iter_mut().enumerate() {
+            *cursor = by_value[index].start;
+        }
+        for (index, cursor) in param_cursors.iter_mut().enumerate() {
+            *cursor = by_param[index].start;
+        }
+
+        let mut slots = vec![None; self.indexed.len()];
+        for (value, site) in self.indexed {
+            let cursor = if let Some(index) = value.as_param_index() {
+                &mut param_cursors[index as usize]
+            } else {
+                &mut value_cursors[value.index()]
+            };
+            slots[*cursor] = Some(site);
+            *cursor += 1;
+        }
+        let sites = slots
+            .into_iter()
+            .map(|site| site.expect("every Flow use-site slot is initialized"))
+            .collect();
+        UseTable {
+            by_value,
+            by_param,
+            sites,
+        }
+    }
+}
+
+fn use_ranges(counts: &[usize], total: &mut usize) -> Vec<Range<usize>> {
+    counts
+        .iter()
+        .map(|&count| {
+            let start = *total;
+            *total += count;
+            start..*total
+        })
+        .collect()
 }
 
 impl Flow {
@@ -70,10 +136,8 @@ impl Flow {
     }
 
     pub(super) fn build_use_table(&self) -> Result<UseTable, String> {
-        let mut uses = UseTable {
-            by_value: vec![Vec::new(); self.values.instructions.len()],
-            by_param: vec![Vec::new(); self.values.params().len()],
-        };
+        let mut uses =
+            UseTableBuilder::new(self.values.instructions.len(), self.values.params().len());
         for step in &self.steps {
             self.record_operation_uses(&mut uses, step.inst)?;
         }
@@ -190,10 +254,14 @@ impl Flow {
                 )?;
             }
         }
-        Ok(uses)
+        Ok(uses.finish())
     }
 
-    fn record_operation_uses(&self, uses: &mut UseTable, user: ValueId) -> Result<(), String> {
+    fn record_operation_uses(
+        &self,
+        uses: &mut UseTableBuilder,
+        user: ValueId,
+    ) -> Result<(), String> {
         let mut index = 0u32;
         self.values.walk_operands(user, &mut |value| {
             uses.push(

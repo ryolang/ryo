@@ -599,6 +599,12 @@ fn liveness_step(
     {
         for &view_inst in view_insts.iter().flatten() {
             record_latest_read(flow, reads, view_inst, r);
+            let uses = flow.uses_of(r);
+            if uses.len() > 1 {
+                for usage in uses {
+                    record_latest_read(flow, reads, view_inst, usage.user);
+                }
+            }
         }
     }
     match inst.tag {

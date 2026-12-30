@@ -119,6 +119,10 @@ pub struct ValueTable {
 
 impl ValueTable {
     pub fn from_tir(tir: &Tir) -> Self {
+        Self::from_tir_with_stamp(tir, tir.representation_stamp())
+    }
+
+    pub(super) fn from_tir_with_stamp(tir: &Tir, source_stamp: u64) -> Self {
         let instructions = tir
             .instructions
             .iter()
@@ -129,7 +133,7 @@ impl ValueTable {
             })
             .collect();
         Self {
-            source_stamp: tir.representation_stamp(),
+            source_stamp,
             decl: tir.decl,
             name: tir.name,
             params: tir.params.clone(),

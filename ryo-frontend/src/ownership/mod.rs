@@ -72,7 +72,7 @@ pub use ryo_core::ownership::{FunctionSidecar, OwnershipSidecar, PromoFree};
 use ryo_core::tir::TirRef;
 use ryo_core::tir::{ParamMode, Span, Tir, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // ---------- Classification ----------
 
@@ -214,17 +214,18 @@ pub(crate) fn indexed_anchored_drops(
 /// reassignment reseats ownership without disturbing the producing
 /// value's state.
 pub(crate) type DeadStoreEntry = (StringId, Span, ValueId, PlaceId);
+pub(crate) type GenerationSet = BTreeSet<ValueId>;
 
 #[derive(Default, Clone)]
 pub(crate) struct Ownership {
     pub states: HashMap<Owner, OwnerState>,
     /// Binding home place → the owner currently seated in it.
     pub current_owner: HashMap<PlaceId, Owner>,
-    /// Write generation most recently seated in each binding home.
+    /// Write generations that can be seated in each binding home on incoming paths.
     /// Unlike `current_owner`, successive parameter-backed writes remain distinct.
-    pub current_generations: HashMap<PlaceId, ValueId>,
-    /// Generation seated immediately before each replacement write.
-    pub generation_before_write: HashMap<ValueId, ValueId>,
+    pub current_generations: HashMap<PlaceId, GenerationSet>,
+    /// Generations requiring displacement releases at each replacement write.
+    pub generation_before_write: HashMap<ValueId, GenerationSet>,
     /// Dense per-instruction owner-place resolution (G2): the place
     /// whose owner an instruction's value IS — the write place for
     /// declarations/assignments, the read place for `Var` reads, the
@@ -266,8 +267,8 @@ pub(crate) struct Ownership {
     /// reads this anchors the last-use Free to the correct allocation.
     /// Dense per-instruction table, sized to the arena.
     pub owner_at_read: Vec<Option<Owner>>,
-    /// Generation captured by a read that remains in use after a replacement.
-    pub generation_at_read: Vec<Option<ValueId>>,
+    /// Generations captured by a read that remains in use after a replacement.
+    pub generation_at_read: Vec<Option<GenerationSet>>,
     /// Saved reads whose captured generation was actually consumed by a move.
     pub moved_saved_reads: HashSet<ValueId>,
     /// Homes with at least one saved read spanning a replacement.
@@ -420,42 +421,50 @@ impl Ownership {
 
     /// Write a dense per-instruction slot (overwriting, matching the
     /// old `HashMap::insert` semantics).
-    pub(crate) fn dense_set<V: Copy>(table: &mut [Option<V>], r: ValueId, v: V) {
+    pub(crate) fn dense_set<V>(table: &mut [Option<V>], r: ValueId, v: V) {
         debug_assert!(!r.is_param());
         table[r.index()] = Some(v);
     }
 
-    /// Allocation captured by a saved read when its current home owner
-    /// would instead name a later replacement.
-    pub(crate) fn saved_generation_at_operand(
+    pub(crate) fn generations_at_read(&self, read: ValueId) -> Option<&GenerationSet> {
+        debug_assert!(!read.is_param());
+        self.generation_at_read.get(read.index())?.as_ref()
+    }
+
+    /// Allocations captured by a saved read when its current home owner
+    /// would instead name later replacements.
+    pub(crate) fn saved_generations_at_operand(
         &self,
         flow: &Flow,
         operand: ValueId,
         owner: Owner,
-    ) -> Option<ValueId> {
+    ) -> Option<GenerationSet> {
         if operand.is_param() {
             return None;
         }
-        let generation = Self::dense_get(&self.generation_at_read, operand)?;
         let home = flow.step_of(operand).and_then(|step| step.facts.read)?;
         if owner != Owner(home) {
             return None;
         }
-        if generation.is_param() {
-            return (generation != owner.value(flow)).then_some(generation);
-        }
-        let source = match flow.values().inst(generation).tag {
-            ryo_core::tir::TirTag::VarDecl => flow.values().var_decl_view(generation).initializer,
-            ryo_core::tir::TirTag::Assign => flow.values().assign_view(generation).value,
-            _ => return (generation != owner.value(flow)).then_some(generation),
-        };
-        if let Some(place) = parameter_owner_place(flow, source) {
-            let ryo_core::flow::Place::Param { index, .. } = flow.place(place) else {
-                unreachable!("parameter owner place must be a parameter")
-            };
-            return Some(ValueId::param(*index as usize));
-        }
-        (generation != owner.value(flow)).then_some(generation)
+        let generations = self
+            .generations_at_read(operand)?
+            .iter()
+            .copied()
+            .filter(|&generation| {
+                if generation.is_param() {
+                    return generation != owner.value(flow);
+                }
+                let source = match flow.values().inst(generation).tag {
+                    ryo_core::tir::TirTag::VarDecl => {
+                        flow.values().var_decl_view(generation).initializer
+                    }
+                    ryo_core::tir::TirTag::Assign => flow.values().assign_view(generation).value,
+                    _ => return generation != owner.value(flow),
+                };
+                parameter_owner_place(flow, source).is_some() || generation != owner.value(flow)
+            })
+            .collect::<GenerationSet>();
+        (!generations.is_empty()).then_some(generations)
     }
 
     /// Whether a saved generation moved on the merged paths reaching the join.
@@ -465,31 +474,44 @@ impl Ownership {
         };
         if Self::dense_get(&self.owner_at_read, read) == Some(Owner(home)) {
             return self
-                .saved_generation_at_operand(flow, read, Owner(home))
-                .is_some_and(|generation| {
-                    matches!(
-                        self.displaced_generation_states.get(&generation),
-                        Some(OwnerState::Moved { .. })
-                    )
+                .saved_generations_at_operand(flow, read, Owner(home))
+                .is_some_and(|generations| {
+                    generations.iter().any(|generation| {
+                        matches!(
+                            self.displaced_generation_states.get(generation),
+                            Some(OwnerState::Moved { .. })
+                        )
+                    })
                 });
         }
         self.moved_saved_reads.contains(&read)
     }
 
-    /// Move state for an operand, including a displaced saved generation.
+    /// Move state for an operand, including displaced saved generations.
     pub(crate) fn owner_state_at_operand(
         &self,
         flow: &Flow,
         operand: ValueId,
         owner: Owner,
     ) -> Option<OwnerState> {
-        if let Some(generation) = self.saved_generation_at_operand(flow, operand, owner) {
-            return Some(
-                self.displaced_generation_states
+        if let Some(generations) = self.saved_generations_at_operand(flow, operand, owner) {
+            let mut merged = OwnerState::NotTracked;
+            for generation in generations {
+                let state = self
+                    .displaced_generation_states
                     .get(&generation)
                     .cloned()
-                    .unwrap_or(OwnerState::Valid),
-            );
+                    .unwrap_or(OwnerState::Valid);
+                match state {
+                    OwnerState::Moved { .. } => return Some(state),
+                    OwnerState::Valid if merged == OwnerState::NotTracked => {
+                        merged = OwnerState::Valid;
+                    }
+                    OwnerState::Borrowed => merged = OwnerState::Borrowed,
+                    OwnerState::Valid | OwnerState::NotTracked => {}
+                }
+            }
+            return Some(merged);
         }
         self.states.get(&owner).cloned()
     }
@@ -1002,7 +1024,7 @@ fn analyze_function(
     for views in projections_of.values_mut() {
         views.sort_by_key(|v| v.raw());
     }
-    // Owners already covered by `free_on_reassign` must not be
+    // Owners already covered by a displacement release must not be
     // scheduled again via the last-use pass — that would double-free
     // the same allocation. (Pre-rebind owners are now reachable from
     // last_use after the `owner_at_read` snapshot fix; without this
@@ -1017,25 +1039,16 @@ fn analyze_function(
     // pre-reassign allocation. Codegen emits the Free from the binding's
     // current `FatLocals`, which is the path-correct buffer.
     // Unreachable reseats cannot cover a live value's cleanup.
-    let reassign_targets: HashSet<Owner> = sidecar
-        .free_on_reassign
+    let reassign_targets: HashSet<Owner> = own
+        .owner_hazards
         .iter()
-        .enumerate()
-        .filter(|(index, target)| {
-            target.is_some()
+        .filter(|(_, site, kind)| {
+            *kind == HazardKind::Mutate
                 && flow
-                    .step_block_of(ValueId::from_raw(*index as u32))
+                    .step_block_of(*site)
                     .is_some_and(|block| !flow.blocks[block.0 as usize].unreachable)
         })
-        .flat_map(|(_, target)| target)
-        .map(|t| {
-            // Inout-param reseats store the param's virtual ref.
-            if let Some(idx) = t.as_param_index() {
-                Owner(own.param_places[idx as usize])
-            } else {
-                Owner(own.inst_place[t.index()].expect("reassign target owner place"))
-            }
-        })
+        .map(|(owner, _, _)| *owner)
         .collect();
     // Identity and displacement-only reassign points per binding, plus
     // owner-value → binding maps (see the helpers for their consumers).
