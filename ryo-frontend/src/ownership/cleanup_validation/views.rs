@@ -12,9 +12,9 @@ use super::{
     Ctx, Event, EventKind, Point, StepIndex, ValidationSummary, in_ordinal_table, place_roots,
     position_points, reachable_blocks,
 };
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Place, PlaceId};
-use std::collections::{HashMap, HashSet};
 
 /// The view-protection check (the UAF direction, the strongest check).
 /// Reachability FOLLOWS loop-closing edges: a release at the end of

@@ -16,12 +16,12 @@ use super::{
     LoopNesting, Owner, OwnerState, Ownership, StopKind, collect_region, format_binding,
     needs_tracking, parameter_owner_place,
 };
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{Analysis, BlockId, Flow, PlaceId, Terminator};
 use ryo_core::tir::{BindingId, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId};
-use std::collections::{HashMap, HashSet};
 
 /// Deterministic iteration order for owners: the post passes push
 /// `DropOp`s while iterating owner-keyed `HashMap`s, whose iteration

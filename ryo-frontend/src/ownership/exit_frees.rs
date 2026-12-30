@@ -12,12 +12,13 @@ use super::{
     DeadStoreAnalysis, HazardKind, Owner, Ownership, ancestor_branches_of, anchored_drops,
     defer_anchor_where, drop_anchor, indexed_anchored_drops,
 };
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, SeatAnalysis, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 /// Return epilogue: destroy locals still live at an early return.
 /// Runs LAST so every other Free pass has populated the `drops`
 /// schedule and we can dedup against it — a value is skipped when another

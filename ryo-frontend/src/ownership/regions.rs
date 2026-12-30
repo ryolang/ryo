@@ -4,11 +4,11 @@
 //! with jump edges closing regions. Backward execution paths exclude backedge
 //! and jump predecessors, keeping cleanup evidence on the same execution path.
 
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::{BlockId, Flow, Place, Terminator, ValueId, ValueTable};
 use ryo_core::tir::{BindingId, Span, TirTag};
 use ryo_core::types::TypeId;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 
 pub(crate) struct FlowRegions<'a> {
     flow: &'a Flow,

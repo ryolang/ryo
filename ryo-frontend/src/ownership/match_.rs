@@ -38,13 +38,13 @@ use super::{
     drain_dying_views, inout_escape_owner, needs_tracking, owner_sort_key,
     prune_branch_dead_projections, refine_view_liveness_for_arm, restore_view_last_use,
 };
+use hashbrown::HashSet;
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Place, PlaceId, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{MatchArmView, MatchBodyView, TirTag};
 use ryo_core::types::{InternPool, StructField, TypeId};
-use std::collections::HashSet;
 
 /// `visit_block`'s `Switch` dispatch (M12). The scrutinee's steps ran
 /// in `sw` before this dispatch; each arm then walks from the

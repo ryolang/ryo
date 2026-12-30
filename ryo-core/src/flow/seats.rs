@@ -1187,7 +1187,11 @@ fn edge_state(
         let arm = arms
             .as_range()
             .position(|index| BlockId(flow.extra[index]) == successor);
-        if let Some(arm) = arm {
+        // Decoding the arm is linear in the arm count; matches without
+        // binding tokens (e.g. literal dispatch) have nothing to seat.
+        if let Some(arm) = arm
+            && !flow.token_places(match_inst).is_empty()
+        {
             let view = flow.values().match_view(match_inst);
             let arm_view = view.arms().nth(arm).expect("Flow arm matches TIR payload");
             let has_move_tokens = flow.token_places(match_inst).iter().any(|token| {

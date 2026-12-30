@@ -10,13 +10,14 @@ use super::super::{
     Ownership, flow_owner_place, parameter_backed_saved_read_home, parameter_owner_place,
 };
 use super::{TargetPlaces, position_points};
+use hashbrown::HashMap;
 use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint as Point, FirePoints};
 use ryo_core::flow::{DropPosition, Flow, Place, PlaceId, Terminator};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::TirTag;
 use ryo_core::types::InternPool;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 #[derive(Clone, Debug)]
 pub(crate) struct Event {
     pub(crate) point: Point,

@@ -2,11 +2,11 @@
 
 use super::FlowRegions;
 use super::{DeadStoreAnalysis, Owner, OwnerState, Ownership, projection_root};
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
 use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::{InternPool, StringId};
-use std::collections::{HashMap, HashSet};
 
 /// Interned ids for the synthesized `__ryo_*` callees the W0003/W0004
 /// warnings match call names against. Resolved once per `check` via

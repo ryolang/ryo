@@ -7,11 +7,11 @@ use super::{
     DeadStoreEntry, Dominators, LoopNesting, Owner, RegionStop, UNTRACKED_PLACE, collect_region,
     flow_owner_place, loop_test_block, needs_tracking, parameter_owner_place,
 };
+use hashbrown::HashMap;
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Flow, Place, PlaceId, Terminator};
 use ryo_core::tir::{ParamMode, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::HashMap;
 
 #[cfg(test)]
 thread_local! {

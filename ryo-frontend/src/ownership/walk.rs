@@ -26,13 +26,13 @@ use super::{
     struct_base_name, struct_root,
 };
 use crate::builtins::{is_borrowed_scalar_param, view_borrow_params};
+use hashbrown::{HashMap, HashSet};
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
 use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Flow, PlaceId, Step, Terminator, UseKind, UseSite};
 use ryo_core::ownership::FunctionSidecar;
 use ryo_core::tir::{BindingId, ParamMode, Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
-use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
 thread_local! {

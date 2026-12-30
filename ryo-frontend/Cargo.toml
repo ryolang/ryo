@@ -8,6 +8,7 @@ rust-version.workspace = true
 ryo-core = { workspace = true }
 logos = { workspace = true }
 chumsky = { workspace = true }
+hashbrown = { workspace = true }
 
 [dev-dependencies]
 divan = { version = "5.0.1", package = "codspeed-divan-compat" }

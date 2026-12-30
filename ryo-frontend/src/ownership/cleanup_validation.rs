@@ -99,6 +99,7 @@
 
 use super::FlowRegions;
 use super::{Ownership, flow_owner_place, parameter_backed_saved_read_home, parameter_owner_place};
+use hashbrown::{HashMap, HashSet};
 use ryo_core::flow::ValueId;
 pub(crate) use ryo_core::flow::fire_points::FirePoint as Point;
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
@@ -107,7 +108,6 @@ use ryo_core::ownership::FunctionSidecar;
 pub(crate) use ryo_core::ownership::ValidationSummary;
 use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::InternPool;
-use std::collections::{HashMap, HashSet};
 
 mod promotions;
 mod replacements;

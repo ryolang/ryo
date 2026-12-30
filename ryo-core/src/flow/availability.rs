@@ -1434,8 +1434,9 @@ impl Flow {
     }
 
     fn require_available_values(&self, pool: &InternPool) -> Result<(), String> {
-        self.require_current_values()?;
-        let check_write_types = self.source_execution_stamp != self.representation_stamp();
+        let stamp = self.representation_stamp();
+        self.require_current_values_at(stamp)?;
+        let check_write_types = self.source_execution_stamp != stamp;
         for (index, _) in self.values.instructions.iter().enumerate().skip(1) {
             let value = ValueId::from_tir(TirRef::from_raw(index as u32));
             self.values.require_shape(value)?;
