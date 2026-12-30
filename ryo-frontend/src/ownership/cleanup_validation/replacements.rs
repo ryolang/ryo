@@ -22,13 +22,23 @@ pub(crate) fn validate_displacement(ctx: &Ctx<'_>, summary: &mut ValidationSumma
             continue;
         }
         summary.displacements += 1;
+        let expected = ctx
+            .flow
+            .step_of(site)
+            .and_then(|step| step.facts.write)
+            .filter(|write| {
+                owner == super::super::Owner(write.place)
+                    && ctx.own.replaced_read_homes.contains(&write.place)
+            })
+            .and_then(|_| ctx.own.generation_before_write.get(&site).copied())
+            .unwrap_or_else(|| owner.value(ctx.flow));
         let released = ctx
             .sidecar
             .free_on_reassign
             .get(site.index())
             .copied()
             .flatten()
-            == Some(owner.value(ctx.flow));
+            == Some(expected);
         let consumed = ctx
             .sidecar
             .consumed_concat_lhs

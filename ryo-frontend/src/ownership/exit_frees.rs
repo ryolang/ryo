@@ -776,6 +776,7 @@ fn use_current_home_after_displacement(
 pub(crate) fn suppress_redundant_exit_frees(
     regions: &FlowRegions,
     flow: &Flow,
+    own: &Ownership,
     sidecar: &mut FunctionSidecar,
     order: &[u32],
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -813,6 +814,7 @@ pub(crate) fn suppress_redundant_exit_frees(
     canonicalize_current_home_releases(
         regions,
         flow,
+        own,
         order,
         sidecar,
         decl_of_init,
@@ -864,10 +866,31 @@ fn exact_target_has_other_home(
         })
 }
 
+fn is_borrowed_saved_generation(
+    own: &Ownership,
+    flow: &Flow,
+    home: ryo_core::flow::PlaceId,
+    target: ValueId,
+) -> bool {
+    own.generation_at_read
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(index, generation)| {
+            if *generation != Some(target) {
+                return false;
+            }
+            let read = ValueId::from_raw(index as u32);
+            !own.moved_saved_reads.contains(&read)
+                && flow.step_of(read).and_then(|step| step.facts.read) == Some(home)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn canonicalize_current_home_releases(
     regions: &FlowRegions,
     flow: &Flow,
+    own: &Ownership,
     order: &[u32],
     sidecar: &mut FunctionSidecar,
     decl_of_init: &HashMap<ValueId, ValueId>,
@@ -993,6 +1016,9 @@ pub(crate) fn canonicalize_current_home_releases(
             analysis = SeatAnalysis::analyze(flow, sidecar).ok();
         }
         let keep = members[0];
+        if is_borrowed_saved_generation(own, flow, home, sidecar.drops[keep].target) {
+            continue;
+        }
         if let Some(unique_home) = analysis.as_ref().and_then(|analysis| {
             exact_target_unique_binding_home(analysis, &fire_points, &sidecar.drops[keep])
         }) {

@@ -108,6 +108,11 @@ pub(crate) fn consume_underlying(
     }
     match state {
         OwnerState::Valid => {
+            if !operand.is_param()
+                && Ownership::dense_get(&own.generation_at_read, operand).is_some()
+            {
+                own.moved_saved_reads.insert(operand);
+            }
             if let Some(generation) = saved_generation {
                 own.displaced_generation_states
                     .insert(generation, OwnerState::Moved { moved_at: span });

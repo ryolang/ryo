@@ -1479,6 +1479,7 @@ fn match_exit_dedup_preserves_preceding_block_positioned_drops() {
     exit_frees::suppress_redundant_exit_frees(
         &regions,
         &flow,
+        &Ownership::default(),
         &mut sidecar,
         &order,
         &decl_of_init,
@@ -1582,6 +1583,7 @@ fn sibling_arm_release_does_not_suppress_break_cleanup() {
     exit_frees::canonicalize_current_home_releases(
         &regions,
         &flow,
+        &Ownership::default(),
         &order,
         &mut sidecar,
         &decl_of_init,

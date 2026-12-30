@@ -79,8 +79,9 @@ impl Ownership {
     ///   end-of-branch owner each branch left, so reseats inside a branch
     ///   contribute their state to the merged binding.
     ///
-    /// Monotone fields (`origin`, `owner_at_read`, `temp_owners`,
-    /// `root_owner`, `owner_hazards`, `reseat_drops`, `return_epilogue`)
+    /// Monotone fields (`origin`, `owner_at_read`, `generation_at_read`,
+    /// `generation_before_write`, `moved_saved_reads`, `replaced_read_homes`,
+    /// `temp_owners`, `root_owner`, `owner_hazards`, `reseat_drops`, `return_epilogue`)
     /// are deliberately NOT merged: arms walk the same
     /// `Ownership` in place and never restore those fields, so `self`
     /// already holds every arm's contribution and a union would be a
@@ -115,14 +116,14 @@ impl Ownership {
                     &mut self.displaced_generation_states,
                     &b.displaced_generation_states,
                 );
+                merge_current_generations_first_wins(
+                    &mut self.current_generations,
+                    &b.current_generations,
+                );
             }
         }
         for b in &branches {
             merge_current_owner_first_wins(&mut self.current_owner, &b.current_owner);
-            merge_current_generations_first_wins(
-                &mut self.current_generations,
-                &b.current_generations,
-            );
             // P2 freeze ranges: union per root (the caller prunes
             // views whose last use is inside the branch).
             union_live_projections(&mut self.live_projections, &b.live_projections);
@@ -355,6 +356,8 @@ fn same_live_views(a: &[Owner], b: &[Owner]) -> bool {
 ///    states_differ_snapshot.
 /// 3. `current_owner` — the binding homes (full key/value comparison);
 ///    a body-local home inserted by the merge requires a re-walk.
+/// 4. `current_generations` — the write captured by later saved reads.
+/// 5. `displaced_generation_states` — move states for saved generations.
 pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool {
     if states_differ_snapshot(
         &prev.states,
@@ -364,7 +367,12 @@ pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool 
     ) {
         return true;
     }
-    map_differs(&prev.current_owner, &own.current_owner)
+    map_differs(&prev.current_generations, &own.current_generations)
+        || map_differs(
+            &prev.displaced_generation_states,
+            &own.displaced_generation_states,
+        )
+        || map_differs(&prev.current_owner, &own.current_owner)
 }
 
 /// Key/value equality of two maps (differ = key-set or value mismatch).
@@ -387,8 +395,8 @@ fn map_differs<K: Eq + std::hash::Hash, V: PartialEq>(
 /// `after_flows_off_end` — false when the loop body's end-state
 /// terminates in an exit (a trailing `return`): the post-body state
 /// reaches neither the back-edge nor the post-loop join, so its
-/// `Moved` entries are path-local to the exit and must not poison the
-/// entry state (the return epilogue owns destruction there). When
+/// `Moved` entries and current writes are path-local to the exit and
+/// must not poison the entry state (the return epilogue owns destruction there). When
 /// false, `after`'s `Moved` entries are dropped before merging. This
 /// is structural (whole-body), never per-owner: a `break`/`continue`
 /// end-state still flows to the join / back-edge and keeps
@@ -467,7 +475,9 @@ pub(crate) fn merge_loop_plain(
     let mut merged_current_owner = entry.current_owner;
     merge_current_owner_first_wins(&mut merged_current_owner, &after.current_owner);
     let mut current_generations = entry.current_generations;
-    merge_current_generations_first_wins(&mut current_generations, &after.current_generations);
+    if after_flows_off_end {
+        merge_current_generations_first_wins(&mut current_generations, &after.current_generations);
+    }
 
     // 3. Merge live_projections: union per root (P2 freeze ranges,
     //    final spec §3.2) — a view live on either side of the back-edge

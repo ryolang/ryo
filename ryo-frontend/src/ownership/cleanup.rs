@@ -64,9 +64,19 @@ fn instruction_last_use_drop(
             scrutinee == after && own.underlying_owner(scrutinee) == owner
         })
         .unwrap_or(after);
-    if Ownership::dense_get(&own.generation_at_read, after).is_some() {
+    if own.moved_saved_reads.contains(&after) {
         return None;
     }
+    let after = if Ownership::dense_get(&own.generation_at_read, after).is_some() {
+        ctx.flow
+            .uses_of(after)
+            .iter()
+            .max_by_key(|usage| ctx.flow.order_of(usage.user).unwrap_or(0))
+            .map(|usage| usage.user)
+            .unwrap_or(after)
+    } else {
+        after
+    };
     // P5 (final spec §3.2): defer the destruction to
     // the last use of any projection of this owner.
     let after = defer_anchor(
@@ -799,6 +809,7 @@ pub(crate) fn finalize_cleanup(
     suppress_redundant_exit_frees(
         ctx.regions,
         ctx.flow,
+        own,
         sidecar,
         ctx.order,
         ctx.decl_of_init,
@@ -833,6 +844,7 @@ pub(crate) fn finalize_cleanup(
     canonicalize_current_home_releases(
         ctx.regions,
         ctx.flow,
+        own,
         ctx.order,
         sidecar,
         ctx.decl_of_init,

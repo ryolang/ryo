@@ -772,3 +772,31 @@ fn main():
         sc.drops
     );
 }
+
+#[test]
+fn loop_convergence_detects_current_generation_change() {
+    let mut own = Ownership::default();
+    let previous = own.snapshot_branch();
+    own.current_generations
+        .insert(ryo_core::flow::PlaceId(0), ValueId::from_raw(1));
+    assert!(
+        branch_states_differ(&previous, &own),
+        "a current-write-only change must force another loop pass"
+    );
+}
+
+#[test]
+fn loop_convergence_detects_displaced_generation_state_change() {
+    let mut own = Ownership::default();
+    let previous = own.snapshot_branch();
+    own.displaced_generation_states.insert(
+        ValueId::from_raw(1),
+        OwnerState::Moved {
+            moved_at: ryo_core::span::Span::EMPTY,
+        },
+    );
+    assert!(
+        branch_states_differ(&previous, &own),
+        "a displaced-generation-only move must force another loop pass"
+    );
+}

@@ -235,8 +235,8 @@ impl SavedReadUses {
     fn used_after(
         &self,
         replacement_order: u32,
-        owner_at_read: &[Option<Owner>],
-        old_owner: Owner,
+        generation_at_read: &[Option<ValueId>],
+        current_generation: ValueId,
     ) -> bool {
         let index = self
             .reads
@@ -245,7 +245,7 @@ impl SavedReadUses {
             && self.latest_before[index - 1] > replacement_order
             && self.reads[..index].iter().any(|&(_, latest_use, read, _)| {
                 latest_use > replacement_order
-                    && Ownership::dense_get(owner_at_read, read) == Some(old_owner)
+                    && Ownership::dense_get(generation_at_read, read) == Some(current_generation)
             })
     }
 
@@ -813,12 +813,16 @@ impl<'a> Walk<'a> {
         own: &Ownership,
         home: ryo_core::flow::PlaceId,
         site: ValueId,
-        old_owner: Owner,
+        current_generation: ValueId,
     ) -> bool {
         let replacement_order = self.flow.order_of(site).unwrap_or(0);
-        self.saved_reads
-            .get(&home)
-            .is_some_and(|reads| reads.used_after(replacement_order, &own.owner_at_read, old_owner))
+        self.saved_reads.get(&home).is_some_and(|reads| {
+            reads.used_after(
+                replacement_order,
+                &own.generation_at_read,
+                current_generation,
+            )
+        })
     }
 
     /// Fresh owned producer (concat result, call result, literal, …):
@@ -972,12 +976,24 @@ impl<'a> Walk<'a> {
                         "mutate",
                         Some(self.regions.binding_name(view.id)),
                     );
-                    if !self.saved_read_used_after(own, home, r, old_owner) {
+                    let old_generation = own
+                        .current_generations
+                        .get(&home)
+                        .copied()
+                        .unwrap_or_else(|| old_owner.value(self.flow));
+                    own.generation_before_write.insert(r, old_generation);
+                    let displacement_target =
+                        if old_owner == Owner(home) && own.replaced_read_homes.contains(&home) {
+                            old_generation
+                        } else {
+                            old_owner.value(self.flow)
+                        };
+                    if !self.saved_read_used_after(own, home, r, old_generation) {
                         // `tirref` (not `inst_tirref`): an inout param's old
                         // owner is a `Param`, resolved here to its virtual
                         // ref — codegen caches that ref's repr at the
                         // prologue.
-                        sidecar.free_on_reassign[r.index()] = Some(old_owner.value(self.flow));
+                        sidecar.free_on_reassign[r.index()] = Some(displacement_target);
                         // Consuming concat: `s = s + suffix` where the lhs
                         // Var resolves to the dying owner and the rhs is a
                         // different owner.

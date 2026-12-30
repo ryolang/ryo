@@ -223,6 +223,8 @@ pub(crate) struct Ownership {
     /// Write generation most recently seated in each binding home.
     /// Unlike `current_owner`, successive parameter-backed writes remain distinct.
     pub current_generations: HashMap<PlaceId, ValueId>,
+    /// Generation seated immediately before each replacement write.
+    pub generation_before_write: HashMap<ValueId, ValueId>,
     /// Dense per-instruction owner-place resolution (G2): the place
     /// whose owner an instruction's value IS — the write place for
     /// declarations/assignments, the read place for `Var` reads, the
@@ -266,6 +268,8 @@ pub(crate) struct Ownership {
     pub owner_at_read: Vec<Option<Owner>>,
     /// Generation captured by a read that remains in use after a replacement.
     pub generation_at_read: Vec<Option<ValueId>>,
+    /// Saved reads whose captured generation was actually consumed by a move.
+    pub moved_saved_reads: HashSet<ValueId>,
     /// Homes with at least one saved read spanning a replacement.
     pub replaced_read_homes: HashSet<PlaceId>,
     /// Move state for a saved generation whose home has since been reseated.
@@ -436,6 +440,9 @@ impl Ownership {
         let home = flow.step_of(operand).and_then(|step| step.facts.read)?;
         if owner != Owner(home) {
             return None;
+        }
+        if generation.is_param() {
+            return (generation != owner.value(flow)).then_some(generation);
         }
         let source = match flow.values().inst(generation).tag {
             ryo_core::tir::TirTag::VarDecl => flow.values().var_decl_view(generation).initializer,
