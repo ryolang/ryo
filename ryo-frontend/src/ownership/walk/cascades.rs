@@ -286,6 +286,71 @@ pub(super) fn analyze_if_cascade(
         }
     }
 
+    // Saved home generations use displaced-generation state rather than
+    // `BranchState.states`. Retaining arms need their own exact-generation
+    // release even when another arm transfers the saved value.
+    for read in (1..own.generation_at_read.len() as u32).map(ValueId::from_raw) {
+        let Some(home) = w.flow.step_of(read).and_then(|step| step.facts.read) else {
+            continue;
+        };
+        if Ownership::dense_get(&own.owner_at_read, read) != Some(Owner(home)) {
+            continue;
+        }
+        let Some(generation) = Ownership::dense_get(&own.generation_at_read, read) else {
+            continue;
+        };
+        let Some(moved_generation) = own.saved_generation_at_operand(w.flow, read, Owner(home))
+        else {
+            continue;
+        };
+        let any_moved = branch_results
+            .iter()
+            .zip(&falls_through)
+            .any(|(state, &ft)| {
+                ft && matches!(
+                    state.displaced_generation_states.get(&moved_generation),
+                    Some(OwnerState::Moved { .. })
+                )
+            });
+        if !any_moved {
+            continue;
+        }
+        for (index, state) in branch_results.iter().enumerate() {
+            if !falls_through[index]
+                || matches!(
+                    state.displaced_generation_states.get(&moved_generation),
+                    Some(OwnerState::Moved { .. })
+                )
+            {
+                continue;
+            }
+            let position = match arm_lasts[index] {
+                Some(after) => DropPosition::AfterStep { inst: after },
+                None => {
+                    let Some(&exit) = arm_regions[index].iter().rev().find(|&&block| {
+                        matches!(w.flow.term(block), Terminator::Goto { target } if *target == join)
+                    }) else {
+                        continue;
+                    };
+                    DropPosition::PreTerminator { block: exit }
+                }
+            };
+            if sidecar
+                .drops
+                .iter()
+                .any(|drop| drop.position == position && drop.target == generation)
+            {
+                continue;
+            }
+            sidecar.drops.push(DropOp {
+                position,
+                target: generation,
+                binding: None,
+                span: w.regions.span(read),
+            });
+        }
+    }
+
     // Record which edges still carry the entry owner. When the replacement
     // is dead at the join, cleanup releases the entry owner on these edges.
     {

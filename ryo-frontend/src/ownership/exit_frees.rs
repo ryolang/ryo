@@ -866,7 +866,7 @@ fn exact_target_has_other_home(
         })
 }
 
-fn is_borrowed_saved_generation(
+fn is_saved_generation(
     own: &Ownership,
     flow: &Flow,
     home: ryo_core::flow::PlaceId,
@@ -881,8 +881,7 @@ fn is_borrowed_saved_generation(
                 return false;
             }
             let read = ValueId::from_raw(index as u32);
-            !own.moved_saved_reads.contains(&read)
-                && flow.step_of(read).and_then(|step| step.facts.read) == Some(home)
+            flow.step_of(read).and_then(|step| step.facts.read) == Some(home)
         })
 }
 
@@ -1016,7 +1015,7 @@ pub(crate) fn canonicalize_current_home_releases(
             analysis = SeatAnalysis::analyze(flow, sidecar).ok();
         }
         let keep = members[0];
-        if is_borrowed_saved_generation(own, flow, home, sidecar.drops[keep].target) {
+        if is_saved_generation(own, flow, home, sidecar.drops[keep].target) {
             continue;
         }
         if let Some(unique_home) = analysis.as_ref().and_then(|analysis| {

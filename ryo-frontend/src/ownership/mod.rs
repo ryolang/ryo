@@ -458,6 +458,24 @@ impl Ownership {
         (generation != owner.value(flow)).then_some(generation)
     }
 
+    /// Whether a saved generation moved on the merged paths reaching the join.
+    pub(crate) fn saved_read_moved_on_merged_paths(&self, flow: &Flow, read: ValueId) -> bool {
+        let Some(home) = flow.step_of(read).and_then(|step| step.facts.read) else {
+            return self.moved_saved_reads.contains(&read);
+        };
+        if Self::dense_get(&self.owner_at_read, read) == Some(Owner(home)) {
+            return self
+                .saved_generation_at_operand(flow, read, Owner(home))
+                .is_some_and(|generation| {
+                    matches!(
+                        self.displaced_generation_states.get(&generation),
+                        Some(OwnerState::Moved { .. })
+                    )
+                });
+        }
+        self.moved_saved_reads.contains(&read)
+    }
+
     /// Move state for an operand, including a displaced saved generation.
     pub(crate) fn owner_state_at_operand(
         &self,

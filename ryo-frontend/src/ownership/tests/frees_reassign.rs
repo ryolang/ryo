@@ -1767,3 +1767,163 @@ fn returning_arm_write_is_not_captured_by_join_read() {
         );
     }
 }
+
+#[test]
+fn conditional_saved_read_move_releases_retaining_arm() {
+    use ryo_core::flow::DropPosition;
+    use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
+    use ryo_core::tir::{ParamMode, TirBuilder, TirParam};
+
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let bool_ty = pool.bool_();
+    let void = pool.void();
+    let span = ryo_core::span::Span::EMPTY;
+    let params = vec![
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(0),
+            pool.intern_str("choice"),
+            bool_ty,
+            ParamMode::Borrow,
+            span,
+        ),
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(1),
+            pool.intern_str("p"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+        TirParam::new(
+            ryo_core::tir::BindingId::from_index(2),
+            pool.intern_str("q"),
+            str_ty,
+            ParamMode::Move,
+            span,
+        ),
+    ];
+    let mut builder = TirBuilder::new(main, params, void, span);
+    let s = test_declare(&mut builder, pool.intern_str("s"), str_ty, true);
+    let saved = test_declare(&mut builder, pool.intern_str("saved"), str_ty, false);
+    let original = builder.var(ryo_core::tir::BindingId::from_index(1), str_ty, span);
+    let direct_declaration = builder.var_decl(s, true, str_ty, TirRef::param(1), span);
+    let declaration = builder.var_decl(s, true, str_ty, original, span);
+    let saved_read = builder.var(s, str_ty, span);
+    let saved_statement = builder.unary(TirTag::ExprStmt, void, saved_read, span);
+    let q_value = builder.var(ryo_core::tir::BindingId::from_index(2), str_ty, span);
+    let q_assignment = builder.assign(s, str_ty, q_value, span);
+    let direct_q_assignment = builder.assign(s, str_ty, TirRef::param(2), span);
+    let current_read = builder.var(s, str_ty, span);
+    let saved_declaration = builder.var_decl(saved, false, str_ty, current_read, span);
+    let replacement_declaration = builder.var_decl(saved, false, str_ty, saved_read, span);
+    let saved_result = builder.var(saved, str_ty, span);
+    let saved_use = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[saved_result],
+        &all_borrow(&[saved_result]),
+        void,
+        span,
+    );
+    let condition = builder.var(ryo_core::tir::BindingId::from_index(0), bool_ty, span);
+    let branch = builder.if_stmt(
+        condition,
+        &[saved_declaration, saved_use],
+        &[],
+        None,
+        void,
+        span,
+    );
+    let final_read = builder.var(s, str_ty, span);
+    let final_use = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[final_read],
+        &all_borrow(&[final_read]),
+        void,
+        span,
+    );
+    let tir = builder.finish(&[
+        declaration,
+        saved_statement,
+        q_assignment,
+        branch,
+        final_use,
+    ]);
+    let flow = build_flow(&tir, &pool);
+    let flow = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(declaration),
+            flow.values()
+                .inst(ValueId::from_tir(direct_declaration))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(q_assignment),
+            flow.values()
+                .inst(ValueId::from_tir(direct_q_assignment))
+                .data,
+        )
+        .replace_value(
+            ValueId::from_tir(saved_declaration),
+            flow.values()
+                .inst(ValueId::from_tir(replacement_declaration))
+                .data,
+        )
+        .finish(&pool)
+        .expect("conditional saved-read move must publish");
+    flow.require_available(&pool)
+        .expect("conditional saved-read move must remain available");
+    let mut sink = DiagSink::new();
+    let mut sidecar = check_flow(&flow, &pool, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "both conditional saved-read outcomes must be valid: {:?}",
+        sink.into_diags()
+    );
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "both arms must have complete saved-generation cleanup: {cleanup:?}"
+        );
+    }
+    let plan = CleanupPlan::resolve(&flow, &cleanup, &pool).expect("conditional cleanup plan");
+    let original = ValueId::from_tir(declaration);
+    let replacement = ValueId::from_tir(q_assignment);
+    let else_block = flow.branch_arm_blocks(branch).else_block;
+    assert!(
+        plan.releases.iter().any(|release| {
+            release.storage == ReleaseStorage::Value(original)
+                && release.position == DropPosition::PreTerminator { block: else_block }
+        }),
+        "the retaining arm must release saved-p as an exact generation: {:?}",
+        plan.releases
+    );
+    let saved_home = flow.local_of_decl(saved_declaration).expect("saved home");
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(&flow, &cleanup).expect("seat analysis");
+    assert!(
+        plan.releases.iter().any(|release| {
+            release.storage == ReleaseStorage::Binding(saved_home)
+                && analysis
+                    .current_generations_at(release.point, saved_home)
+                    .is_ok_and(|generations| generations.contains(&original))
+        }),
+        "the moving arm must retain destination cleanup for saved-p: {:?}",
+        plan.releases
+    );
+    let s_home = flow.local_of_decl(declaration).expect("s home");
+    assert!(
+        plan.releases.iter().any(|release| {
+            release.storage == ReleaseStorage::Binding(s_home)
+                && analysis
+                    .current_generations_at(release.point, s_home)
+                    .is_ok_and(|generations| generations.contains(&replacement))
+        }),
+        "the current q generation must remain valid and released after the join: {:?}",
+        plan.releases
+    );
+}

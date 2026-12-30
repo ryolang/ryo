@@ -64,7 +64,7 @@ fn instruction_last_use_drop(
             scrutinee == after && own.underlying_owner(scrutinee) == owner
         })
         .unwrap_or(after);
-    if own.moved_saved_reads.contains(&after) {
+    if own.saved_read_moved_on_merged_paths(ctx.flow, after) {
         return None;
     }
     let after = if Ownership::dense_get(&own.generation_at_read, after).is_some() {
