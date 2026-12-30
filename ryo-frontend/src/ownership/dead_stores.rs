@@ -375,6 +375,21 @@ fn collect_stores(
     (stores, by_home, initial)
 }
 
+fn direct_parameter_homes(flow: &Flow, inst: ValueId) -> Vec<PlaceId> {
+    let mut homes = Vec::new();
+    flow.values()
+        .walk_child_operands(inst, &mut |value| {
+            if value.is_param()
+                && let Some(home) = parameter_owner_place(flow, value)
+            {
+                homes.push(home);
+            }
+            Ok(())
+        })
+        .expect("verified Flow operands");
+    homes
+}
+
 fn build_transfers(
     regions: &FlowRegions,
     flow: &Flow,
@@ -409,11 +424,7 @@ fn build_transfers(
         let transfer = &mut transfers[block.0 as usize];
         for step in flow.block_steps(block) {
             let r = step.inst;
-            if let Some(home) = step
-                .facts
-                .read
-                .filter(|_| !flow.uses_of(step.inst).is_empty())
-            {
+            let mut kill_read = |home: PlaceId| {
                 kill_home(home, by_home, transfer);
                 if let Some(loop_inst) = condition_loops[block.0 as usize] {
                     for id in &by_home[home.0 as usize] {
@@ -426,6 +437,16 @@ fn build_transfers(
                         }
                     }
                 }
+            };
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
+                kill_read(home);
+            }
+            for home in direct_parameter_homes(flow, r) {
+                kill_read(home);
             }
             if regions.inst(r).tag == TirTag::Destructure {
                 let view = regions.destructure_view(r);
@@ -662,18 +683,24 @@ fn stores_with_later_reads(
         #[cfg(test)]
         READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
-            if let Some(home) = step
-                .facts
-                .read
-                .filter(|_| !flow.uses_of(step.inst).is_empty())
-            {
-                let order = flow.order_of(step.inst).unwrap_or(0);
+            let order = flow.order_of(step.inst).unwrap_or(0);
+            let mut record_read = |home: PlaceId| {
                 let last = &mut last_read_orders[home.0 as usize];
                 *last = (*last).max(order);
                 if let Some(replacement) = replacements.get_mut(&home) {
                     let last = replacement.last_reads.entry(block).or_default();
                     *last = (*last).max(order);
                 }
+            };
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
+                record_read(home);
+            }
+            for home in direct_parameter_homes(flow, step.inst) {
+                record_read(home);
             }
         }
     }

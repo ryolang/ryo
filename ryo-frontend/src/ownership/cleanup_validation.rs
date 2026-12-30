@@ -112,6 +112,8 @@ use std::collections::{HashMap, HashSet};
 mod promotions;
 mod replacements;
 mod views;
+#[cfg(test)]
+pub(crate) use events::collect_events_with_plan;
 pub(crate) use promotions::validate_promo;
 pub(crate) use replacements::validate_displacement;
 pub(crate) use views::validate_view_protection;
@@ -1309,11 +1311,27 @@ fn is_path_double_destruction_candidate(cyclic: &[bool], first: &Event, second: 
         return false;
     }
     // Same-target releases in one non-cyclic block visit are deduped by
-    // codegen. Re-entry clears that dedup, so cyclic blocks stay checked.
+    // codegen only when they share one emitted position. Re-entry clears
+    // that dedup, so cyclic blocks stay checked.
+    let same_emitted_position = match (first.pos, second.pos) {
+        (
+            DropPosition::AfterEdge {
+                from: first_from,
+                to: first_to,
+            },
+            DropPosition::AfterEdge {
+                from: second_from,
+                to: second_to,
+            },
+        ) => first_from == second_from && first_to == second_to,
+        (DropPosition::AfterEdge { .. }, _) | (_, DropPosition::AfterEdge { .. }) => false,
+        _ => true,
+    };
     !(first.is_release()
         && second.is_release()
         && second.target == first.target
         && first.point.block == second.point.block
+        && same_emitted_position
         && !cyclic[first.point.block.0 as usize])
 }
 
@@ -1600,7 +1618,7 @@ pub(crate) fn covered_from(
         };
         let mut best = Coverage::Uncovered;
         for e in place_events {
-            if e.point == point {
+            if e.point == point && !matches!(e.pos, DropPosition::AfterEdge { .. }) {
                 // The strongest discharge on this ordinal wins.
                 best = best.max(if e.exact {
                     Coverage::Proven
@@ -1622,7 +1640,31 @@ pub(crate) fn covered_from(
         _ => flow
             .successors(b)
             .iter()
-            .map(|&s| must[s.0 as usize])
+            .map(|&successor| {
+                place_events
+                    .iter()
+                    .filter(|event| {
+                        event.point
+                            == Point {
+                                block: b,
+                                ordinal: steps,
+                            }
+                            && matches!(
+                                event.pos,
+                                DropPosition::AfterEdge { from, to }
+                                    if from == b && to == successor
+                            )
+                    })
+                    .map(|event| {
+                        if event.exact {
+                            Coverage::Proven
+                        } else {
+                            Coverage::NotProved
+                        }
+                    })
+                    .max()
+                    .unwrap_or(must[successor.0 as usize])
+            })
             .min()
             .unwrap_or(Coverage::Proven),
     }

@@ -1427,3 +1427,48 @@ fn direct_error_union_match_scrutinee_is_rejected() {
         .expect_err("direct error-union match scrutinees are excluded");
     assert_eq!(error, "malformed Match payload");
 }
+
+#[test]
+fn direct_parameter_call_read_is_not_dead_store() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let void = pool.void();
+    let param = TirParam::new(
+        BindingId::from_index(0),
+        pool.intern_str("p"),
+        str_ty,
+        ParamMode::Move,
+        Span::EMPTY,
+    );
+    let mut builder = TirBuilder::new(main, vec![param], void, Span::EMPTY);
+    let read = builder.var(BindingId::from_index(0), str_ty, Span::EMPTY);
+    let call = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[read],
+        &[ParamMode::Borrow],
+        void,
+        Span::EMPTY,
+    );
+    let replacement = builder.call(
+        ryo_core::declaration::DeclId::NONE,
+        pool.intern_str("print"),
+        &[TirRef::param(0)],
+        &[ParamMode::Borrow],
+        void,
+        Span::EMPTY,
+    );
+    let tir = builder.finish(&[call]);
+    let flow = Flow::build(&tir, &pool);
+    let flow = transformed(&flow, &pool, call, replacement);
+    flow.require_available(&pool)
+        .expect("direct parameter call must remain available");
+    let mut sink = DiagSink::new();
+    let _sidecar = check_flow(&flow, &pool, &mut sink);
+    let diags = sink.into_diags();
+    assert!(
+        diags.iter().all(|diag| diag.code != DiagCode::DeadStore),
+        "a direct parameter operand is a real read, not W0001: {diags:?}"
+    );
+}

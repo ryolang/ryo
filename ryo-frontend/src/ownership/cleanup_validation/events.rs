@@ -149,6 +149,18 @@ pub(crate) fn collect_events(
 ) -> HashMap<PlaceId, Vec<Event>> {
     let storage = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, sidecar, pool)
         .expect("cleanup storage and positions resolve before event collection");
+    collect_events_with_plan(regions, places, flow, fire_points, sidecar, &storage, own)
+}
+
+pub(crate) fn collect_events_with_plan(
+    regions: &FlowRegions,
+    places: &TargetPlaces,
+    flow: &Flow,
+    fire_points: &FirePoints,
+    sidecar: &FunctionSidecar,
+    storage: &ryo_core::flow::cleanup::CleanupPlan,
+    own: &Ownership,
+) -> HashMap<PlaceId, Vec<Event>> {
     let mut collector = EventCollector {
         regions,
         places,
@@ -156,7 +168,7 @@ pub(crate) fn collect_events(
         fire_points,
         out: HashMap::new(),
     };
-    collector.collect_drops(sidecar, &storage);
+    collector.collect_drops(sidecar, storage);
     collector.collect_displacement_releases(sidecar);
     collector.collect_consumed_concat_transfers(sidecar);
     collector.collect_walk_transfers(sidecar);
@@ -246,9 +258,14 @@ impl EventCollector<'_> {
                     pos: release.position,
                     exact,
                     generation: analysis.as_ref().and_then(|analysis| {
-                        let generations = analysis
-                            .release_generations_at(release.point, place, fp)
-                            .ok()?;
+                        let generations = match (release.storage, fp.binding) {
+                            (ryo_core::flow::cleanup::ReleaseStorage::Binding(home), None) => {
+                                analysis.current_generations_at(release.point, home).ok()?
+                            }
+                            _ => analysis
+                                .release_generations_at(release.point, place, fp)
+                                .ok()?,
+                        };
                         (generations.len() == 1)
                             .then(|| generations.iter().next().copied().expect("one generation"))
                     }),

@@ -325,7 +325,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
 /// Test helper: run `check` on `src`, then hand the caller the captured
 /// final ownership state, the analyzed flow, and the extracted sidecar
 /// for `name` — `corrupt` mutates the sidecar before the path checks.
-fn path_check_harness(
+pub(in crate::ownership) fn path_check_harness(
     src: &str,
     name: &str,
 ) -> (
@@ -587,7 +587,7 @@ fn main():
     assert_eq!(indexed, naive_place_roots(tir, &flow, &own, &sc));
 }
 
-fn reassign_orders_for(
+pub(in crate::ownership) fn reassign_orders_for(
     tir: &ryo_core::tir::Tir,
     flow: &Flow,
     sc: &FunctionSidecar,
@@ -994,7 +994,7 @@ fn path_checks_accept_same_target_releases_on_distinct_edges() {
     let successors = flow.successors(from).to_vec();
     assert_eq!(successors.len(), 2, "{successors:?}");
     sc.drops.clear();
-    for to in successors {
+    for &to in &successors {
         sc.drops.push(DropOp {
             position: DropPosition::AfterEdge { from, to },
             target: ValueId::from_tir(declaration),

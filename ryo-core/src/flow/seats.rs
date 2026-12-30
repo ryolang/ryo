@@ -397,7 +397,6 @@ impl SeatAnalysis {
                 term,
                 Terminator::While { .. }
                     | Terminator::For { .. }
-                    | Terminator::Switch { .. }
                     | Terminator::Backedge { .. }
                     | Terminator::Continue { .. }
             )
@@ -1505,7 +1504,10 @@ fn merge(mut left: SeatState, right: SeatState) -> SeatState {
 mod tests {
     use super::*;
 
-    fn sequential_scope_history(depth: usize) -> (usize, usize, SeatAnalysis, Flow, Vec<ValueId>) {
+    fn sequential_scope_history(
+        depth: usize,
+        match_branches: bool,
+    ) -> (usize, usize, SeatAnalysis, Flow, Vec<ValueId>) {
         let mut pool = crate::types::InternPool::new();
         let main = pool.intern_str("main");
         let str_ty = pool.str_();
@@ -1533,7 +1535,31 @@ mod tests {
                 void,
                 span,
             );
-            let branch = builder.if_stmt(condition, &[call], &[], None, void, span);
+            let branch = if match_branches {
+                builder.match_expr(
+                    condition,
+                    void,
+                    &[
+                        crate::tir::TypedMatchArm {
+                            span,
+                            discriminant: crate::tir::Discriminant::Bool(true),
+                            bindings: &[],
+                            guards: &[],
+                            body: crate::tir::TypedMatchBody::Stmts(&[call]),
+                        },
+                        crate::tir::TypedMatchArm {
+                            span,
+                            discriminant: crate::tir::Discriminant::Bool(false),
+                            bindings: &[],
+                            guards: &[],
+                            body: crate::tir::TypedMatchBody::Stmts(&[]),
+                        },
+                    ],
+                    span,
+                )
+            } else {
+                builder.if_stmt(condition, &[call], &[], None, void, span)
+            };
             statements.push(declaration);
             statements.push(branch);
             declarations.push(declaration.into());
@@ -1572,8 +1598,9 @@ mod tests {
 
     #[test]
     fn sequential_scope_histories_stay_sparse_and_preserve_state_at() {
-        let (small, small_entries, _, _, _) = sequential_scope_history(6);
-        let (large, large_entries, analysis, flow, declarations) = sequential_scope_history(12);
+        let (small, small_entries, _, _, _) = sequential_scope_history(6, false);
+        let (large, large_entries, analysis, flow, declarations) =
+            sequential_scope_history(12, false);
         assert!(
             large <= small * 3,
             "sequential scope history records must stay linear: N=6 {small}, N=12 {large}"
@@ -1604,6 +1631,91 @@ mod tests {
             let generations = analysis.current_generations_at(after, home).unwrap();
             assert!(generations.contains(&declaration), "{generations:?}");
         }
+    }
+
+    #[test]
+    fn acyclic_match_histories_stay_sparse() {
+        let (small, small_entries, _, _, _) = sequential_scope_history(6, true);
+        let (large, large_entries, _, _, _) = sequential_scope_history(12, true);
+        assert!(
+            large <= small * 3,
+            "acyclic match history records must stay linear: N=6 {small}, N=12 {large}"
+        );
+        assert!(
+            large_entries <= small_entries * 3,
+            "acyclic match retained entries must stay linear: N=6 {small_entries}, N=12 {large_entries}"
+        );
+    }
+
+    #[test]
+    fn loops_with_matches_keep_iterative_cleanup_state() {
+        let mut pool = crate::types::InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let bool_ty = pool.bool_();
+        let void = pool.void();
+        let span = crate::span::Span::EMPTY;
+        let mut builder = crate::tir::TirBuilder::new(main, vec![], void, span);
+        let binding =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, false);
+        let left = builder.str_const(pool.intern_str("heap payload"), str_ty, span);
+        let right = builder.str_const(pool.intern_str("!"), str_ty, span);
+        let value = builder.binary(TirTag::StrConcat, str_ty, left, right, span);
+        let declaration = builder.var_decl(binding, false, str_ty, value, span);
+        let condition = builder.bool_const(true, bool_ty, span);
+        let read = builder.var(binding, str_ty, span);
+        let call = builder.call(
+            crate::declaration::DeclId::NONE,
+            pool.intern_str("print"),
+            &[read],
+            &[crate::tir::ParamMode::Borrow],
+            void,
+            span,
+        );
+        let match_inst = builder.match_expr(
+            condition,
+            void,
+            &[
+                crate::tir::TypedMatchArm {
+                    span,
+                    discriminant: crate::tir::Discriminant::Bool(true),
+                    bindings: &[],
+                    guards: &[],
+                    body: crate::tir::TypedMatchBody::Stmts(&[call]),
+                },
+                crate::tir::TypedMatchArm {
+                    span,
+                    discriminant: crate::tir::Discriminant::Bool(false),
+                    bindings: &[],
+                    guards: &[],
+                    body: crate::tir::TypedMatchBody::Stmts(&[]),
+                },
+            ],
+            span,
+        );
+        let loop_condition = builder.bool_const(true, bool_ty, span);
+        let loop_inst = builder.while_loop(loop_condition, &[match_inst], void, span);
+        let tir = builder.finish(&[declaration, loop_inst]);
+        let flow = Flow::build(&tir, &pool);
+        let home = flow.local_of_decl(declaration).expect("local home");
+        let mut cleanup = FunctionSidecar::for_analysis(&flow, &pool).expect("analysis cleanup");
+        cleanup.drops.push(DropOp {
+            position: super::super::DropPosition::AfterStep {
+                inst: loop_inst.into(),
+            },
+            target: declaration.into(),
+            binding: Some(home),
+            span,
+        });
+        cleanup.seal();
+        let analysis = SeatAnalysis::analyze(&flow, &cleanup).expect("loop match analysis");
+        let block = flow.term_block_of(loop_inst).expect("loop block");
+        let point = FirePoint {
+            block,
+            ordinal: flow.block_steps(block).len() as u32,
+        };
+        let generations = analysis.current_generations_at(point, home).unwrap();
+        assert!(generations.contains(&declaration.into()), "{generations:?}");
     }
 
     #[test]

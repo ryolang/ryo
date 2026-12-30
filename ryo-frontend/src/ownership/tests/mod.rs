@@ -6,6 +6,8 @@ pub(in crate::ownership) mod common;
 mod concat;
 mod dead_stores;
 mod direct_parameters;
+#[cfg(debug_assertions)]
+mod edge_cases;
 mod enums;
 mod error_path;
 mod flow_independence;

@@ -462,3 +462,57 @@ fn assignment_accepts_a_declaration_that_dominates_the_write() {
         .finish(&pool)
         .expect("a pre-branch declaration dominates the rewritten assignment");
 }
+
+#[test]
+fn declaration_rewrite_cannot_change_instruction_identity() {
+    let mut pool = InternPool::new();
+    let int = pool.int();
+    let main = pool.intern_str("main");
+    let mut builder = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let first = builder.register_binding(BindingInfo::new(
+        pool.intern_str("first"),
+        int,
+        BindingKind::Local {
+            mutable: false,
+            borrowed: false,
+        },
+        ScopeId::from_index(0),
+        Span::EMPTY,
+    ));
+    let second = builder.register_binding(BindingInfo::new(
+        pool.intern_str("second"),
+        int,
+        BindingKind::Local {
+            mutable: false,
+            borrowed: false,
+        },
+        ScopeId::from_index(0),
+        Span::EMPTY,
+    ));
+    let one = builder.int_const(1, int, Span::EMPTY);
+    let first_declaration = builder.var_decl(first, false, int, one, Span::EMPTY);
+    let two = builder.int_const(2, int, Span::EMPTY);
+    let second_declaration = builder.var_decl(second, false, int, two, Span::EMPTY);
+    let tir = builder.finish(&[second_declaration, first_declaration]);
+    let flow = Flow::build(&tir, &pool);
+    let error = flow
+        .transform()
+        .replace_value(
+            ValueId::from_tir(first_declaration),
+            flow.values()
+                .inst(ValueId::from_tir(second_declaration))
+                .data,
+        )
+        .finish(&pool)
+        .expect_err("a declaration must retain its instruction identity");
+    assert!(error.contains("declaration"), "{error}");
+    flow.require_available(&pool)
+        .expect("the original Flow must remain usable after rejected publication");
+    let home = flow
+        .local_of_decl(first_declaration)
+        .expect("original home");
+    assert!(matches!(
+        flow.place(home),
+        crate::flow::Place::Local { decl, .. } if *decl == ValueId::from_tir(first_declaration)
+    ));
+}

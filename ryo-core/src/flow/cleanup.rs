@@ -84,7 +84,12 @@ impl CleanupPlan {
             }
         }
         for (index, drop) in cleanup.drops.iter().enumerate() {
-            payloads.push(payload_release(flow, pool, &payload_arms, drop));
+            let payload = payload_release(flow, pool, &payload_arms, drop);
+            let force = payload
+                .as_ref()
+                .filter(|payload| !payload.fields.is_empty())
+                .map(|_| payload_storage(flow, drop));
+            payloads.push(payload);
             if let super::DropPosition::AfterEdge { .. } = drop.position {
                 let FireVerdict::Resolved(point) = points.resolve(drop.position) else {
                     return Err(format!("unresolved cleanup position {:?}", drop.position));
@@ -97,6 +102,7 @@ impl CleanupPlan {
                     point,
                     drop.position,
                     &mut releases,
+                    force,
                 )?;
             } else {
                 match points.resolve(drop.position) {
@@ -109,6 +115,7 @@ impl CleanupPlan {
                             point,
                             drop.position,
                             &mut releases,
+                            force,
                         )?;
                     }
                     FireVerdict::ResolvedPerArm(points) => {
@@ -122,6 +129,7 @@ impl CleanupPlan {
                                 point,
                                 position,
                                 &mut releases,
+                                force,
                             )?;
                         }
                     }
@@ -145,6 +153,7 @@ impl CleanupPlan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_exact_point(
     flow: &Flow,
     analysis: &super::seats::SeatAnalysis,
@@ -153,6 +162,7 @@ fn plan_exact_point(
     point: FirePoint,
     position: DropPosition,
     releases: &mut Vec<PlannedRelease>,
+    force: Option<ReleaseStorage>,
 ) -> Result<(), String> {
     if let DropPosition::AfterEdge { from, to } = position
         && let super::Terminator::Switch {
@@ -176,9 +186,11 @@ fn plan_exact_point(
         position,
         options,
         releases,
+        force,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_point(
     flow: &Flow,
     analysis: &super::seats::SeatAnalysis,
@@ -187,6 +199,7 @@ fn plan_point(
     point: FirePoint,
     position: DropPosition,
     releases: &mut Vec<PlannedRelease>,
+    force: Option<ReleaseStorage>,
 ) -> Result<(), String> {
     let options = analysis.storage_options_at(point, drop)?;
     if point.ordinal != 0 || flow.predecessors(point.block).is_empty() || options.len() == 1 {
@@ -198,6 +211,7 @@ fn plan_point(
             position,
             options,
             releases,
+            force,
         );
     }
     for predecessor in flow.predecessors(point.block) {
@@ -232,11 +246,13 @@ fn plan_point(
             },
             edge_options,
             releases,
+            force,
         )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_options(
     values: &ValueTable,
     index: usize,
@@ -245,6 +261,7 @@ fn push_options(
     position: DropPosition,
     options: Vec<Option<ReleaseStorage>>,
     releases: &mut Vec<PlannedRelease>,
+    force: Option<ReleaseStorage>,
 ) -> Result<(), String> {
     if options.len() > 1
         && options
@@ -257,15 +274,33 @@ fn push_options(
             drop.target
         ));
     }
-    if let Some(Some(storage)) = options.first() {
+    if let Some(storage) = options.first().copied().flatten().or(force) {
         releases.push(PlannedRelease {
             drop: index,
             position,
             point,
-            storage: *storage,
+            storage,
         });
     }
     Ok(())
+}
+
+fn payload_storage(flow: &Flow, drop: &super::DropOp) -> ReleaseStorage {
+    if let Some(home) = drop.binding {
+        return ReleaseStorage::Binding(home);
+    }
+    if let Some(home) = flow.local_of_decl(drop.target) {
+        return ReleaseStorage::Binding(home);
+    }
+    if let Some(index) = drop.target.as_param_index()
+        && let Some(home) = flow.places.iter().enumerate().find_map(|(place, value)| {
+            matches!(value, super::Place::Param { index: candidate, .. } if *candidate == index)
+                .then_some(PlaceId(place as u32))
+        })
+    {
+        return ReleaseStorage::Binding(home);
+    }
+    ReleaseStorage::Value(drop.target)
 }
 
 fn payload_release(
@@ -919,5 +954,115 @@ mod tests {
             .finish(&pool)
             .expect_err("a parameter match scrutinee must fail checked publication");
         assert_eq!(error, "malformed Match payload");
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+    use crate::flow::{BlockId, DropOp, Terminator};
+    use crate::span::Span;
+    use crate::tir::{ParamMode, TirBuilder};
+
+    fn checked_cleanup_for(flow: &Flow, pool: &InternPool) -> FunctionSidecar {
+        let mut cleanup = FunctionSidecar::for_analysis(flow, pool).expect("analysis cleanup");
+        cleanup.seal();
+        cleanup
+    }
+
+    #[test]
+    fn arm_start_payload_release_survives_transferred_scrutinee_seat() {
+        let mut pool = InternPool::new();
+        let main = pool.intern_str("main");
+        let str_ty = pool.str_();
+        let pair_name = pool.intern_str("Pair");
+        let both = pool.intern_str("Both");
+        let pair = pool.declare_enum(crate::declaration::DeclId::synthetic(0), pair_name);
+        let first_name = pool.intern_str("first");
+        let second_name = pool.intern_str("second");
+        pool.define_enum(
+            pair,
+            pair_name,
+            &[crate::types::EnumVariantDef {
+                name: both,
+                kind: crate::types::VariantKind::Tuple,
+                fields: vec![(first_name, str_ty), (second_name, str_ty)],
+            }],
+            crate::types::StructFlags::default(),
+        );
+        let mut builder = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+        let _p =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("p"), pair, false);
+        let x =
+            crate::tir::test_bindings::declare(&mut builder, pool.intern_str("x"), str_ty, false);
+        let first = builder.str_const(pool.intern_str("first heap payload"), str_ty, Span::EMPTY);
+        let second = builder.str_const(pool.intern_str("second heap payload"), str_ty, Span::EMPTY);
+        let scrutinee = builder.enum_lit(pair, 0, false, &[(0, first), (1, second)], Span::EMPTY);
+        let x_read = builder.var(x, str_ty, Span::EMPTY);
+        let print = builder.call(
+            crate::declaration::DeclId::NONE,
+            pool.intern_str("print"),
+            &[x_read],
+            &[ParamMode::Borrow],
+            pool.void(),
+            Span::EMPTY,
+        );
+        builder.field_access(scrutinee, 0, str_ty, Span::EMPTY);
+        let match_inst = builder.match_expr(
+            scrutinee,
+            pool.void(),
+            &[crate::tir::TypedMatchArm {
+                span: Span::EMPTY,
+                discriminant: crate::tir::Discriminant::Variant(0),
+                bindings: &[crate::tir::MatchBinding {
+                    field_index: 0,
+                    id: x,
+                    ty: str_ty,
+                }],
+                guards: &[],
+                body: crate::tir::TypedMatchBody::Stmts(&[print]),
+            }],
+            Span::EMPTY,
+        );
+        let tir = builder.with_layout_context(&pool).finish(&[match_inst]);
+        let flow = Flow::build(&tir, &pool);
+        let arm = flow
+            .terms
+            .iter()
+            .find_map(|term| match *term {
+                Terminator::Switch { arms, .. } => arms
+                    .as_range()
+                    .next()
+                    .map(|index| BlockId(flow.extra[index])),
+                _ => None,
+            })
+            .expect("match arm block");
+        let mut cleanup = checked_cleanup_for(&flow, &pool);
+        cleanup.drops.push(DropOp {
+            position: DropPosition::BlockStart { block: arm },
+            target: scrutinee.into(),
+            binding: None,
+            span: Span::EMPTY,
+        });
+        cleanup.seal();
+
+        let plan =
+            CleanupPlan::resolve(&flow, &cleanup, &pool).expect("payload cleanup must resolve");
+        let releases: Vec<_> = plan.releases_for(0).collect();
+        assert_eq!(
+            releases.len(),
+            1,
+            "the unbound needs-drop field must retain its arm-start release: {:?}",
+            plan.releases
+        );
+        assert_eq!(releases[0].storage, ReleaseStorage::Value(scrutinee.into()));
+        let payload = plan.payloads[0].as_ref().expect("payload field release");
+        assert_eq!(payload.match_inst, ValueId::from_tir(match_inst));
+        assert_eq!(
+            payload.fields.len(),
+            1,
+            "only the wildcard field is unbound"
+        );
+        assert_eq!(payload.fields[0].ty, str_ty);
     }
 }

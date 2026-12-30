@@ -196,6 +196,15 @@ fn validate_write_declarations(flow: &Flow) -> Result<(), String> {
         if !dominators.reachable[write_block.0 as usize] {
             continue;
         }
+        if write.kind == super::WriteKind::Init
+            && let Place::Local { decl, .. } = flow.place(write.place)
+            && *decl != step.inst
+        {
+            return Err(format!(
+                "Flow declaration {:?} does not match home declaration {decl:?}",
+                step.inst
+            ));
+        }
         let declaration = match flow.place(write.place) {
             Place::Param { .. } => continue,
             Place::Local { decl, .. } | Place::Token { inst: decl, .. } => *decl,
