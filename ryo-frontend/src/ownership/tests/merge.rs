@@ -1,6 +1,7 @@
 use super::super::*;
 use super::common::*;
 use ryo_core::declaration::DeclId;
+use ryo_core::flow::DropPosition;
 
 #[test]
 fn branch_ids_unique_across_post_loop_if() {
@@ -94,7 +95,7 @@ fn merge_branches_leaves_monotone_fields_untouched() {
         // A dummy owner (place ids are opaque to the merge).
         .push((
             Owner(ryo_core::flow::PlaceId(0)),
-            TirRef::from_raw(1),
+            ValueId::from_raw(1),
             HazardKind::Move,
         ));
     let hazard_len = entry.owner_hazards.len();
@@ -519,6 +520,60 @@ fn main():
 }
 
 #[test]
+fn false_arm_move_does_not_cover_join_return_cleanup() {
+    let src = "fn take(move value: str):\n\tprint(value)\n\nfn finish(consume: bool):\n\towned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif consume:\n\t\ttake(owned)\n\treturn\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    let pool = context.pool_mut();
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let finish_idx = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "finish")
+        .expect("finish's TIR");
+    let tir = &tirs[finish_idx];
+    let owned_name = pool.intern_str("owned");
+    let owned_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == owned_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("owned's initializer");
+    let if_stmt = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("if before the return");
+    let flow = build_flow(tir, pool);
+    let else_block = flow
+        .branch_arm_blocks(ValueId::from_tir(if_stmt))
+        .else_block;
+    let f = take_function_sidecar(&mut sidecar, tirs[finish_idx].decl);
+    assert_eq!(
+        f.drops
+            .iter()
+            .filter(|drop| {
+                drop.target == owned_init
+                    && matches!(
+                        drop.position,
+                        DropPosition::PreTerminator { block } if block == else_block
+                    )
+            })
+            .count(),
+        1,
+        "the not-taken path must release the original allocation before the joined return: {:?}",
+        f.drops
+    );
+}
+
+#[test]
 fn returning_arm_reseat_epilogue_skips_superseded_owner() {
     // Companion to the every-arm suppression above: arms that reseat a pre-branch
     // binding and then `return`. The return epilogue must free the
@@ -616,16 +671,14 @@ fn main():
 }
 
 #[test]
-fn reseat_fallthrough_exit_free_targets_last_write() {
+fn reseat_fallthrough_exit_free_uses_current_home() {
     // Pre-branch `mut` binding, conditional reseat, read inside a
     // LATER branch's arm, fall-through exit. The pre-branch owner's
     // last-use Free re-anchors to the later branch's exit, but the
     // owner was ALREADY released by the reassign's displacement Free on
-    // the taken paths — codegen's stale-target redirect filter then
-    // rejects the redirect and the cached-value fallback double-frees
-    // (valgrind: Invalid free). The exit Free must instead target the
-    // binding's LAST WRITE so the redirect filter passes and the slot's
-    // path-correct content is freed exactly once on every path.
+    // the taken paths. The exit Free must release the home's current
+    // generation: the replacement on taken paths and the original value
+    // on the others.
     let src = "\
 fn make(tag: int) -> str:
 \treturn int_to_str(tag) + \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
@@ -661,7 +714,7 @@ fn main():
             tir.inst(r).tag == ryo_core::tir::TirTag::Call && tir.call_view(r).name == make_name
         })
         .collect();
-    let [make0, make1] = calls.as_slice() else {
+    let [make0, _make1] = calls.as_slice() else {
         panic!("expected exactly 2 make calls, got {calls:?}");
     };
     let ifs: Vec<TirRef> = (1..tir.instructions.len())
@@ -679,20 +732,21 @@ fn main():
         sc.free_on_reassign
     );
 
-    // No Free may target the pre-branch owner anywhere: the taken paths
-    // released it at the reassign store, the not-taken paths release it
-    // through the exit Free's redirect (as the slot's current content).
+    let home = sc
+        .drops
+        .iter()
+        .find_map(|drop| drop.binding)
+        .expect("reseat cleanup selects the binding home");
     assert!(
-        sc.drops.iter().all(|fp| fp.target != *make0),
-        "pre-branch owner must not keep its own Free; schedule: {:?}",
+        sc.drops
+            .iter()
+            .all(|fp| fp.target != *make0 || fp.binding == Some(home)),
+        "an original-generation target may only release the current home: {:?}",
         sc.drops
     );
 
-    // Exactly one Free anchors at the later branch's exit, and it
-    // targets the binding's LAST WRITE (the reseated value), so
-    // codegen's redirect filter (`last == target`) passes and frees the
-    // slot's current content — the reseated buffer on taken paths, the
-    // pre-branch buffer otherwise.
+    // Exactly one Free anchors at the later branch's exit, releasing
+    // the slot's current content on either path.
     let exit_frees: Vec<_> = sc
         .drops
         .iter()
@@ -705,8 +759,9 @@ fn main():
         sc.drops
     );
     assert_eq!(
-        exit_frees[0].target, *make1,
-        "exit Free must target the binding's last write so the redirect passes"
+        exit_frees[0].binding,
+        Some(home),
+        "exit Free must release the binding's current home"
     );
     // The first branch (the reseat) keeps no exit Free of its own.
     assert!(
@@ -715,5 +770,35 @@ fn main():
             .all(|fp| fp.position.anchor_inst().unwrap() != *if1),
         "no exit Free at the reseating branch; schedule: {:?}",
         sc.drops
+    );
+}
+
+#[test]
+fn loop_convergence_detects_current_generation_change() {
+    let mut own = Ownership::default();
+    let previous = own.snapshot_branch();
+    own.current_generations.insert(
+        ryo_core::flow::PlaceId(0),
+        GenerationSet::from([ValueId::from_raw(1)]),
+    );
+    assert!(
+        branch_states_differ(&previous, &own),
+        "a current-write-only change must force another loop pass"
+    );
+}
+
+#[test]
+fn loop_convergence_detects_displaced_generation_state_change() {
+    let mut own = Ownership::default();
+    let previous = own.snapshot_branch();
+    own.displaced_generation_states.insert(
+        ValueId::from_raw(1),
+        OwnerState::Moved {
+            moved_at: ryo_core::span::Span::EMPTY,
+        },
+    );
+    assert!(
+        branch_states_differ(&previous, &own),
+        "a displaced-generation-only move must force another loop pass"
     );
 }

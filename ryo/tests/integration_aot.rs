@@ -446,3 +446,28 @@ fn heap_shadowing_and_parameter_promotions_aot() {
         assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
     }
 }
+
+#[test]
+fn pre_loop_assignment_producer_break_cleanup_aot() {
+    let temp_dir = TempDir::new().expect("source directory");
+    let code = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\ts = make(1)\n\tmut i = 0\n\twhile i < n:\n\t\tbreak\n\ts = make(2)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let test_file = create_test_file(temp_dir.path(), "pre_loop_assignment_break_aot.ryo", code);
+    let build = run_ryo_build(&test_file, temp_dir.path());
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(exe_path(temp_dir.path(), "pre_loop_assignment_break_aot"))
+        .output()
+        .expect("run binary");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n"
+    );
+}

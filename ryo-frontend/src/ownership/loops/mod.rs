@@ -13,57 +13,22 @@
 //! see its module doc.
 
 use super::{
-    BranchState, Dominators, Owner, OwnerState, Ownership, RegionStop, StopKind, Walk,
-    binding_state_writes, branch_states_differ, collect_region, flow_owner_place, match_arm_bodies,
-    merge_loop_plain, merge_non_monotone, remove_loop_deferred_views, stmt_match,
-    visit_operand_matches,
+    BranchState, Dominators, FlowRegions, Owner, OwnerState, Ownership, RegionStop, StopKind, Walk,
+    binding_state_writes, branch_states_differ, collect_region, flow_owner_place, merge_loop_plain,
+    merge_non_monotone, remove_loop_deferred_views,
 };
 use ryo_core::diag::DiagSink;
+use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::{FirePoint, FirePoints, FireVerdict};
 use ryo_core::flow::{BlockId, DropPosition, Flow, Place, Terminator, WriteKind};
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{BindingId, ExtraList, Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{BindingId, TirTag};
 use ryo_core::types::{InternPool, StringId};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 mod jumps;
 pub(crate) use jumps::*;
-
-pub(crate) trait TirStmtList {
-    type Iter<'a>: Iterator<Item = TirRef> + DoubleEndedIterator
-    where
-        Self: 'a;
-
-    fn iter_refs(&self) -> Self::Iter<'_>;
-}
-
-impl TirStmtList for [TirRef] {
-    type Iter<'a> = std::iter::Copied<std::slice::Iter<'a, TirRef>>;
-
-    fn iter_refs(&self) -> Self::Iter<'_> {
-        self.iter().copied()
-    }
-}
-
-impl TirStmtList for Vec<TirRef> {
-    type Iter<'a> = std::iter::Copied<std::slice::Iter<'a, TirRef>>;
-
-    fn iter_refs(&self) -> Self::Iter<'_> {
-        self.iter().copied()
-    }
-}
-
-impl TirStmtList for ExtraList<'_, TirRef> {
-    type Iter<'a>
-        = ryo_core::extra::ExtraListIter<'a, TirRef>
-    where
-        Self: 'a;
-
-    fn iter_refs(&self) -> Self::Iter<'_> {
-        self.iter()
-    }
-}
 
 /// The loop-header test block: the block terminating in `WhileTest`/
 /// `ForTest` for `loop_inst`. A simple condition tests in the header
@@ -72,11 +37,11 @@ impl TirStmtList for ExtraList<'_, TirRef> {
 /// bounded DFS (the condition region is acyclic and ends at the test).
 pub(crate) fn loop_test_block(
     flow: &Flow,
-    loop_inst: impl Into<TirRef>,
+    loop_inst: impl Into<ValueId>,
     header: BlockId,
 ) -> BlockId {
     let loop_inst = loop_inst.into();
-    fn is_test(flow: &Flow, loop_inst: TirRef, b: BlockId) -> bool {
+    fn is_test(flow: &Flow, loop_inst: ValueId, b: BlockId) -> bool {
         matches!(
             flow.term(b),
             Terminator::WhileTest { loop_inst: li, .. } | Terminator::ForTest { loop_inst: li, .. }
@@ -152,11 +117,11 @@ pub(crate) fn analyze_loop(
     let mut loop_carried_homes = HashSet::new();
     for &b in &region {
         for step in w.flow.block_steps(b) {
-            if w.tir.inst(step.inst.source()).tag != TirTag::Assign {
+            if w.regions.inst(step.inst).tag != TirTag::Assign {
                 continue;
             }
-            let view = w.tir.assign_view(step.inst.source());
-            if w.tir.inst(view.value).tag != TirTag::Match {
+            let view = w.regions.assign_view(step.inst);
+            if !view.value.is_param() && w.regions.inst(view.value).tag != TirTag::Match {
                 continue;
             }
             let Some(write) = step.facts.write else {
@@ -174,7 +139,7 @@ pub(crate) fn analyze_loop(
         }
     }
     // A mutable binding assigned from a match in the loop can hold
-    // values produced by any iteration. Give that runtime slot a stable
+    // regions produced by any iteration. Give that runtime slot a stable
     // owner identity before the fixed-point walk, so no later release
     // names a producer that may not dominate the loop exit.
     for &home in &loop_carried_homes {
@@ -199,7 +164,7 @@ pub(crate) fn analyze_loop(
     // phase passes must re-walk these blocks, and the `processed` mark
     // gates the once-ever walks (the outer driver and enclosing arm
     // lists skip the region from then on).
-    w.loop_regions.push((loop_inst.source(), region.clone()));
+    w.loop_regions.push((loop_inst, region.clone()));
     w.active_loop_carried_homes.push(loop_carried_homes);
     // Structural whole-region test, never per-owner — the Flow IR
     // replacement for the old `!stmt_must_return(last body stmt)`: the
@@ -218,7 +183,7 @@ pub(crate) fn analyze_loop(
 
     let snap = own.snapshot_branch();
     let hazard_count = own.owner_hazards.len();
-    let default_height_cap = 5 * w.tir.instructions.len() + 2;
+    let default_height_cap = 5 * w.regions.len() + 2;
     let height_cap = match w.loop_height_cap_override.as_mut() {
         Some(super::LoopHeightCapOverride::Uniform(cap)) => *cap,
         #[cfg(test)]
@@ -233,7 +198,7 @@ pub(crate) fn analyze_loop(
         &region,
         &snap,
         after_flows_off_end,
-        loop_inst.source(),
+        loop_inst,
         height_cap,
     )?;
     check_loop(
@@ -250,7 +215,7 @@ pub(crate) fn analyze_loop(
     w.active_loop_carried_homes.pop();
     // P4 (final spec §3.2): projections whose last read is inside this
     // loop (but whose creation is outside it) die at the loop's exit.
-    remove_loop_deferred_views(own, loop_inst.source());
+    remove_loop_deferred_views(own, loop_inst);
     for &b in region.iter().chain(cond_region.iter()) {
         w.mark_processed(b);
         // Re-stamp the finished region with the enclosing generation's
@@ -259,7 +224,7 @@ pub(crate) fn analyze_loop(
         // per-pass phase epochs above stay distinct.
         w.epoch[b.0 as usize] = epoch;
     }
-    w.last_inst = Some(loop_inst.source());
+    w.last_inst = Some(loop_inst);
     Ok(Some(exit))
 }
 
@@ -274,16 +239,16 @@ struct ConvergedLoop {
 // Moved (Moved absorbing; the join never distinguishes Valid vs Borrowed
 // once merged — entry first-observed wins — so the two form one class
 // below Moved), product-ordered over the owner set; plus live-projection
-// sets under union (membership grows in one direction only); plus the
-// first-wins home/binding maps (see `BranchState` — the four
-// merge-mutated fields).
+// and current-generation sets under union (membership grows in one
+// direction only); plus first-wins current owners (see `BranchState` — the
+// five merge-mutated fields).
 //
 // Operator monotonicity. Each pass merges `entry ⊔ post-body` with
 // `merge_loop_plain`: any-Moved-wins adds Moved-ness and inserts missing
-// keys; projections union; the maps keep the entry side. The four maps
-// (states, current_owner, live_projections) therefore
-// ASCEND the product order (never removes a Moved, never shrinks a
-// projection set, never changes a seated home).
+// keys; projections and generations union; current owners keep the entry
+// side. The five fields therefore ASCEND the product order (never removes
+// a Moved, never shrinks a projection or generation set, never changes a
+// seated home).
 //
 // Convergence test. `differ` compares the PREVIOUS entry against the
 // MERGED state now in `own` — the state the iteration actually feeds
@@ -332,7 +297,7 @@ fn propagate_loop(
     region: &[BlockId],
     snap: &BranchState,
     after_flows_off_end: bool,
-    loop_inst: TirRef,
+    loop_inst: ValueId,
     height_cap: usize,
 ) -> Result<ConvergedLoop, super::OwnershipError> {
     let mut entry_state = snap.clone();
@@ -344,7 +309,7 @@ fn propagate_loop(
         // discarded at the end of each pass, and the walk never reads
         // pre-existing sidecar content (the only readers — LoopExitCtx /
         // the return epilogue — run post-walk against the REAL sidecar).
-        let mut staging = FunctionSidecar::new(w.tir.name, w.tir.instructions.len());
+        let mut staging = FunctionSidecar::new(w.regions.name(), w.regions.len());
         let pass_epoch = w.next_epoch();
         w.walk_phase(own, &mut scratch, &mut staging, region, pass_epoch)?;
         // Move the post-body state out, installing an empty placeholder
@@ -389,8 +354,8 @@ fn propagate_loop(
         entry_state = own.snapshot_branch();
     }
     Err(super::OwnershipError::LoopDidNotConverge {
-        function: w.pool.str(w.tir.name).to_owned(),
-        span: w.tir.span(loop_inst),
+        function: w.pool.str(w.regions.name()).to_owned(),
+        span: w.regions.span(loop_inst),
         passes: pass_count,
     })
 }
@@ -433,21 +398,21 @@ fn check_loop(
 /// the *steps* outside the loop) but count as inside the loop — the
 /// old TIR-subtree builder counted them too — so they and their
 /// operand subtrees are stamped at the loop depth explicitly.
-pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
+pub(crate) fn collect_loop_nesting(regions: &FlowRegions, flow: &Flow) -> LoopNesting {
     let mut nesting = LoopNesting {
-        innermost: vec![None; tir.instructions.len()],
-        depth: vec![0; tir.instructions.len()],
+        innermost: vec![None; regions.len()],
+        depth: vec![0; regions.len()],
     };
     // Per-block enclosing-loop context, stamped as regions are claimed.
-    let mut block_innermost: Vec<Option<TirRef>> = vec![None; flow.blocks.len()];
+    let mut block_innermost: Vec<Option<ValueId>> = vec![None; flow.blocks.len()];
     let mut block_depth: Vec<u32> = vec![0; flow.blocks.len()];
     let mut scratch = Vec::new();
-    let mut mark_scratch = vec![false; tir.instructions.len()];
+    let mut mark_scratch = vec![false; regions.len()];
     for b in flow.forward_order() {
         let (loop_inst, header, bounds) = match *flow.term(b) {
             Terminator::While { loop_inst, header } => (loop_inst, header, None),
             Terminator::For { loop_inst, header } => {
-                let view = tir.for_range_view(loop_inst);
+                let view = regions.for_range_view(loop_inst);
                 (loop_inst, header, Some((view.start, view.end)))
             }
             _ => continue,
@@ -471,13 +436,13 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
                 StopKind::Visit
             }
         });
-        let claim = |nesting: &mut LoopNesting, r: TirRef| {
-            nesting.innermost[r.index()] = Some(loop_inst.source());
+        let claim = |nesting: &mut LoopNesting, r: ValueId| {
+            nesting.innermost[r.index()] = Some(loop_inst);
             nesting.depth[r.index()] = context_depth + 1;
         };
         for &rb in &region {
             for step in flow.block_steps(rb) {
-                claim(&mut nesting, step.inst.source());
+                claim(&mut nesting, step.inst);
             }
             // Structural payloads inside the region (a cond match, a
             // nested loop header, returns) nest at the region depth
@@ -487,7 +452,7 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
             if let Some(p) = flow.term_payload(rb) {
                 claim(&mut nesting, p);
             }
-            block_innermost[rb.0 as usize] = Some(loop_inst.source());
+            block_innermost[rb.0 as usize] = Some(loop_inst);
             block_depth[rb.0 as usize] = context_depth + 1;
         }
         // For-range bounds: evaluated once in the pre-header but
@@ -497,12 +462,20 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
             mark_scratch.fill(false);
             let mut stack = vec![start, end];
             while let Some(r) = stack.pop() {
+                if r.is_param() {
+                    continue;
+                }
                 if mark_scratch[r.index()] {
                     continue;
                 }
                 mark_scratch[r.index()] = true;
                 claim(&mut nesting, r);
-                tir.walk_operands(r, &mut |_, child, _| stack.push(child));
+                regions
+                    .walk_child_operands(r, &mut |child| {
+                        stack.push(child);
+                        Ok(())
+                    })
+                    .expect("verified Flow operands");
             }
         }
     }
@@ -514,7 +487,11 @@ pub(crate) fn collect_loop_nesting(tir: &Tir, flow: &Flow) -> LoopNesting {
 /// body regions and document-order ranks (replaces the old
 /// `collect_assign_writes` + `declared_before_stmt` recursion; the
 /// predicate now compares the resolved binding's declaration rank).
-pub(crate) fn collect_loop_carried_owners(tir: &Tir, flow: &Flow, w: &Walk<'_>) -> HashSet<TirRef> {
+pub(crate) fn collect_loop_carried_owners(
+    regions: &FlowRegions,
+    flow: &Flow,
+    w: &Walk<'_>,
+) -> HashSet<ValueId> {
     let mut out = HashSet::new();
     for &(loop_inst, ref region) in &w.loop_regions {
         let Some(loop_rank) = w.flow.order_of(loop_inst) else {
@@ -522,17 +499,18 @@ pub(crate) fn collect_loop_carried_owners(tir: &Tir, flow: &Flow, w: &Walk<'_>) 
         };
         for &b in region {
             for step in flow.block_steps(b) {
-                if tir.inst(step.inst.source()).tag != TirTag::Assign {
+                if regions.inst(step.inst).tag != TirTag::Assign {
                     continue;
                 }
-                let view = tir.assign_view(step.inst.source());
+                let view = regions.assign_view(step.inst);
                 if w.decl_rank.get(&view.id).is_some_and(|r| *r < loop_rank) {
                     out.insert(view.value);
-                    if tir.inst(view.value).tag == TirTag::Match
+                    if !view.value.is_param()
+                        && regions.inst(view.value).tag == TirTag::Match
                         && let Some(write) = step.facts.write
                         && let Place::Local { decl, .. } = flow.place(write.place)
                     {
-                        out.insert(decl.source());
+                        out.insert(*decl);
                     }
                 }
             }
@@ -545,25 +523,29 @@ pub(crate) fn collect_loop_carried_owners(tir: &Tir, flow: &Flow, w: &Walk<'_>) 
 /// instruction stores only its INNERMOST enclosing `WhileLoop`/
 /// `ForRange` and its enclosing-loop count; the full ancestor stack is
 /// recovered by walking parent hops. Dense tables indexed by
-/// `TirRef::index()`, sized to `tir.instructions.len()` (slot 0 stays
+/// `ValueId::index()`, sized to `regions.len()` (slot 0 stays
 /// `None`/0); `None`/depth 0 means "not nested".
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopNesting {
     /// inst → innermost enclosing `WhileLoop`/`ForRange`, `None` at
     /// top level. The parent-hop table.
-    innermost: Vec<Option<TirRef>>,
+    innermost: Vec<Option<ValueId>>,
     /// inst → number of enclosing loops.
     depth: Vec<u32>,
 }
 
 impl LoopNesting {
     /// Number of loops enclosing `r` (0 at top level).
-    pub(crate) fn depth_of(&self, r: TirRef) -> u32 {
-        self.depth.get(r.index()).copied().unwrap_or(0)
+    pub(crate) fn depth_of(&self, r: impl Into<ValueId>) -> u32 {
+        self.depth.get(r.into().index()).copied().unwrap_or(0)
     }
 
     /// `r`'s enclosing loops, innermost first, by parent hops.
-    pub(crate) fn ancestors_innermost_first(&self, r: TirRef) -> impl Iterator<Item = TirRef> + '_ {
+    pub(crate) fn ancestors_innermost_first(
+        &self,
+        r: impl Into<ValueId>,
+    ) -> impl Iterator<Item = ValueId> + '_ {
+        let r = r.into();
         let mut cur = self.innermost.get(r.index()).copied().flatten();
         std::iter::from_fn(move || {
             let l = cur?;
@@ -574,7 +556,8 @@ impl LoopNesting {
 
     /// The enclosing loop whose OWN depth is `d` — innermost-first,
     /// that ancestor is `depth_of(r) - d - 1` parent hops away.
-    pub(crate) fn ancestor_at_depth(&self, r: TirRef, d: u32) -> TirRef {
+    pub(crate) fn ancestor_at_depth(&self, r: impl Into<ValueId>, d: u32) -> ValueId {
+        let r = r.into();
         let depth = self.depth_of(r);
         debug_assert!(
             d < depth,
@@ -590,539 +573,52 @@ impl LoopNesting {
     }
 }
 
-/// Outermost loop statement (`WhileLoop`/`ForRange`) whose body contains
-/// `target`, or `None` when `target` is not inside any loop. Kept for
-/// the post-walk dead-store re-anchor (statement-recursive; see the
-/// module header).
-pub(crate) fn outermost_loop_of(tir: &Tir, target: TirRef) -> Option<TirRef> {
-    fn walk<S: TirStmtList + ?Sized>(
-        tir: &Tir,
-        stmts: &S,
-        target: TirRef,
-        stack: &mut Vec<TirRef>,
-    ) -> Option<TirRef> {
-        for r in stmts.iter_refs() {
-            if r == target {
-                return stack.first().copied();
-            }
-            // M12: statement-level matches arrive ExprStmt-wrapped —
-            // unwrap before the tag dispatch so the arms are descended.
-            let r = stmt_match(tir, r).unwrap_or(r);
-            match tir.inst(r).tag {
-                TirTag::IfStmt => {
-                    let view = tir.if_stmt_view(r);
-                    if let Some(found) = walk(tir, &view.then_stmts, target, stack) {
-                        return Some(found);
-                    }
-                    for elif in &view.elif_branches {
-                        if let Some(found) = walk(tir, &elif.body, target, stack) {
-                            return Some(found);
-                        }
-                    }
-                    if let Some(else_stmts) = &view.else_stmts
-                        && let Some(found) = walk(tir, else_stmts, target, stack)
-                    {
-                        return Some(found);
-                    }
-                }
-                TirTag::WhileLoop => {
-                    stack.push(r);
-                    let body = tir.while_loop_body_view(r);
-                    let found = walk(tir, &body, target, stack);
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                TirTag::ForRange => {
-                    stack.push(r);
-                    let body = tir.for_range_body_view(r);
-                    let found = walk(tir, &body, target, stack);
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                TirTag::Match => {
-                    for body in match_arm_bodies(tir, r) {
-                        if let Some(found) = walk(tir, &body, target, stack) {
-                            return Some(found);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let mut found = None;
-            visit_operand_matches(tir, r, &mut |m| {
-                if found.is_some() {
-                    return;
-                }
-                for body in match_arm_bodies(tir, m) {
-                    if found.is_none() {
-                        found = walk(tir, &body, target, stack);
-                    }
-                }
-            });
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-    let body = tir.body_stmts();
-    walk(tir, &body, target, &mut Vec::new())
+/// Outermost loop whose CFG body region contains `target`.
+pub(crate) fn outermost_loop_of(regions: &FlowRegions, target: ValueId) -> Option<ValueId> {
+    regions.outermost_loop_of(target)
 }
 
-/// True if `binding` is declared by a `VarDecl` anywhere before `stop` in
-/// program order (any nesting depth). Guards the dead-store re-anchor.
-/// Kept for the post-walk passes (see the module header).
-pub(crate) fn declared_before_stmt(tir: &Tir, binding: BindingId, stop: TirRef) -> bool {
-    fn walk<S: TirStmtList + ?Sized>(
-        tir: &Tir,
-        stmts: &S,
-        binding: BindingId,
-        stop: TirRef,
-        found: &mut bool,
-        stopped: &mut bool,
-    ) {
-        for r in stmts.iter_refs() {
-            if *found || *stopped {
-                return;
-            }
-            if r == stop {
-                *stopped = true;
-                return;
-            }
-            let r = stmt_match(tir, r).unwrap_or(r);
-            match tir.inst(r).tag {
-                TirTag::VarDecl => {
-                    if tir.var_decl_view(r).id == binding {
-                        *found = true;
-                        return;
-                    }
-                }
-                TirTag::IfStmt => {
-                    let view = tir.if_stmt_view(r);
-                    walk(tir, &view.then_stmts, binding, stop, found, stopped);
-                    for elif in &view.elif_branches {
-                        walk(tir, &elif.body, binding, stop, found, stopped);
-                    }
-                    if let Some(else_stmts) = &view.else_stmts {
-                        walk(tir, else_stmts, binding, stop, found, stopped);
-                    }
-                }
-                TirTag::WhileLoop => {
-                    let body = tir.while_loop_body_view(r);
-                    walk(tir, &body, binding, stop, found, stopped);
-                }
-                TirTag::ForRange => {
-                    let body = tir.for_range_body_view(r);
-                    walk(tir, &body, binding, stop, found, stopped);
-                }
-                TirTag::Match => {
-                    for body in match_arm_bodies(tir, r) {
-                        walk(tir, &body, binding, stop, found, stopped);
-                    }
-                }
-                _ => {}
-            }
-            visit_operand_matches(tir, r, &mut |m| {
-                for body in match_arm_bodies(tir, m) {
-                    walk(tir, &body, binding, stop, found, stopped);
-                }
-            });
-        }
-    }
-    let mut found = false;
-    let mut stopped = false;
-    let body = tir.body_stmts();
-    walk(tir, &body, binding, stop, &mut found, &mut stopped);
-    found
+/// True when the resolved binding's declaration precedes `stop` in Flow emission order.
+pub(crate) fn declared_before_stmt(
+    regions: &FlowRegions,
+    binding: BindingId,
+    stop: ValueId,
+) -> bool {
+    regions.declared_before(binding, stop)
 }
 
-/// True if any statement in `stmts` (any depth) is a `Return` /
-/// `ReturnVoid` — a body that may leave the function early. Kept for
-/// the post-walk passes.
-pub(crate) fn body_may_return<S: TirStmtList + ?Sized>(tir: &Tir, stmts: &S) -> bool {
-    for r in stmts.iter_refs() {
-        let r = stmt_match(tir, r).unwrap_or(r);
-        match tir.inst(r).tag {
-            TirTag::Return | TirTag::ReturnVoid => return true,
-            TirTag::IfStmt => {
-                let view = tir.if_stmt_view(r);
-                if body_may_return(tir, &view.then_stmts)
-                    || view
-                        .elif_branches
-                        .iter()
-                        .any(|e| body_may_return(tir, &e.body))
-                    || view
-                        .else_stmts
-                        .as_ref()
-                        .is_some_and(|es| body_may_return(tir, es))
-                {
-                    return true;
-                }
-            }
-            TirTag::WhileLoop | TirTag::ForRange => {
-                let body = tir.loop_body_view(r).expect("loop tag has a body");
-                if body_may_return(tir, &body) {
-                    return true;
-                }
-            }
-            TirTag::Match => {
-                for body in match_arm_bodies(tir, r) {
-                    if body_may_return(tir, &body) {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-        let mut may = false;
-        visit_operand_matches(tir, r, &mut |m| {
-            for body in match_arm_bodies(tir, m) {
-                may = may || body_may_return(tir, &body);
-            }
-        });
-        if may {
-            return true;
-        }
-    }
-    false
+/// True when the construct's CFG region contains an early return.
+pub(crate) fn body_may_return(regions: &FlowRegions, root: ValueId) -> bool {
+    regions.may_return(root)
 }
 
-/// True when NO path through `stmts` reaches the end of the list: the
-/// last statement terminates in Return/Break/Continue, or is an if
-/// whose arms ALL must terminate. Kept for the post-walk passes
-/// (`if_may_fall_through` / `stmt_must_return`).
-pub(crate) fn body_must_terminate<S: TirStmtList + ?Sized>(tir: &Tir, stmts: &S) -> bool {
-    let Some(last) = stmts.iter_refs().next_back() else {
-        return false;
-    };
-    match tir.inst(last).tag {
-        TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue => true,
-        TirTag::IfStmt => {
-            let view = tir.if_stmt_view(last);
-            if view.else_stmts.is_none() {
-                return false;
-            }
-            body_must_terminate(tir, &view.then_stmts)
-                && view
-                    .elif_branches
-                    .iter()
-                    .all(|e| body_must_terminate(tir, &e.body))
-                && view
-                    .else_stmts
-                    .as_ref()
-                    .is_some_and(|es| body_must_terminate(tir, es))
-        }
-        TirTag::WhileLoop | TirTag::ForRange => false,
-        TirTag::Match => {
-            let view = tir.match_view(last);
-            view.arms().all(|arm| {
-                let stmts: Vec<TirRef> = arm.body.stmts().collect();
-                body_must_terminate(tir, &stmts)
-            })
-        }
-        _ => {
-            if let TirData::UnOp(o) = tir.inst(last).data
-                && tir.inst(o).tag == TirTag::IfStmt
-            {
-                return body_must_terminate(tir, std::slice::from_ref(&o));
-            }
-            if let Some(m) = stmt_match(tir, last) {
-                return body_must_terminate(tir, std::slice::from_ref(&m));
-            }
-            false
-        }
-    }
+/// True when at least one recorded cascade arm reaches the join.
+pub(crate) fn if_may_fall_through(regions: &FlowRegions, if_stmt: ValueId) -> bool {
+    regions.if_may_fall_through(if_stmt)
 }
 
-/// True when at least one path through the if reaches its merge block.
-/// Kept for the post-walk passes.
-pub(crate) fn if_may_fall_through(tir: &Tir, if_stmt: TirRef) -> bool {
-    let view = tir.if_stmt_view(if_stmt);
-    if view.else_stmts.is_none() {
-        return true;
-    }
-    !body_must_terminate(tir, &view.then_stmts)
-        || view
-            .elif_branches
-            .iter()
-            .any(|e| !body_must_terminate(tir, &e.body))
-        || view
-            .else_stmts
-            .as_ref()
-            .is_some_and(|es| !body_must_terminate(tir, es))
+pub(crate) fn enclosing_if_main_cond(regions: &FlowRegions, target: ValueId) -> Option<ValueId> {
+    regions.enclosing_if_main_cond(target)
 }
 
-/// The `IfStmt` whose MAIN condition's subtree contains `target`, or
-/// `None`. Kept for the anonymous-temporary Free pass.
-pub(crate) fn enclosing_if_main_cond(tir: &Tir, target: TirRef) -> Option<TirRef> {
-    fn walk<S: TirStmtList + ?Sized>(tir: &Tir, stmts: &S, target: TirRef) -> Option<TirRef> {
-        for r in stmts.iter_refs() {
-            if !tir.contains_reachable(r, target) {
-                continue;
-            }
-            match tir.inst(r).tag {
-                TirTag::IfStmt => {
-                    let view = tir.if_stmt_view(r);
-                    if tir.contains_reachable(view.cond, target) {
-                        return Some(r);
-                    }
-                    if let Some(found) = walk(tir, &view.then_stmts, target) {
-                        return Some(found);
-                    }
-                    for arm in &view.elif_branches {
-                        if let Some(found) = walk(tir, &arm.body, target) {
-                            return Some(found);
-                        }
-                    }
-                    if let Some(else_stmts) = &view.else_stmts
-                        && let Some(found) = walk(tir, else_stmts, target)
-                    {
-                        return Some(found);
-                    }
-                    return None;
-                }
-                TirTag::WhileLoop | TirTag::ForRange => {
-                    let body = tir.loop_body_view(r).expect("loop tag has a body");
-                    if let Some(found) = walk(tir, &body, target) {
-                        return Some(found);
-                    }
-                    return None;
-                }
-                _ => {
-                    if let TirData::UnOp(o) = tir.inst(r).data
-                        && matches!(
-                            tir.inst(o).tag,
-                            TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange
-                        )
-                    {
-                        return walk(tir, std::slice::from_ref(&o), target);
-                    }
-                    return None;
-                }
-            }
-        }
-        None
-    }
-    let body = tir.body_stmts();
-    walk(tir, &body, target)
+pub(crate) fn branch_may_not_return(regions: &FlowRegions, branch_stmt: ValueId) -> bool {
+    !regions.may_return(branch_stmt)
 }
 
-/// True when the branch contains no `Return`/`ReturnVoid` on any path.
-/// Kept for the post-walk passes.
-pub(crate) fn branch_may_not_return(tir: &Tir, branch_stmt: TirRef) -> bool {
-    let branch_stmt = stmt_match(tir, branch_stmt).unwrap_or(branch_stmt);
-    match tir.inst(branch_stmt).tag {
-        TirTag::IfStmt => {
-            let view = tir.if_stmt_view(branch_stmt);
-            !body_may_return(tir, &view.then_stmts)
-                && !view
-                    .elif_branches
-                    .iter()
-                    .any(|e| body_may_return(tir, &e.body))
-                && !view
-                    .else_stmts
-                    .as_ref()
-                    .is_some_and(|es| body_may_return(tir, es))
-        }
-        TirTag::WhileLoop | TirTag::ForRange => {
-            let body = tir
-                .loop_body_view(branch_stmt)
-                .expect("loop tag has a body");
-            !body_may_return(tir, &body)
-        }
-        TirTag::Match => {
-            let view = tir.match_view(branch_stmt);
-            view.arms().all(|arm| {
-                let stmts: Vec<TirRef> = arm.body.stmts().collect();
-                !body_may_return(tir, &stmts)
-            })
-        }
-        _ => false,
-    }
+pub(crate) fn innermost_branch_of(regions: &FlowRegions, target: ValueId) -> Option<ValueId> {
+    regions.innermost_branch_of(target)
 }
 
-/// Innermost branch statement (if/loop) containing `target` — the
-/// conditional-last-use re-anchor for a binding declared INSIDE the
-/// outermost branch: the outermost construct's exit fires once (leaking
-/// every earlier iteration of a loop body), while the innermost
-/// branch's exit is reached on the same iteration, after the read, and
-/// a returning arm leaves before it (the return transfer owns that
-/// path). Mirrors `outermost_branch_of`'s shape walk.
-pub(crate) fn innermost_branch_of(tir: &Tir, target: TirRef) -> Option<TirRef> {
-    fn walk<S: TirStmtList + ?Sized>(tir: &Tir, stmts: &S, target: TirRef) -> Option<TirRef> {
-        for r in stmts.iter_refs() {
-            let r = stmt_match(tir, r).unwrap_or(r);
-            if !tir.contains_reachable(r, target) {
-                continue;
-            }
-            match tir.inst(r).tag {
-                TirTag::IfStmt => {
-                    let view = tir.if_stmt_view(r);
-                    if let Some(found) = walk(tir, &view.then_stmts, target) {
-                        return Some(found);
-                    }
-                    for elif in view.elif_branches.iter() {
-                        if let Some(found) = walk(tir, &elif.body, target) {
-                            return Some(found);
-                        }
-                    }
-                    if let Some(body) = &view.else_stmts
-                        && let Some(found) = walk(tir, body, target)
-                    {
-                        return Some(found);
-                    }
-                    return Some(r);
-                }
-                TirTag::WhileLoop | TirTag::ForRange => {
-                    let body = tir.loop_body_view(r).expect("loop tag has a body");
-                    if let Some(found) = walk(tir, &body, target) {
-                        return Some(found);
-                    }
-                    return Some(r);
-                }
-                TirTag::Match => {
-                    for arm in tir.match_view(r).arms() {
-                        let body: Vec<TirRef> = arm.body.stmts().collect();
-                        if let Some(found) = walk(tir, &body, target) {
-                            return Some(found);
-                        }
-                    }
-                    return Some(r);
-                }
-                _ => {
-                    if let TirData::UnOp(o) = tir.inst(r).data
-                        && matches!(
-                            tir.inst(o).tag,
-                            TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange
-                        )
-                        && tir.contains_reachable(o, target)
-                    {
-                        return walk(tir, std::slice::from_ref(&o), target);
-                    }
-                    let mut operand_match = None;
-                    visit_operand_matches(tir, r, &mut |m| {
-                        if operand_match.is_none() && tir.contains_reachable(m, target) {
-                            operand_match = Some(m);
-                        }
-                    });
-                    if let Some(m) = operand_match {
-                        return walk(tir, std::slice::from_ref(&m), target);
-                    }
-                    return None;
-                }
-            }
-        }
-        None
-    }
-    let body = tir.body_stmts();
-    walk(tir, &body, target)
+pub(crate) fn outermost_branch_of(regions: &FlowRegions, target: ValueId) -> Option<ValueId> {
+    regions.outermost_branch_of(target)
 }
 
-/// Outermost branch statement containing `target`. Kept for the
-/// conditional-last-use re-anchor. A `match` in VALUE position (an
-/// operand of the containing statement, e.g. a VarDecl initializer)
-/// counts as a branch too: its arms cut paths the same way an if's
-/// do, and a last-use anchor inside one arm must re-anchor to the
-/// match statement so the cleanup fires on every arm's path (the
-/// switch payload resolves to the join — reached from all arms).
-pub(crate) fn outermost_branch_of(tir: &Tir, target: TirRef) -> Option<TirRef> {
-    fn walk<S: TirStmtList + ?Sized>(
-        tir: &Tir,
-        stmts: &S,
-        target: TirRef,
-        stack: &mut Vec<TirRef>,
-    ) -> Option<TirRef> {
-        for r in stmts.iter_refs() {
-            if r == target {
-                return stack.first().copied();
-            }
-            if !tir.contains_reachable(r, target) {
-                continue;
-            }
-            match tir.inst(r).tag {
-                TirTag::IfStmt => {
-                    stack.push(r);
-                    let view = tir.if_stmt_view(r);
-                    let mut found = walk(tir, &view.then_stmts, target, stack);
-                    for elif in &view.elif_branches {
-                        if found.is_none() {
-                            found = walk(tir, &elif.body, target, stack);
-                        }
-                    }
-                    if found.is_none()
-                        && let Some(else_stmts) = &view.else_stmts
-                    {
-                        found = walk(tir, else_stmts, target, stack);
-                    }
-                    if found.is_none() {
-                        found = stack.first().copied();
-                    }
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                TirTag::WhileLoop | TirTag::ForRange => {
-                    stack.push(r);
-                    let body = tir.loop_body_view(r).expect("loop tag has a body");
-                    let mut found = walk(tir, &body, target, stack);
-                    if found.is_none() {
-                        found = stack.first().copied();
-                    }
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                _ => {
-                    if let TirData::UnOp(o) = tir.inst(r).data
-                        && matches!(
-                            tir.inst(o).tag,
-                            TirTag::IfStmt | TirTag::WhileLoop | TirTag::ForRange
-                        )
-                        && tir.contains_reachable(o, target)
-                    {
-                        return walk(tir, std::slice::from_ref(&o), target, stack);
-                    }
-                    // A match nested in the statement's operands (a
-                    // VarDecl initializer, an Assign value, a call
-                    // argument — any depth): the outermost operand
-                    // match containing the target. Scrutinee and arms
-                    // alike are evaluated before the join, so an
-                    // arm-local last use re-anchors to the match — the
-                    // switch payload resolves to the join, reached
-                    // from every non-diverging arm (expression arms
-                    // included, which the statement-list descent above
-                    // cannot see).
-                    let mut operand_match: Option<TirRef> = None;
-                    visit_operand_matches(tir, r, &mut |m| {
-                        if operand_match.is_none() && tir.contains_reachable(m, target) {
-                            operand_match = Some(m);
-                        }
-                    });
-                    if let Some(m) = operand_match {
-                        return Some(stack.first().copied().unwrap_or(m));
-                    }
-                    return stack.first().copied();
-                }
-            }
-        }
-        None
-    }
-    let body = tir.body_stmts();
-    walk(tir, &body, target, &mut Vec::new())
-}
-
-fn declaration_dominates_anchor(
+pub(crate) fn declaration_dominates_anchor(
     flow: &Flow,
     fire_points: &FirePoints,
     dominators: &OnceCell<Dominators>,
-    declaration: TirRef,
-    anchor: TirRef,
+    declaration: ValueId,
+    anchor: ValueId,
 ) -> bool {
     let Some(declaration_block) = flow
         .step_block_of(declaration)
@@ -1144,15 +640,8 @@ fn declaration_dominates_anchor(
     }
 }
 
-fn normally_completing_branch(tir: &Tir, branch: TirRef) -> bool {
-    let mut body = HashSet::new();
-    tir.collect_reachable(branch, &mut body);
-    body.into_iter().all(|r| {
-        !matches!(
-            tir.inst(r).tag,
-            TirTag::Return | TirTag::ReturnVoid | TirTag::Break | TirTag::Continue
-        )
-    })
+fn normally_completing_branch(regions: &FlowRegions, branch: ValueId) -> bool {
+    regions.normally_completing(branch)
 }
 
 /// Last-use Free anchor for a named-binding owner whose raw last read
@@ -1164,32 +653,31 @@ fn normally_completing_branch(tir: &Tir, branch: TirRef) -> bool {
 /// Kept for the post-walk passes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn last_use_anchor(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
-    owner: TirRef,
-    after: TirRef,
+    owner: ValueId,
+    after: ValueId,
     sidecar: &FunctionSidecar,
     order: &[u32],
-    last_read_by_name: &HashMap<StringId, TirRef>,
-    loop_carried_owners: &HashSet<TirRef>,
+    last_read_by_name: &HashMap<StringId, ValueId>,
+    loop_carried_owners: &HashSet<ValueId>,
     fire_points: &FirePoints,
     dominators: &OnceCell<Dominators>,
     return_transferred: bool,
-) -> Option<TirRef> {
+) -> Option<ValueId> {
     // Assignment sites inherit the declaring binding, even when names shadow.
-    let binding = owner_binding_decl(tir, owner, pool).and_then(|(site, name)| {
-        if tir.inst(site).tag == TirTag::Assign {
+    let binding = owner_binding_decl(regions, owner, pool).and_then(|(site, name)| {
+        if regions.inst(site).tag == TirTag::Assign {
             sidecar.assign_binding[site.index()].map(|decl| (decl, name))
         } else {
             Some((site, name))
         }
     });
-    let binding_outlives = |branch_stmt: TirRef| {
-        binding
-            .is_some_and(|(decl, _)| decl.is_param() || !tir.contains_reachable(branch_stmt, decl))
+    let binding_outlives = |branch_stmt: ValueId| {
+        binding.is_some_and(|(decl, _)| decl.is_param() || !regions.contains(branch_stmt, decl))
     };
-    let outermost = outermost_branch_of(tir, after);
+    let outermost = outermost_branch_of(regions, after);
     // A by-move arm takes a payload from the enum. Do not free the enum
     // after its scrutinee read. The arm must read the payload first.
     // Match cleanup frees the payload on consuming arms. It frees the
@@ -1197,12 +685,12 @@ pub(crate) fn last_use_anchor(
     // of the same binding. Match-free bodies (and anonymous owners)
     // skip the innermost-branch walk entirely: it can only ever yield
     // a `Match` candidate when the body contains one.
-    let is_consuming_scrutinee_read = tir.contains_match
+    let is_consuming_scrutinee_read = regions.contains_match()
         && binding.is_some()
-        && innermost_branch_of(tir, after).is_some_and(|candidate| {
-            tir.inst(candidate).tag == TirTag::Match
-                && tir.match_view(candidate).scrutinee == after
-                && !tir.match_by_move_owner_refs(candidate, pool).is_empty()
+        && innermost_branch_of(regions, after).is_some_and(|candidate| {
+            regions.inst(candidate).tag == TirTag::Match
+                && regions.match_view(candidate).scrutinee == after
+                && !regions.match_by_move_owner_refs(candidate, pool).is_empty()
                 && binding.is_some_and(|(decl, _)| {
                     flow_owner_place(flow, after) == flow_owner_place(flow, decl)
                 })
@@ -1214,7 +702,7 @@ pub(crate) fn last_use_anchor(
     // scrutinee's last-use Free after it. That position cannot fire.
     // Return and loop-exit cleanup handle each terminating arm.
     if let Some(branch_stmt) = outermost
-        && tir.inst(branch_stmt).tag == TirTag::Match
+        && regions.inst(branch_stmt).tag == TirTag::Match
         && flow
             .term_block_of(branch_stmt)
             .is_some_and(|block| matches!(flow.term(block), Terminator::Switch { join: None, .. }))
@@ -1230,15 +718,15 @@ pub(crate) fn last_use_anchor(
             // the nested if join instead. Keep loop and if handling on
             // their existing paths: their exits have separate cleanup
             // rules for values declared inside them.
-            outermost.filter(|&branch_stmt| tir.inst(branch_stmt).tag == TirTag::Match)?;
-            innermost_branch_of(tir, after).filter(|&branch_stmt| {
-                tir.inst(branch_stmt).tag == TirTag::IfStmt && binding_outlives(branch_stmt)
+            outermost.filter(|&branch_stmt| regions.inst(branch_stmt).tag == TirTag::Match)?;
+            innermost_branch_of(regions, after).filter(|&branch_stmt| {
+                regions.inst(branch_stmt).tag == TirTag::IfStmt && binding_outlives(branch_stmt)
             })
         });
     Some(match branch {
         Some(branch_stmt) => {
             if matches!(
-                tir.inst(branch_stmt).tag,
+                regions.inst(branch_stmt).tag,
                 TirTag::WhileLoop | TirTag::ForRange
             ) && loop_carried_owners.contains(&owner)
                 && binding.is_some_and(|(_, name)| {
@@ -1269,13 +757,13 @@ pub(crate) fn last_use_anchor(
             binding.is_some()
                 && return_transferred
                 && matches!(
-                    tir.inst(branch_stmt).tag,
+                    regions.inst(branch_stmt).tag,
                     TirTag::WhileLoop | TirTag::ForRange
                 )
         }) =>
         {
             let declaration = binding.map(|(decl, _)| decl);
-            match innermost_branch_of(tir, after) {
+            match innermost_branch_of(regions, after) {
                 Some(inner)
                     if Some(inner) != outermost
                         && declaration.is_some_and(|decl| {
@@ -1292,18 +780,18 @@ pub(crate) fn last_use_anchor(
         None if outermost.is_some_and(|branch_stmt| {
             binding.is_some()
                 && matches!(
-                    tir.inst(branch_stmt).tag,
+                    regions.inst(branch_stmt).tag,
                     TirTag::WhileLoop | TirTag::ForRange
                 )
         }) =>
         {
             let declaration = binding.map(|(decl, _)| decl);
-            let ancestors = ancestor_branches_of(tir, after);
+            let ancestors = ancestor_branches_of(regions, after);
             let loop_depth = ancestors.iter().rposition(|&branch_stmt| {
                 matches!(
-                    tir.inst(branch_stmt).tag,
+                    regions.inst(branch_stmt).tag,
                     TirTag::WhileLoop | TirTag::ForRange
-                ) && declaration.is_some_and(|decl| tir.contains_reachable(branch_stmt, decl))
+                ) && declaration.is_some_and(|decl| regions.contains(branch_stmt, decl))
             });
             loop_depth
                 .and_then(|depth| {
@@ -1312,7 +800,11 @@ pub(crate) fn last_use_anchor(
                         .skip(depth + 1)
                         .copied()
                         .find(|&candidate| {
-                            normally_completing_branch(tir, candidate)
+                            let arm_local_tokens = declaration.is_some_and(|decl| {
+                                decl == candidate && !flow.token_places(decl).is_empty()
+                            });
+                            !arm_local_tokens
+                                && normally_completing_branch(regions, candidate)
                                 && declaration.is_some_and(|decl| {
                                     declaration_dominates_anchor(
                                         flow,
@@ -1330,200 +822,54 @@ pub(crate) fn last_use_anchor(
     })
 }
 
-/// All branch statements containing `target`, outermost first. Kept
-/// for the return-epilogue dedup.
-pub(crate) fn ancestor_branches_of(tir: &Tir, target: TirRef) -> Vec<TirRef> {
-    fn walk<S: TirStmtList + ?Sized>(
-        tir: &Tir,
-        stmts: &S,
-        target: TirRef,
-        stack: &mut Vec<TirRef>,
-    ) -> Option<Vec<TirRef>> {
-        for r in stmts.iter_refs() {
-            if r == target {
-                return Some(stack.clone());
-            }
-            if !tir.contains_reachable(r, target) {
-                continue;
-            }
-            let r = stmt_match(tir, r).unwrap_or(r);
-            match tir.inst(r).tag {
-                TirTag::IfStmt => {
-                    stack.push(r);
-                    let view = tir.if_stmt_view(r);
-                    let mut found = walk(tir, &view.then_stmts, target, stack);
-                    for elif in &view.elif_branches {
-                        if found.is_none() {
-                            found = walk(tir, &elif.body, target, stack);
-                        }
-                    }
-                    if found.is_none()
-                        && let Some(else_stmts) = &view.else_stmts
-                    {
-                        found = walk(tir, else_stmts, target, stack);
-                    }
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                TirTag::WhileLoop | TirTag::ForRange => {
-                    stack.push(r);
-                    let body = tir.loop_body_view(r).expect("loop tag has a body");
-                    let found = walk(tir, &body, target, stack);
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                TirTag::Match => {
-                    stack.push(r);
-                    let mut found = None;
-                    for body in match_arm_bodies(tir, r) {
-                        if found.is_none() {
-                            found = walk(tir, &body, target, stack);
-                        }
-                    }
-                    stack.pop();
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                _ => {
-                    let mut found = None;
-                    visit_operand_matches(tir, r, &mut |m| {
-                        if found.is_some() || !tir.contains_reachable(m, target) {
-                            return;
-                        }
-                        stack.push(m);
-                        for body in match_arm_bodies(tir, m) {
-                            if found.is_none() {
-                                found = walk(tir, &body, target, stack);
-                            }
-                        }
-                        stack.pop();
-                    });
-                    return Some(found.unwrap_or_else(|| stack.clone()));
-                }
-            }
-            let mut found = None;
-            visit_operand_matches(tir, r, &mut |m| {
-                if found.is_some() || !tir.contains_reachable(m, target) {
-                    return;
-                }
-                stack.push(m);
-                for body in match_arm_bodies(tir, m) {
-                    if found.is_none() {
-                        found = walk(tir, &body, target, stack);
-                    }
-                }
-                stack.pop();
-            });
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-    let body = tir.body_stmts();
-    walk(tir, &body, target, &mut Vec::new()).unwrap_or_default()
+/// All branch constructs containing `target`, outermost first.
+pub(crate) fn ancestor_branches_of(regions: &FlowRegions, target: ValueId) -> Vec<ValueId> {
+    regions.ancestors(target)
 }
 
-/// The binding whose initializer (`VarDecl`) or value (`Assign`)
-/// produced `owner` — (decl statement, binding name) — or `None` for
-/// anonymous producers. Kept for the post-walk passes. The decl
-/// statement, not just the name, lets consumers tell a binding
-/// declared outside a branch from a same-named shadow declared
-/// inside it.
+/// The binding whose initializer or replacement value produced `owner`.
 pub(crate) fn owner_binding_decl(
-    tir: &Tir,
-    owner: TirRef,
-    pool: &InternPool,
-) -> Option<(TirRef, StringId)> {
-    fn walk<S: TirStmtList + ?Sized>(
-        tir: &Tir,
-        stmts: &S,
-        owner: TirRef,
-        pool: &InternPool,
-    ) -> Option<(TirRef, StringId)> {
-        for r in stmts.iter_refs() {
-            let r = stmt_match(tir, r).unwrap_or(r);
-            match tir.inst(r).tag {
+    regions: &FlowRegions,
+    owner: ValueId,
+    _pool: &InternPool,
+) -> Option<(ValueId, StringId)> {
+    for block in regions.flow().forward_order() {
+        for step in regions.flow().block_steps(block) {
+            match regions.inst(step.inst).tag {
                 TirTag::VarDecl => {
-                    let view = tir.var_decl_view(r);
-                    if view.initializer == owner || r == owner {
-                        return Some((r, tir.binding_name(view.id)));
+                    let view = regions.var_decl_view(step.inst);
+                    if view.initializer == owner || step.inst == owner {
+                        return Some((step.inst, regions.binding_name(view.id)));
                     }
                 }
                 TirTag::Assign => {
-                    let view = tir.assign_view(r);
+                    let view = regions.assign_view(step.inst);
                     if view.value == owner {
-                        return Some((r, tir.binding_name(view.id)));
-                    }
-                }
-                TirTag::IfStmt => {
-                    let view = tir.if_stmt_view(r);
-                    if let Some(found) = walk(tir, &view.then_stmts, owner, pool) {
-                        return Some(found);
-                    }
-                    for elif in &view.elif_branches {
-                        if let Some(found) = walk(tir, &elif.body, owner, pool) {
-                            return Some(found);
-                        }
-                    }
-                    if let Some(else_stmts) = &view.else_stmts
-                        && let Some(found) = walk(tir, else_stmts, owner, pool)
-                    {
-                        return Some(found);
-                    }
-                }
-                TirTag::WhileLoop | TirTag::ForRange => {
-                    let body = tir.loop_body_view(r).expect("loop tag has a body");
-                    if let Some(found) = walk(tir, &body, owner, pool) {
-                        return Some(found);
-                    }
-                }
-                TirTag::Match => {
-                    let token_refs = tir.match_by_move_owner_refs(r, pool);
-                    let mut token_cursor = 0;
-                    for arm in tir.match_view(r).arms() {
-                        for binding in arm.bindings() {
-                            if pool.is_copy(binding.ty) {
-                                continue;
-                            }
-                            let token = token_refs[token_cursor];
-                            token_cursor += 1;
-                            if token == owner {
-                                return Some((r, tir.binding_name(binding.id)));
-                            }
-                        }
-                        let body: Vec<TirRef> = arm.body.stmts().collect();
-                        if let Some(found) = walk(tir, &body, owner, pool) {
-                            return Some(found);
-                        }
+                        return Some((step.inst, regions.binding_name(view.id)));
                     }
                 }
                 _ => {}
             }
-            let mut found = None;
-            visit_operand_matches(tir, r, &mut |m| {
-                if found.is_some() {
-                    return;
-                }
-                for body in match_arm_bodies(tir, m) {
-                    if found.is_none() {
-                        found = walk(tir, &body, owner, pool);
-                    }
-                }
-            });
-            if found.is_some() {
-                return found;
+        }
+    }
+    for (owner_inst, places) in regions.flow().token_places_iter() {
+        if !matches!(
+            regions.inst(owner_inst).tag,
+            TirTag::Match | TirTag::Destructure
+        ) {
+            continue;
+        }
+        for &place in places {
+            let ryo_core::flow::Place::Token { inst, name, .. } = regions.flow().place(place)
+            else {
+                continue;
+            };
+            if *inst == owner {
+                return Some((owner_inst, *name));
             }
         }
-        None
     }
-    let body = tir.body_stmts();
-    walk(tir, &body, owner, pool)
+    None
 }
 
 /// Insert into an arg-partition set. These sets are arg-count-sized

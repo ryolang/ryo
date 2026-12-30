@@ -24,7 +24,7 @@ fn validator_accepts_straight_line_last_use() {
         "fixture must schedule at least one free"
     );
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -68,7 +68,7 @@ fn validator_accepts_if_else_borrows() {
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -94,7 +94,7 @@ fn validator_accepts_match_by_move_arm() {
         "fixture must schedule at least one arm drop"
     );
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -116,7 +116,7 @@ fn validator_accepts_loop_body_frees() {
     assert!(diags.is_empty(), "got {diags:?}");
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -209,10 +209,10 @@ fn validator_rejects_distinct_targets_aliasing_one_place_at_one_position() {
     assert!(diags.is_empty(), "clean program; got {diags:?}");
     let mut sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
     let flow = build_flow(&tirs[0], pool);
-    let places = cv::TargetPlaces::build(&tirs[0], &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     // Any two distinct instructions naming one place.
-    let refs: Vec<ryo_core::tir::TirRef> = (1..tirs[0].instructions.len())
-        .map(|i| ryo_core::tir::TirRef::from_raw(u32::try_from(i).expect("index fits u32")))
+    let refs: Vec<ValueId> = (1..tirs[0].instructions.len())
+        .map(|i| ValueId::from_raw(u32::try_from(i).expect("index fits u32")))
         .collect();
     let mut pair = None;
     'outer: for (a, &r1) in refs.iter().enumerate() {
@@ -309,7 +309,7 @@ fn validator_accepts_same_target_double_anchor_by_design() {
         "fixture must contain the by-design double-anchor; got {anchors:?}"
     );
     let flow = build_flow(&tir, &pool);
-    let places = cv::TargetPlaces::build(&tir, &flow, &pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, &pool);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
     cv::validate_positions(
         &flow,
@@ -323,9 +323,9 @@ fn validator_accepts_same_target_double_anchor_by_design() {
 // ─── Path-aware obligation validation (P2a) ─────────────────────────────
 
 /// Test helper: run `check` on `src`, then hand the caller the captured
-/// final ownership state, the rebuilt flow, and the extracted sidecar
+/// final ownership state, the analyzed flow, and the extracted sidecar
 /// for `name` — `corrupt` mutates the sidecar before the path checks.
-fn path_check_harness(
+pub(in crate::ownership) fn path_check_harness(
     src: &str,
     name: &str,
 ) -> (
@@ -336,7 +336,7 @@ fn path_check_harness(
     Ownership,
     FunctionSidecar,
 ) {
-    let (diags, mut sidecar, tirs, context) = check_src_full(src);
+    let (diags, mut sidecar, tirs, flows, context) = check_src_full_with_flows(src);
     let pool = context.pool();
     assert!(
         diags
@@ -350,7 +350,7 @@ fn path_check_harness(
         .expect("fixture function exists");
     let own = cv::take_test_ownership(tirs[idx].name).expect("captured ownership");
     let sc = take_function_sidecar(&mut sidecar, tirs[idx].decl);
-    let flow = build_flow(&tirs[idx], pool);
+    let flow = flows[idx].clone();
     let main_ref = tirs[idx]
         .body_stmts()
         .get(0)
@@ -428,7 +428,7 @@ fn naive_place_roots(
                 seat(&mut parent, home, tir.var_decl_view(*decl).initializer);
             }
             for (slot, bound) in sidecar.assign_binding.iter().enumerate() {
-                if *bound == Some(decl.source()) {
+                if *bound == Some(*decl) {
                     let assign = TirRef::from_raw(slot as u32);
                     if tir.inst(assign).tag == TirTag::Assign {
                         seat(&mut parent, home, tir.assign_view(assign).value);
@@ -500,13 +500,13 @@ fn main():
         if let Place::Local { decl, name, .. } = place
             && pool.str(*name) == "s"
         {
-            Some(decl.source())
+            Some(*decl)
         } else {
             None
         }
     });
     let s_decl = s_decl.expect("fixture's s binding");
-    let s_reseats: Vec<TirRef> = sc
+    let s_reseats: Vec<ValueId> = sc
         .assign_binding
         .iter()
         .enumerate()
@@ -514,12 +514,13 @@ fn main():
             **bound == Some(s_decl)
                 && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
         })
-        .map(|(slot, _)| TirRef::from_raw(slot as u32))
+        .map(|(slot, _)| ValueId::from_raw(slot as u32))
         .collect();
     assert_eq!(s_reseats.len(), 2, "fixture must contain both s reseats");
     assert!(sc.free_on_reassign[s_reseats[0].index()].is_none());
     assert!(sc.free_on_reassign[s_reseats[1].index()].is_some());
-    let (reassign_orders, displacement_orders, _, _) = binding_value_maps(tir, &sc, &order);
+    let (reassign_orders, displacement_orders, _, _) =
+        binding_value_maps(&FlowRegions::new(&flow), &sc, &order);
     assert_eq!(
         reassign_orders.get(&s_decl).map(Vec::as_slice),
         Some(s_reseats.as_slice()),
@@ -532,7 +533,7 @@ fn main():
     );
 
     let match_inst = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
+        .map(ValueId::from_raw)
         .find(|&r| tir.inst(r).tag == TirTag::Match)
         .expect("fixture's match");
     let expected_token = flow.places.iter().enumerate().find_map(|(index, place)| {
@@ -545,7 +546,7 @@ fn main():
         }
     });
     let expected_token = expected_token.expect("fixture's x token place");
-    let token_adoptions: Vec<(TirRef, Vec<ryo_core::flow::PlaceId>)> = flow
+    let token_adoptions: Vec<(ValueId, Vec<ryo_core::flow::PlaceId>)> = flow
         .token_places_iter()
         .map(|(inst, places)| (inst, places.to_vec()))
         .collect();
@@ -560,22 +561,19 @@ fn main():
         let Place::Local { decl, .. } = place else {
             continue;
         };
-        let expected: Vec<TirRef> = sc
+        let expected: Vec<ValueId> = sc
             .assign_binding
             .iter()
             .enumerate()
             .filter(|(slot, bound)| {
-                **bound == Some(decl.source())
+                **bound == Some(*decl)
                     && tir.inst(TirRef::from_raw(*slot as u32)).tag == TirTag::Assign
             })
-            .map(|(slot, _)| TirRef::from_raw(slot as u32))
+            .map(|(slot, _)| ValueId::from_raw(slot as u32))
             .collect();
         saw_repeated_reassignment |= expected.len() >= 2;
         assert_eq!(
-            reassign_orders
-                .get(&decl.source())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
+            reassign_orders.get(decl).map(Vec::as_slice).unwrap_or(&[]),
             expected,
             "shared assignments must match the sidecar scan for {decl:?}"
         );
@@ -585,15 +583,15 @@ fn main():
         "fixture must exercise repeated reassignment"
     );
 
-    let indexed = cv::place_roots(tir, &flow, &own, &sc, &reassign_orders);
+    let indexed = cv::place_roots(&FlowRegions::new(&flow), &flow, &own, &sc, &reassign_orders);
     assert_eq!(indexed, naive_place_roots(tir, &flow, &own, &sc));
 }
 
-fn reassign_orders_for(
+pub(in crate::ownership) fn reassign_orders_for(
     tir: &ryo_core::tir::Tir,
     flow: &Flow,
     sc: &FunctionSidecar,
-) -> std::collections::HashMap<TirRef, Vec<TirRef>> {
+) -> std::collections::HashMap<ValueId, Vec<ValueId>> {
     let order: Vec<u32> = (0..tir.instructions.len() as u32)
         .map(|i| {
             if i == 0 {
@@ -603,7 +601,7 @@ fn reassign_orders_for(
             }
         })
         .collect();
-    binding_value_maps(tir, sc, &order).0
+    binding_value_maps(&FlowRegions::new(flow), sc, &order).0
 }
 
 fn run_path_checks(
@@ -614,22 +612,26 @@ fn run_path_checks(
     sc: &FunctionSidecar,
     no_escapes: bool,
 ) -> cv::ValidationSummary {
+    let mut candidate = sc.clone();
+    candidate.seal();
+    let sc = &candidate;
     let tir = tirs
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
         .expect("the fixture's tir");
+    let regions = FlowRegions::new(flow);
     let reassign_orders = reassign_orders_for(tir, flow, sc);
-    let places = cv::TargetPlaces::build(tir, flow, pool);
+    let places = cv::TargetPlaces::build(&regions, flow, pool);
     let idx = cv::StepIndex::build(flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-    let events = cv::collect_events(tir, &places, flow, &fire_points, sc, own, pool);
-    let table = cv::generation_table(tir, flow, pool, &idx, sc);
+    let events = cv::collect_events(&regions, &places, flow, &fire_points, sc, own, pool);
+    let table = cv::generation_table(&regions, flow, pool, &idx, sc);
     let mut summary = cv::ValidationSummary {
         required_checks_ran: true,
         ..Default::default()
     };
     cv::validate_no_path_double_destruction(
-        tir,
+        &regions,
         flow,
         own,
         sc,
@@ -639,7 +641,7 @@ fn run_path_checks(
         &mut summary,
     );
     cv::validate_path_coverage(
-        tir,
+        &regions,
         flow,
         pool,
         own,
@@ -650,7 +652,7 @@ fn run_path_checks(
         &mut summary,
     );
     let ctx = cv::Ctx {
-        tir,
+        regions: &regions,
         flow,
         own,
         sidecar: sc,
@@ -664,6 +666,16 @@ fn run_path_checks(
     cv::validate_promo(&ctx, &mut summary);
     let _ = no_escapes; // the escape predicate is gone — coverage is per-path events
     summary
+}
+
+fn run_path_checks_with_non_exact_positions(
+    tirs: &[ryo_core::tir::Tir],
+    pool: &InternPool,
+    flow: &Flow,
+    own: &Ownership,
+    sc: &FunctionSidecar,
+) -> cv::ValidationSummary {
+    cv::with_non_exact_positions_for_test(|| run_path_checks(tirs, pool, flow, own, sc, false))
 }
 
 /// Negative pin: cleanup removed from one branch while the
@@ -733,10 +745,15 @@ fn path_double_destruction_flags_before_branch_and_at_join() {
         .first()
         .copied()
         .expect("the arm falls through to the join");
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| matches!(tir.inst(r).tag, ryo_core::tir::TirTag::VarDecl))
+        .expect("the binding declaration");
+    let home = flow.local_of_decl(declaration).expect("binding home");
     sc.drops.push(DropOp {
         position: DropPosition::BlockStart { block: join },
-        target: last_use.target,
-        binding: None,
+        target: ValueId::from_tir(declaration),
+        binding: Some(home),
         span: last_use.span,
     });
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -760,15 +777,23 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .iter()
         .find(|t| pool.str(t.name) == "identity")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
+    let mut events = cv::collect_events(
+        &FlowRegions::new(&flow),
+        &places,
+        &flow,
+        &fire_points,
+        &sc,
+        &own,
+        pool,
+    );
     let transfer = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::TransferReturn)
-        .map(|(place, event)| (place, *event))
+        .map(|(place, event)| (place, event.clone()))
         .expect("returning s creates a return-transfer event");
     let (place, mut release) = transfer;
     release.kind = cv::EventKind::Destroy;
@@ -781,11 +806,11 @@ fn path_double_destruction_flags_release_and_return_transfer() {
         .get_mut(&place)
         .expect("transfer place exists")
         .push(release);
-    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
+    let table = cv::generation_table(&FlowRegions::new(&flow), &flow, pool, &index, &sc);
     let mut summary = cv::ValidationSummary::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cv::validate_no_path_double_destruction(
-            tir,
+            &FlowRegions::new(&flow),
             &flow,
             &own,
             &sc,
@@ -813,18 +838,32 @@ fn path_double_destruction_checks_same_block_reentry() {
         .iter()
         .find(|t| pool.str(t.name) == "main")
         .expect("the fixture's body");
-    let places = cv::TargetPlaces::build(tir, &flow, pool);
+    let places = cv::TargetPlaces::build(&FlowRegions::new(&flow), &flow, pool);
     let index = cv::StepIndex::build(&flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
-    let mut events = cv::collect_events(tir, &places, &flow, &fire_points, &sc, &own, pool);
+    let mut events = cv::collect_events(
+        &FlowRegions::new(&flow),
+        &places,
+        &flow,
+        &fire_points,
+        &sc,
+        &own,
+        pool,
+    );
     let template = events
         .iter()
         .flat_map(|(&place, events)| events.iter().map(move |event| (place, event)))
         .find(|(_, event)| event.kind == cv::EventKind::Destroy)
-        .map(|(place, event)| (place, *event))
+        .map(|(place, event)| (place, event.clone()))
         .expect("the allocated string has a scheduled release");
-    let table = cv::generation_table(tir, &flow, pool, &index, &sc);
-    let roots = cv::place_roots(tir, &flow, &own, &sc, &reassign_orders_for(tir, &flow, &sc));
+    let table = cv::generation_table(&FlowRegions::new(&flow), &flow, pool, &index, &sc);
+    let roots = cv::place_roots(
+        &FlowRegions::new(&flow),
+        &flow,
+        &own,
+        &sc,
+        &reassign_orders_for(tir, &flow, &sc),
+    );
     let reachable = cv::reachable_blocks(&flow);
     let (place, template) = template;
     let root = roots[place.0 as usize];
@@ -865,7 +904,7 @@ fn path_double_destruction_checks_same_block_reentry() {
         })
         .expect("the loop body has a cyclic block with two uncut ordinals");
 
-    let mut first = template;
+    let mut first = template.clone();
     first.point = cv::Point { block, ordinal: 0 };
     first.pos = DropPosition::BlockStart { block };
     let mut second = template;
@@ -879,7 +918,7 @@ fn path_double_destruction_checks_same_block_reentry() {
     let mut summary = cv::ValidationSummary::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cv::validate_no_path_double_destruction(
-            tir,
+            &FlowRegions::new(&flow),
             &flow,
             &own,
             &sc,
@@ -930,6 +969,71 @@ fn path_coverage_flags_return_path_drop_removed() {
     run_path_checks(&tirs, pool, &flow, &own, &sc, false);
 }
 
+/// Positive pin: same-target releases on distinct successor edges are
+/// independent events. An exact duplicate of one edge remains a no-op.
+#[test]
+fn path_checks_accept_same_target_releases_on_distinct_edges() {
+    let src = "fn run(choice: bool):\n\towned = \"original heap payload that needs cleanup\" + \"!\"\n\tif choice:\n\t\t0\n\telse:\n\t\t0\n\nfn main():\n\trun(false)\n\trun(true)\n";
+    let (tirs, context, _main, flow, own, mut sc) = path_check_harness(src, "run");
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl)
+        .expect("owned declaration");
+    let if_stmt = (1..tir.instructions.len() as u32)
+        .map(ryo_core::tir::TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("if statement");
+    let home = flow
+        .local_of_decl(ValueId::from_tir(declaration))
+        .expect("owned home");
+    let from = flow
+        .term_block_of(ValueId::from_tir(if_stmt))
+        .expect("if branch");
+    let successors = flow.successors(from).to_vec();
+    assert_eq!(successors.len(), 2, "{successors:?}");
+    sc.drops.clear();
+    for &to in &successors {
+        sc.drops.push(DropOp {
+            position: DropPosition::AfterEdge { from, to },
+            target: ValueId::from_tir(declaration),
+            binding: Some(home),
+            span: ryo_core::span::Span::EMPTY,
+        });
+    }
+    sc.drops.push(sc.drops[0]);
+    sc.seal();
+
+    let summary = cv::validate_cleanup(
+        &FlowRegions::new(&flow),
+        &flow,
+        pool,
+        &own,
+        &sc,
+        &reassign_orders_for(tir, &flow, &sc),
+        true,
+    );
+    assert!(
+        summary.proof_complete(),
+        "both edge events must be validated, with exact duplicates tolerated: {summary:?}"
+    );
+    let regions = FlowRegions::new(&flow);
+    let places = cv::TargetPlaces::build(&regions, &flow, pool);
+    let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
+    let events = cv::collect_events(&regions, &places, &flow, &fire_points, &sc, &own, pool);
+    let edge_events: Vec<_> = events
+        .values()
+        .flatten()
+        .filter(|event| matches!(event.pos, DropPosition::AfterEdge { .. }))
+        .collect();
+    assert_eq!(
+        edge_events.len(),
+        2,
+        "different successor edges must not collapse, but exact duplicates must: {edge_events:?}"
+    );
+}
+
 /// Positive pin: sibling-arm one-drop-per-arm and conditional events on
 /// disjoint paths are NOT flagged.
 #[test]
@@ -968,7 +1072,12 @@ fn path_checks_accept_by_design_double_anchor() {
     let tir = tb.finish(&[ret]);
     let mut sink = DiagSink::new();
     let flow = build_flow(&tir, &pool);
-    let mut sidecar = check(std::slice::from_ref(&tir), &[flow], &pool, &mut sink);
+    let mut sidecar = check(
+        std::slice::from_ref(&tir),
+        std::slice::from_ref(&flow),
+        &pool,
+        &mut sink,
+    );
     let diags = sink.into_diags();
     assert_eq!(diags.len(), 1, "got {diags:?}");
     assert_eq!(diags[0].code, DiagCode::DeadStore);
@@ -981,7 +1090,6 @@ fn path_checks_accept_by_design_double_anchor() {
         .find(|drop| drop.target == ryo_core::tir::TirRef::param(0))
         .expect("unconsumed move parameter cleanup");
     sc.drops.push(param_drop);
-    let flow = build_flow(&tir, &pool);
     run_path_checks(std::slice::from_ref(&tir), &pool, &flow, &own, &sc, false);
 }
 
@@ -1019,6 +1127,73 @@ fn path_coverage_choose_false_path_cleanup_removed() {
     );
 }
 
+#[test]
+fn path_double_destruction_rejects_release_after_parameter_binding_move() {
+    let src = "fn move_local(move value: str):\n\tlocal = value\n\tprint(local)\n";
+    let (_t, _p, _m, flow, own, sc) = path_check_harness(src, "move_local");
+    let summary = run_path_checks(&_t, _p.pool(), &flow, &own, &sc, false);
+    assert!(
+        summary.proof_complete(),
+        "the valid parameter move must remain accepted: {summary:?}"
+    );
+    let declaration = (1.._t[0].instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| _t[0].inst(r).tag == TirTag::VarDecl)
+        .expect("local declaration");
+    let declaration = ValueId::from_tir(declaration);
+    let declaration_block = flow.step_block_of(declaration).expect("declaration block");
+    let declaration_ordinal = flow
+        .block_steps(declaration_block)
+        .iter()
+        .position(|step| step.inst == declaration)
+        .expect("declaration step") as u32;
+    let param_home = flow
+        .places
+        .iter()
+        .position(|place| matches!(place, ryo_core::flow::Place::Param { index: 0, .. }))
+        .map(|index| ryo_core::flow::PlaceId(index as u32))
+        .expect("parameter home");
+    let regions = FlowRegions::new(&flow);
+    let places = cv::TargetPlaces::build(&regions, &flow, _p.pool());
+    let fire_points = ryo_core::flow::fire_points::FirePoints::new(&flow);
+    let mut events =
+        cv::collect_events(&regions, &places, &flow, &fire_points, &sc, &own, _p.pool());
+    events
+        .get_mut(&param_home)
+        .expect("parameter transfer")
+        .push(cv::Event {
+            point: ryo_core::flow::fire_points::FirePoint {
+                block: declaration_block,
+                ordinal: declaration_ordinal + 2,
+            },
+            target: ValueId::param(0),
+            kind: cv::EventKind::Destroy,
+            pos: DropPosition::AfterStep { inst: declaration },
+            exact: true,
+            generation: None,
+            field: None,
+        });
+    let idx = cv::StepIndex::build(&flow);
+    let table = cv::generation_table(&regions, &flow, _p.pool(), &idx, &sc);
+    let reassign_orders = reassign_orders_for(&_t[0], &flow, &sc);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cv::validate_no_path_double_destruction(
+            &regions,
+            &flow,
+            &own,
+            &sc,
+            &reassign_orders,
+            &events,
+            &table,
+            &mut cv::ValidationSummary::default(),
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "a release after the parameter moved into distinct local storage must be rejected"
+    );
+}
+
 /// UAF-direction pin: a base release cloned BEFORE a reachable
 /// view use — the free can fire before the view's final read.
 #[test]
@@ -1047,10 +1222,21 @@ fn view_protection_flags_release_before_view_use() {
             })
         })
         .expect("a block holds the view read");
+    let view_read = flow
+        .block_steps(view_read_block)
+        .iter()
+        .find(|step| {
+            matches!(
+                _t.iter()
+                    .find(|t| !t.body_stmts().is_empty())
+                    .map(|t| t.inst(step.inst.source()).tag),
+                Some(ryo_core::tir::TirTag::Var)
+            )
+        })
+        .expect("the view read step")
+        .inst;
     sc.drops.push(DropOp {
-        position: DropPosition::BlockStart {
-            block: view_read_block,
-        },
+        position: DropPosition::BeforeStep { inst: view_read },
         target: base_free.target,
         binding: None,
         span: base_free.span,
@@ -1064,38 +1250,45 @@ fn view_protection_flags_release_before_view_use() {
     );
 }
 
-/// Verdict-honesty pin: a genuinely unresolvable
-/// position — the loop's test terminator destroyed in a hand-corrupted
-/// Flow, so the payload anchor's matching test is unreachable and the
-/// resolver keeps its NON-exact fallback — yields NOT PROVED accounting
-/// (counted in the summary), never a violation assertion: an estimated
-/// lower bound cannot prove a hazard.
+/// An edited Flow cannot reach cleanup validation. The original artifacts
+/// remain compatible and usable after the candidate is rejected.
 #[test]
-fn view_protection_non_exact_release_counts_not_proved() {
+fn edited_flow_is_rejected_before_view_validation() {
     let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
     let (tirs, context, _main, mut flow, own, sc) = path_check_harness(src, "main");
     let pool = context.pool();
-    // The intact compound-condition schedule resolves exactly and
-    // passes with every check proved.
     let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert_eq!(
         summary.views_not_proved, 0,
         "the intact compound-condition schedule proves its view checks: {summary:?}"
     );
-    // Corrupt the Flow: the loop's test block no longer holds the
-    // matching WhileTest — the loop-completion position stays NON-exact.
+    let original = flow.clone();
     let test_block = flow
         .forward_order()
         .find(|&b| matches!(flow.term(b), ryo_core::flow::Terminator::WhileTest { .. }))
         .expect("the compound loop's test block");
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
-    // The corrupted schedule must NOT panic; the non-exact release is
-    // counted as NOT PROVED (the only honest verdict for an estimate).
-    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
+
+    let error = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sc, pool)
+        .err()
+        .expect("an edited Flow must be rejected before validation");
+    assert!(error.contains("Flow changed after publication"), "{error}");
+    ryo_core::flow::cleanup::CleanupPlan::resolve(&original, &sc, pool)
+        .expect("the original Flow and cleanup remain usable");
+}
+
+#[test]
+fn non_exact_positions_increment_views_not_proved() {
+    let src = "fn main():\n\ts = \"0123456789012345678901234567890123456789\"\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n";
+    let (tirs, context, _main, flow, own, sc) = path_check_harness(src, "main");
+    let summary = run_path_checks_with_non_exact_positions(&tirs, context.pool(), &flow, &own, &sc);
     assert!(
         summary.views_not_proved > 0,
-        "a non-exact release position must yield NOT PROVED accounting: {summary:?}"
+        "a non-exact release must yield NOT PROVED accounting: {summary:?}"
     );
+    assert!(!summary.proof_complete());
+    let exact = run_path_checks(&tirs, context.pool(), &flow, &own, &sc, false);
+    assert!(exact.proof_complete(), "position override must reset");
 }
 
 #[test]
@@ -1112,7 +1305,7 @@ fn unresolved_cleanup_position_is_reported_as_invalid() {
     };
 
     let summary = cv::validate_cleanup(
-        &tirs[0],
+        &FlowRegions::new(&flow),
         &flow,
         pool,
         &own,
@@ -1363,19 +1556,23 @@ fn run_view_protection_only(
     own: &Ownership,
     sc: &FunctionSidecar,
 ) {
+    let mut candidate = sc.clone();
+    candidate.seal();
+    let sc = &candidate;
     let tir = tirs
         .iter()
         .find(|t| build_flow(t, pool).blocks.len() == flow.blocks.len())
         .expect("the fixture's tir");
-    let places = cv::TargetPlaces::build(tir, flow, pool);
+    let regions = FlowRegions::new(flow);
+    let places = cv::TargetPlaces::build(&regions, flow, pool);
     let idx = cv::StepIndex::build(flow);
     let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-    let events = cv::collect_events(tir, &places, flow, &fire_points, sc, own, pool);
-    let table = cv::generation_table(tir, flow, pool, &idx, sc);
+    let events = cv::collect_events(&regions, &places, flow, &fire_points, sc, own, pool);
+    let table = cv::generation_table(&regions, flow, pool, &idx, sc);
     let reassign_orders = reassign_orders_for(tir, flow, sc);
     let mut summary = cv::ValidationSummary::default();
     let ctx = cv::Ctx {
-        tir,
+        regions: &regions,
         flow,
         own,
         sidecar: sc,
@@ -1526,20 +1723,13 @@ fn view_protection_accepts_zero_iteration_path() {
 
 // ─── Proof accounting (three outcomes everywhere) ────────────────────────
 
-/// Item-5 pin: a NON-exact promotion release yields NOT PROVED
-/// accounting — counted in `promo_pairings_not_proved`, never treated
-/// as Proven. Constructed by corrupting the Flow (the loop's test
-/// terminator destroyed) so the loop-anchored promo frees resolve to
-/// the resolver's NonExact fallback.
+/// An edited Flow cannot reach promotion validation. The original artifacts
+/// remain compatible and usable after the candidate is rejected.
 #[test]
-fn promo_non_exact_release_counts_not_proved() {
-    // A borrowed-param view whose promotion free is loop-anchored (the
-    // view's last use is inside the loop; the freeze machinery defers
-    // the free to the loop exit).
+fn edited_flow_is_rejected_before_promotion_validation() {
     let src = "fn scan(s: str):\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n\nfn main():\n\tscan(\"0123456789012345678901234567890123456789\")\n";
     let (tirs, context, _m, mut flow, own, sc) = path_check_harness(src, "scan");
     let pool = context.pool();
-    // Intact: the loop-deferred promo schedule proves out.
     let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
     assert!(
         summary.promo_pairings > 0,
@@ -1549,27 +1739,35 @@ fn promo_non_exact_release_counts_not_proved() {
         summary.proof_complete(),
         "the intact promo schedule proves out: {summary:?}"
     );
-    // Corrupt the Flow: the compound-condition loop's test terminator
-    // destroyed — the loop-anchored promo frees turn NonExact (the
-    // resolver's unresolvable-loop fallback) while staying on the
-    // covering path (the alloc's pre-header block terminator).
+    let original = flow.clone();
     let test_block = flow
         .forward_order()
         .find(|&b| matches!(flow.term(b), ryo_core::flow::Terminator::WhileTest { .. }))
         .expect("the while loop's test block");
     flow.terms[test_block.0 as usize] = ryo_core::flow::Terminator::ReturnVoid;
-    // No check may assert from an estimated position — and the pairing
-    // must be accounted as NOT PROVED.
-    let summary = run_path_checks(&tirs, pool, &flow, &own, &sc, false);
+
+    let error = ryo_core::flow::cleanup::CleanupPlan::resolve(&flow, &sc, pool)
+        .err()
+        .expect("an edited Flow must be rejected before validation");
+    assert!(error.contains("Flow changed after publication"), "{error}");
+    ryo_core::flow::cleanup::CleanupPlan::resolve(&original, &sc, pool)
+        .expect("the original Flow and cleanup remain usable");
+}
+
+#[test]
+fn non_exact_positions_increment_promo_pairings_not_proved() {
+    let src = "fn scan(s: str):\n\tv = s[0:2]\n\tmut i = 0\n\twhile i < 2 and true:\n\t\tprint(v)\n\t\ti += 1\n\nfn main():\n\tscan(\"0123456789012345678901234567890123456789\")\n";
+    let (tirs, context, _m, flow, own, sc) = path_check_harness(src, "scan");
+    let summary = run_path_checks_with_non_exact_positions(&tirs, context.pool(), &flow, &own, &sc);
     assert!(
         summary.promo_pairings_not_proved > 0,
-        "a non-exact promo release must yield NOT PROVED accounting: {summary:?}"
+        "a non-exact promotion pairing must yield NOT PROVED accounting: {summary:?}"
     );
-    assert!(
-        !summary.proof_complete(),
-        "an unproved supported shape must keep the proof-completeness predicate false"
-    );
+    assert!(!summary.proof_complete());
+    let exact = run_path_checks(&tirs, context.pool(), &flow, &own, &sc, false);
+    assert!(exact.proof_complete(), "position override must reset");
 }
+
 /// Item-5 pin: unreachable events create no false obligations — a
 /// release parked in a dead join block (Unreachable terminator) is
 /// excluded and COUNTED (`events_unreachable`), never mistaken for
@@ -1682,13 +1880,13 @@ fn validator_corpus_satisfies_proof_completeness() {
 fn skipped_validation_does_not_prove_completeness() {
     assert!(!cv::ValidationSummary::default().proof_complete());
     let src = "fn main():\n\tprint(1)\n";
-    let (_, mut sidecar, tirs, context) = check_src_full(src);
+    let (_, mut sidecar, tirs, flows, context) = check_src_full_with_flows(src);
     let pool = context.pool();
     let sc = take_function_sidecar(&mut sidecar, tirs[0].decl);
-    let flow = build_flow(&tirs[0], pool);
+    let flow = flows[0].clone();
     let own = cv::take_test_ownership(tirs[0].name).expect("ownership recorded");
     let summary = cv::validate_cleanup(
-        &tirs[0],
+        &FlowRegions::new(&flow),
         &flow,
         pool,
         &own,
@@ -1698,4 +1896,68 @@ fn skipped_validation_does_not_prove_completeness() {
     );
     assert!(!summary.required_checks_ran);
     assert!(!summary.proof_complete());
+}
+
+#[test]
+fn after_edge_payload_token_is_rejected_before_initialization() {
+    let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tpacket = Packet.Text(\"heap payload\" + \"!\")\n\tmatch packet:\n\t\tText(payload):\n\t\t\tprint(payload)\n\t\tEmpty:\n\t\t\tprint(\"empty\")\n";
+    let (diags, mut sidecar, tirs, flows, mut context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "match fixture must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let match_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Match)
+        .expect("match instruction");
+    let token = tir
+        .match_by_move_owner_refs(match_inst, pool)
+        .into_iter()
+        .next()
+        .expect("payload token");
+    let from = flow.term_block_of(match_inst).expect("match dispatch");
+    let to = match_arm_blocks(flow, match_inst)[0];
+    let cleanup = sidecar.function_mut(tir.decl).expect("match cleanup");
+    cleanup.drops.clear();
+    cleanup.drops.push(DropOp {
+        position: DropPosition::AfterEdge { from, to },
+        target: token.into(),
+        binding: None,
+        span: ryo_core::span::Span::EMPTY,
+    });
+    cleanup.seal();
+    let result = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        flow,
+        sidecar.function(tir.decl).expect("match cleanup"),
+        pool,
+    );
+    let releases = result.map(|plan| plan.releases);
+    assert!(
+        releases.is_err(),
+        "an edge drop before token initialization must be rejected: {releases:?}"
+    );
+    let error = releases.expect_err("rejected edge drop");
+    assert!(
+        error.contains("arm") || error.contains("token"),
+        "unexpected error: {error}"
+    );
+    let cleanup = sidecar.function_mut(tir.decl).expect("match cleanup");
+    cleanup.drops[0].position = DropPosition::BlockStart { block: to };
+    cleanup.seal();
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(
+        flow,
+        sidecar.function(tir.decl).expect("match cleanup"),
+        pool,
+    )
+    .expect("arm-start payload cleanup must resolve");
+    assert_eq!(plan.releases.len(), 1, "{:?}", plan.releases);
+    assert_eq!(
+        plan.releases[0].position,
+        DropPosition::BlockStart { block: to }
+    );
 }

@@ -22,7 +22,7 @@ use crate::types::TypeId;
 /// (pattern) order, resolved by sema to canonical field indices.
 pub mod destructure_extra {
     use super::{DestructureField, DestructureView};
-    use crate::extra::ExtraRange;
+    use crate::extra::{ExtraRange, ExtraValue};
     use crate::tir::BindingId;
     use crate::tir::TirRef;
     use crate::tir::wires::{extra_offset, len_u32};
@@ -72,7 +72,7 @@ pub mod destructure_extra {
         }
     }
 
-    pub fn try_decode(words: &[u32]) -> Option<DestructureView> {
+    pub fn try_decode_value<R: ExtraValue>(words: &[u32]) -> Option<DestructureView<R>> {
         let (&rhs, &count) = words.first().zip(words.get(1))?;
         if rhs == 0 || count == 0 {
             return None;
@@ -81,7 +81,7 @@ pub mod destructure_extra {
         if words.len() != end {
             return None;
         }
-        let rhs = TirRef::from_raw(rhs);
+        let rhs = R::from_extra(rhs);
         let fields = (0..count as usize)
             .map(|i| {
                 let base = 2 + i * 3;
@@ -99,9 +99,17 @@ pub mod destructure_extra {
         Some(DestructureView { rhs, fields })
     }
 
+    pub fn try_decode(words: &[u32]) -> Option<DestructureView> {
+        try_decode_value(words)
+    }
+
     /// Decode a `Destructure` payload from its words.
+    pub fn decode_value<R: ExtraValue>(words: &[u32]) -> DestructureView<R> {
+        try_decode_value(words).expect("malformed Destructure payload")
+    }
+
     pub fn decode(words: &[u32]) -> DestructureView {
-        try_decode(words).expect("malformed Destructure payload")
+        decode_value(words)
     }
 }
 
@@ -116,8 +124,8 @@ pub struct DestructureField {
 }
 
 /// Decoded view of a [`TirTag::Destructure`] payload (M10).
-pub struct DestructureView {
-    pub rhs: TirRef,
+pub struct DestructureView<R = TirRef> {
+    pub rhs: R,
     pub fields: Vec<DestructureField>,
 }
 

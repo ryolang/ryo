@@ -186,14 +186,20 @@ impl<M: Module> Codegen<M> {
             scope.extend(ctx.fire_after_stmt[stmt.inst.index()].iter().copied());
         }
         scope.extend(ctx.fire_at_term.get(&block).into_iter().flatten().copied());
+        scope.extend(
+            ctx.fire_at_edge
+                .iter()
+                .filter(|((from, _), _)| *from == block)
+                .flat_map(|(_, indices)| indices.iter().copied()),
+        );
         if let Some(r) = enclosing_return {
             scope.extend(ctx.fire_by_payload[r.index()].iter().copied());
         }
         scope
             .into_iter()
             .filter(|&idx| {
-                let position = if idx >= ctx.sidecar.drops.len() {
-                    let promotion = idx - ctx.sidecar.drops.len();
+                let position = if idx >= ctx.cleanup_plan.releases.len() {
+                    let promotion = idx - ctx.cleanup_plan.releases.len();
                     if ctx.promo_freed_at[promotion] {
                         return false;
                     }
@@ -202,7 +208,7 @@ impl<M: Module> Codegen<M> {
                     if ctx.freed_at[idx] {
                         return false;
                     }
-                    ctx.sidecar.drops[idx].position
+                    ctx.cleanup_plan.releases[idx].position
                 };
                 match position.anchor_inst() {
                     // PreTerminator{block}: fires with the block's

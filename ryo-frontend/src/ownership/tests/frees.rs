@@ -90,7 +90,7 @@ fn match_payload_last_use_across_if_paths_frees_at_if_join() {
     assert_eq!(frees.len(), 1, "one payload Free: {frees:?}");
     assert_eq!(
         frees[0].position.anchor_inst(),
-        Some(if_inst),
+        Some(ValueId::from_tir(if_inst)),
         "the payload is live across both if paths, so free it at their join"
     );
 }
@@ -255,7 +255,7 @@ fn reassignment_records_free_on_old_owner() {
     // Reassign frees l1 (old owner) keyed on the Assign inst.
     assert_eq!(
         sidecar.free_on_reassign[assign.index()],
-        Some(l1),
+        Some(ValueId::from_tir(l1)),
         "expected free_on_reassign[assign] = l1"
     );
 
@@ -313,10 +313,19 @@ fn concat_intermediate_freed_after_consumer() {
 
     // Three Frees: la, lb, cat. Anchored after consumers (la/lb on
     // cat, cat on call). Order-independent.
-    let targets: HashSet<TirRef> = sidecar.drops.iter().map(|fp| fp.target).collect();
-    assert!(targets.contains(&la), "expected la in the drops schedule");
-    assert!(targets.contains(&lb), "expected lb in the drops schedule");
-    assert!(targets.contains(&cat), "expected cat in the drops schedule");
+    let targets: HashSet<ValueId> = sidecar.drops.iter().map(|fp| fp.target).collect();
+    assert!(
+        targets.contains(&ValueId::from_tir(la)),
+        "expected la in the drops schedule"
+    );
+    assert!(
+        targets.contains(&ValueId::from_tir(lb)),
+        "expected lb in the drops schedule"
+    );
+    assert!(
+        targets.contains(&ValueId::from_tir(cat)),
+        "expected cat in the drops schedule"
+    );
     assert_eq!(sidecar.drops.len(), 3);
 }
 
@@ -382,7 +391,7 @@ fn last_use_uses_pre_rebind_owner_not_post() {
     // (anchored after read2), not "Alice".
     assert_eq!(
         sidecar.free_on_reassign[assign.index()],
-        Some(alice_lit),
+        Some(ValueId::from_tir(alice_lit)),
         "expected free_on_reassign[assign] = alice_lit"
     );
     // the drops schedule must not contain a DropOp with target=alice_lit
@@ -784,7 +793,7 @@ fn rebind_then_reassign_does_not_double_free() {
     // Without this the test would pass on a leak (temp_a never freed).
     assert_eq!(
         sc.free_on_reassign[assign.index()],
-        Some(lit_a),
+        Some(ValueId::from_tir(lit_a)),
         "temp_a must be freed once via free_on_reassign (not leaked); got {sc:?}",
     );
     // lit_b is never read, so it is a dead store and is freed exactly
@@ -947,5 +956,51 @@ fn reassign_inside_if_still_frees_binding_at_last_use() {
         !sc.drops.iter().any(|fp| fp.target == lit_b),
         "lit_b's buffer is freed through the binding's current FatLocals (same buffer as lit_a's Free on the taken path) — a second Free would double-free; schedule = {:?}",
         sc.drops
+    );
+}
+
+#[test]
+fn destructured_payload_last_read_in_one_if_arm_frees_after_if() {
+    let src = "fn run(read: bool):\n\t(payload, _) = {text = int_to_str(7) + \" heap payload that needs cleanup\", count = 0}\n\tif read:\n\t\tprint(payload + \"\\n\")\n\tprint(\"after\\n\")\n\nfn main():\n\trun(false)\n\trun(true)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let destructure = (1..tir.instructions.len())
+        .map(|i| TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == TirTag::Destructure)
+        .expect("destructure instruction");
+    let if_inst = (1..tir.instructions.len())
+        .map(|i| TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == TirTag::IfStmt)
+        .expect("if instruction");
+    let flow = build_flow(tir, pool);
+    let tokens = flow.token_places(ValueId::from_tir(destructure));
+    assert_eq!(tokens.len(), 1, "one heap-backed field token: {tokens:?}");
+    let ryo_core::flow::Place::Token { inst: owner, .. } = flow.place(tokens[0]) else {
+        panic!("destructure binding must have a token place")
+    };
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    let drops: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| drop.target == *owner)
+        .collect();
+    assert_eq!(drops.len(), 1, "one payload release: {drops:?}");
+    assert!(
+        matches!(
+            drops[0].position,
+            ryo_core::flow::DropPosition::AfterStep { inst }
+                if inst == ValueId::from_tir(if_inst)
+        ),
+        "the binding exists on both arms, so its release must follow the if: {drops:?}"
     );
 }

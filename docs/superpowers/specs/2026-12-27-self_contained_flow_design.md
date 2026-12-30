@@ -50,9 +50,53 @@ Availability is a property of a value at a block, not a single parent in an expr
 - Multiple uses of one value are legal when availability holds.
 - Joins carry explicit value arguments on their incoming edges. Each argument must be available on that edge and have a type compatible with the joined value.
 - Short-circuit and match results use explicit join arguments rather than recognition from the first TIR step or lexical state.
-- A transformation may renumber blocks or split edges without changing value identity or execution.
+- The current transformation API supports block renumbering without changing value identity or execution. General edge splitting is a future transformation contract; no supported edge-splitting operation exists yet.
 
 TIR's single-parent restriction is not copied into Flow.
+
+### Consumer graph and statement boundaries
+
+Flow records each stepped operation's enclosing statement root during lowering. Parameters and other virtual values have no statement root. A root remains a root when its value gains more consumers. Statement identity describes cleanup timing and does not restore lexical execution state.
+
+Flow supports every availability-valid consumer graph, including values used by independent statements and values used on disjoint branches. Flow records all use sites for each value:
+
+- stepped operation uses and operand positions;
+- terminator uses;
+- incoming join-edge arguments, including their source edges.
+
+Duplicate occurrences in one operation remain distinct use sites. Call-argument queries identify both the call and the argument position. Ownership and backend compatibility code must not infer execution facts from one arbitrary consumer.
+
+`FirePoints` uses explicit statement roots rather than consumer counts. Block renumbering preserves statement identity. A transformation that moves steps must preserve or deliberately remap that identity and pass verification.
+
+Every transformation rebuilds consumer edges, instruction locations, step facts, place-write indexes, and other affected derived data. Publication is one transaction:
+
+`Verified V0 -> private edited candidate -> rebuild derived data -> fresh identity and content stamp -> full verification -> publish V1`.
+
+A failure discards the candidate. V0, its metadata, and its cleanup remain usable. Independent candidates may start from the same V0.
+
+### Generation and seat cleanup
+
+Cleanup resolution uses a forward CFG analysis rather than function-wide value/home and last-write maps. Its finite state tracks:
+
+- each place's current generation;
+- each generation's possible seats: unseated value storage, one or more places on different paths, displaced, transferred, or uninitialized.
+
+Parameters begin seated in their parameter places. `BeforeStep` observes the old generation. A completed replacement retires the displaced generation and seats the replacement. Mutation preserves generation identity. Joins union states, and loops iterate to a fixed point that includes entry, backedge, break, continue, and zero-iteration paths.
+
+Drop intent is explicit in the existing `DropOp.binding` field:
+
+- `Some(place)` releases the generation currently stored in that home;
+- `None` releases the exact target generation.
+
+Ownership scheduling annotates named-home releases from its owner and place facts. The scheduler does not rely on a global redirect heuristic. Temporary releases remain exact-generation releases.
+
+`CleanupPlan` resolves storage at each executable firing point. Different arm points may select different homes. If a block-entry point has predecessor-specific storage, the plan represents per-edge alternatives emitted at the predecessor terminator. Conflicting storage at a later point after intervening join steps is a stale or noncanonical schedule and returns an error.
+
+A moved producer selects its destination only on paths through that write. Sibling destinations coexist at a join. A displaced generation cannot alias its replacement. Original parameters retain their parameter home on paths where they were not moved. Return and loop-exit scheduling uses generations live at that point, so sibling paths cannot change fallthrough cleanup.
+
+Ownership scheduling, cleanup validation, inspection, and the current backend consume the same read-only analysis. Uniform current bodies retain their existing emission path and runtime ABI. Exact-generation releases of displaced producers remain valid when their value storage is retained. Stale schedules, including displaced targets without a live exact generation, return an internal error rather than selecting an arbitrary home.
+
+`CleanupPlan` requires the exact Flow identity, layout context, and sidecar content integrity. Public plan resolution accepts only sealed candidate sidecars. A failed candidate analysis or validation publishes neither a new Flow nor new cleanup.
 
 ### Control flow and lexical metadata
 
@@ -87,23 +131,31 @@ A failed build or transformation returns an error and does not publish the new v
 
 A PR must be reviewable and independently verified. Do not combine ownership separation (I-287), builtin/runtime ABI work, inlining, general CFG optimization, or performance-only rewrites with these boundaries.
 
+The ownership PR implements the corrective design in four buildable commits: DAG metadata and rollback, use-site consumers and firing semantics, path-sensitive storage and scheduling, then stale-schedule hardening. Each commit starts with failing regression coverage. These commits do not change the separate codegen PR boundary.
+
 ## Verification
 
 Unit and malformed-input coverage:
 
 - conversion round trips for inline and wire operands;
 - multiple uses of one value with valid and invalid availability;
+- duplicate operands, independent statement consumers, and stable statement roots;
 - unavailable operands, bad value types, invalid places and projections;
 - missing, duplicate, and mistyped join arguments;
 - duplicate terminators and invalid edge targets;
-- failed transformation preserving the previous verified body;
-- block renumbering, edge splitting, and supported simplification preserving execution.
+- failed transformation preserving the previous verified body, consumers, firing points, and cleanup;
+- block renumbering preserving execution; add edge-splitting and supported-simplification coverage when those transformations exist;
+- shared producers moved to different destinations on disjoint arms;
+- per-point and per-edge cleanup storage, accepted exact-generation releases of displaced producers with retained storage, and rejection of stale displaced-target schedules.
 
 End-to-end coverage:
 
 - nested loops, short-circuit expressions, match joins, early returns, try propagation, break, and continue;
+- match replacement with a sibling return and a post-join read, executed on every arm in JIT and AOT;
+- zero-iteration, backedge, break, continue, return, and multiple-destination cleanup paths;
 - shadowing, views, by-move payload ownership, `inout` replacement, and diverging calls;
 - debug and release tests, JIT and AOT execution, ASan and Valgrind suites;
+- explicit pre-migration sidecar fixtures for cleanup positions and ordering where the current test suite provides them;
 - optimized versus unoptimized cleanup behavior where the current test suite provides it.
 
 Before closure, audit ownership and backend code for TIR execution reads. Any remaining TIR use must be limited to source validation, binding metadata, ABI declarations, or diagnostics rather than executable control flow or operation decoding.

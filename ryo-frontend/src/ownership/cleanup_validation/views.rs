@@ -12,8 +12,8 @@ use super::{
     Ctx, Event, EventKind, Point, StepIndex, ValidationSummary, in_ordinal_table, place_roots,
     position_points, reachable_blocks,
 };
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Place, PlaceId};
-use ryo_core::tir::TirRef;
 use std::collections::{HashMap, HashSet};
 
 /// The view-protection check (the UAF direction, the strongest check).
@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSummary) {
     let flow = ctx.flow;
     let reachable = reachable_blocks(flow);
-    let roots = place_roots(ctx.tir, flow, ctx.own, ctx.sidecar, ctx.reassign_orders);
+    let roots = place_roots(ctx.regions, flow, ctx.own, ctx.sidecar, ctx.reassign_orders);
     let idx = StepIndex::build(flow);
     let mut member_of: HashMap<PlaceId, u32> = HashMap::new();
     let mut by_group: HashMap<u32, Vec<Event>> = HashMap::new();
@@ -38,7 +38,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         by_group
             .entry(root)
             .or_default()
-            .extend(evs.iter().copied());
+            .extend(evs.iter().cloned());
     }
     // Views per group: every view whose base chain reaches a member.
     // The view's FINAL USE bounds the base's earliest valid release.
@@ -48,7 +48,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
             _ => None,
         }
     };
-    let mut view_uses: Vec<(u32, Point, TirRef)> = Vec::new();
+    let mut view_uses: Vec<(u32, Point, ValueId)> = Vec::new();
     for pid in 0..flow.places.len() as u32 {
         let view = PlaceId(pid);
         let Some(mut base) = base_of(view) else {
@@ -57,7 +57,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         while let Some(next) = base_of(base) {
             base = next;
         }
-        let Some(root) = member_of.get(&base).copied() else {
+        let Some(root) = member_of.get(&base).cloned() else {
             continue;
         };
         let Place::View { producer, .. } = flow.place(view) else {
@@ -67,11 +67,14 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
             .own
             .view_last_use
             .get(producer.index())
-            .copied()
+            .cloned()
             .flatten()
         else {
             continue; // never read: projection lives to scope end
         };
+        if flow.statement_root(*producer) == flow.statement_root(last_use) {
+            continue;
+        }
         let Some((b, ord)) = idx.get(last_use) else {
             summary.views_not_proved += 1;
             continue;
@@ -88,11 +91,15 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
                 block: b,
                 ordinal: ord,
             },
-            producer.source(),
+            *producer,
         ));
     }
     for (root, evs) in &by_group {
-        let releases: Vec<Event> = evs.iter().copied().filter(|e| e.is_release()).collect();
+        let releases: Vec<Event> = evs
+            .iter()
+            .filter(|event| event.is_release())
+            .cloned()
+            .collect();
         if releases.is_empty() {
             continue;
         }
@@ -135,7 +142,7 @@ pub(crate) fn validate_view_protection(ctx: &Ctx<'_>, summary: &mut ValidationSu
         // re-allocates; the previous iteration's release cannot dangle
         // the next iteration's buffer). The group's promo bases are the
         // targets of its PromoRelease events.
-        let promo_bases: HashSet<TirRef> = evs
+        let promo_bases: HashSet<ValueId> = evs
             .iter()
             .filter(|e| e.kind == EventKind::PromoRelease)
             .map(|e| e.target)

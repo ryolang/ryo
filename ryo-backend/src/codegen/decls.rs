@@ -237,7 +237,7 @@ impl<M: Module> Codegen<M> {
         if ctx.optional_optimizations
             && let Some(concat_ref) = ctx.sidecar.consumed_concat_lhs[r.index()]
         {
-            return Self::emit_consuming_concat_assign(builder, ctx, r, concat_ref);
+            return Self::emit_consuming_concat_assign(builder, ctx, r, concat_ref.source());
         }
         // `read_slot` copies the FatLocals out (three Cranelift
         // `Variable` newtypes + home), so no table borrow

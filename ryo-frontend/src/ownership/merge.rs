@@ -1,10 +1,10 @@
 //! Branch-state merging — split from `mod.rs`; see module docs there.
 
 use super::{Owner, OwnerState, Ownership};
-use ryo_core::flow::PlaceId;
+use ryo_core::flow::{PlaceId, ValueId};
 use std::collections::{HashMap, HashSet};
 
-/// The three non-monotone `Ownership` fields, extracted as a unit for
+/// The five non-monotone `Ownership` fields, extracted as a unit for
 /// per-arm / per-loop-pass snapshot and restore. Everything else in
 /// `Ownership` is monotone (arms accumulate it in place and never
 /// restore it) or walk-constant — see the field docs in `mod.rs`.
@@ -15,27 +15,39 @@ pub(crate) struct BranchState {
     /// declaration mints a new place, so same-named bindings in
     /// different scopes never collide).
     pub current_owner: HashMap<PlaceId, Owner>,
+    pub current_generations: HashMap<PlaceId, super::GenerationSet>,
+    pub displaced_generation_states: HashMap<ValueId, OwnerState>,
     pub live_projections: HashMap<Owner, Vec<Owner>>,
 }
 
 impl Ownership {
-    /// Clone the three non-monotone fields — the single snapshot taken
+    /// Clone the five non-monotone fields — the single snapshot taken
     /// per branch point / loop.
     pub(crate) fn snapshot_branch(&self) -> BranchState {
         BranchState {
             states: self.states.clone(),
             current_owner: self.current_owner.clone(),
+            current_generations: self.current_generations.clone(),
+            displaced_generation_states: self.displaced_generation_states.clone(),
             live_projections: self.live_projections.clone(),
         }
     }
 
-    /// Move the three non-monotone fields out (installing `restore`
+    /// Move the five non-monotone fields out (installing `restore`
     /// in their place, without cloning it) so a finished arm / loop
     /// pass can hand its end state to the merge.
     pub(crate) fn take_branch(&mut self, restore: BranchState) -> BranchState {
         BranchState {
             states: std::mem::replace(&mut self.states, restore.states),
             current_owner: std::mem::replace(&mut self.current_owner, restore.current_owner),
+            current_generations: std::mem::replace(
+                &mut self.current_generations,
+                restore.current_generations,
+            ),
+            displaced_generation_states: std::mem::replace(
+                &mut self.displaced_generation_states,
+                restore.displaced_generation_states,
+            ),
             live_projections: std::mem::replace(
                 &mut self.live_projections,
                 restore.live_projections,
@@ -46,7 +58,7 @@ impl Ownership {
 
 impl Ownership {
     /// Conservatively merge per-branch lattices into `self`. On entry,
-    /// `self`'s three non-monotone fields hold the pre-branch state (the
+    /// `self`'s five non-monotone fields hold the pre-branch state (the
     /// caller's snapshot); each arm's end state merges into them in arm
     /// order. Per-field rules:
     /// - `states`: any branch `Moved` → `Moved`; otherwise first observed
@@ -59,6 +71,8 @@ impl Ownership {
     ///   uses with E0020.
     /// - `current_owner`: first-write-wins across branches; reseats
     ///   inside a branch survive the join.
+    /// - `current_generations`: union across fallthrough arms. Each arm's
+    ///   snapshot retains the entry generation only when that arm leaves it seated.
     /// - `live_projections`: union per root — a view live on any branch is
     ///   live at the join (P2). `analyze_if_stmt` prunes views whose last
     ///   use is inside the branch afterwards (they are dead on every path
@@ -67,8 +81,9 @@ impl Ownership {
     ///   end-of-branch owner each branch left, so reseats inside a branch
     ///   contribute their state to the merged binding.
     ///
-    /// Monotone fields (`origin`, `owner_at_read`, `temp_owners`,
-    /// `root_owner`, `owner_hazards`, `reseat_drops`, `return_epilogue`)
+    /// Monotone fields (`origin`, `owner_at_read`, `generation_at_read`,
+    /// `generation_before_write`, `moved_saved_reads`, `replaced_read_homes`,
+    /// `temp_owners`, `root_owner`, `owner_hazards`, `reseat_drops`, `return_epilogue`)
     /// are deliberately NOT merged: arms walk the same
     /// `Ownership` in place and never restore those fields, so `self`
     /// already holds every arm's contribution and a union would be a
@@ -80,7 +95,7 @@ impl Ownership {
             "one fall-through flag per branch"
         );
         // Snapshot pre-branch (place → owner) bindings before we start
-        // touching `self.states`. After the per-TirRef merge below
+        // touching `self.states`. After the per-ValueId merge below
         // the binding-aware override (merge_binding_states) revisits
         // each pre-branch binding and recomputes its state through
         // whichever owner each branch ended on. Must be taken before
@@ -96,6 +111,21 @@ impl Ownership {
             if ft {
                 merge_states_any_moved_wins(&mut self.states, &b.states);
             }
+        }
+        let mut current_generations = HashMap::new();
+        let mut has_fallthrough = false;
+        for (b, &ft) in branches.iter().zip(falls_through) {
+            if ft {
+                merge_states_any_moved_wins(
+                    &mut self.displaced_generation_states,
+                    &b.displaced_generation_states,
+                );
+                merge_current_generations(&mut current_generations, &b.current_generations);
+                has_fallthrough = true;
+            }
+        }
+        if has_fallthrough {
+            self.current_generations = current_generations;
         }
         for b in &branches {
             merge_current_owner_first_wins(&mut self.current_owner, &b.current_owner);
@@ -124,9 +154,9 @@ impl Ownership {
 /// is inserted, and anything else keeps `dst`'s first-observed state.
 /// Shared by `Ownership::merge_branches` (per branch, into
 /// `self.states`) and `merge_non_monotone` (entry ⊔ post-body).
-pub(crate) fn merge_states_any_moved_wins(
-    dst: &mut HashMap<Owner, OwnerState>,
-    src: &HashMap<Owner, OwnerState>,
+pub(crate) fn merge_states_any_moved_wins<K: Copy + Eq + std::hash::Hash>(
+    dst: &mut HashMap<K, OwnerState>,
+    src: &HashMap<K, OwnerState>,
 ) {
     for (r, s) in src {
         dst.entry(*r)
@@ -150,6 +180,15 @@ pub(crate) fn merge_current_owner_first_wins(
     }
 }
 
+fn merge_current_generations(
+    dst: &mut HashMap<PlaceId, super::GenerationSet>,
+    src: &HashMap<PlaceId, super::GenerationSet>,
+) {
+    for (&place, generations) in src {
+        dst.entry(place).or_default().extend(generations);
+    }
+}
+
 /// One side of a binding-aware merge: the side's binding → owner map
 /// paired with its owner-state map.
 type MergeSide<'a> = (&'a HashMap<PlaceId, Owner>, &'a HashMap<Owner, OwnerState>);
@@ -169,7 +208,7 @@ type MergeSide<'a> = (&'a HashMap<PlaceId, Owner>, &'a HashMap<Owner, OwnerState
 /// owner_pre) see the union of what each side did to its respective
 /// end-of-branch owner. Without this, post-merge reads of `name`
 /// resolve through the pre-branch owner whose state reflects only
-/// what happened to *that* TirRef, missing reseats inside a side.
+/// what happened to *that* ValueId, missing reseats inside a side.
 ///
 /// NOT monotone: when a loop body reseats a binding (consume-then-
 /// rebind), this merges the pre-reseat owner's entry state with the
@@ -322,6 +361,8 @@ fn same_live_views(a: &[Owner], b: &[Owner]) -> bool {
 ///    states_differ_snapshot.
 /// 3. `current_owner` — the binding homes (full key/value comparison);
 ///    a body-local home inserted by the merge requires a re-walk.
+/// 4. `current_generations` — the write captured by later saved reads.
+/// 5. `displaced_generation_states` — move states for saved generations.
 pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool {
     if states_differ_snapshot(
         &prev.states,
@@ -331,7 +372,12 @@ pub(crate) fn branch_states_differ(prev: &BranchState, own: &Ownership) -> bool 
     ) {
         return true;
     }
-    map_differs(&prev.current_owner, &own.current_owner)
+    map_differs(&prev.current_generations, &own.current_generations)
+        || map_differs(
+            &prev.displaced_generation_states,
+            &own.displaced_generation_states,
+        )
+        || map_differs(&prev.current_owner, &own.current_owner)
 }
 
 /// Key/value equality of two maps (differ = key-set or value mismatch).
@@ -354,8 +400,8 @@ fn map_differs<K: Eq + std::hash::Hash, V: PartialEq>(
 /// `after_flows_off_end` — false when the loop body's end-state
 /// terminates in an exit (a trailing `return`): the post-body state
 /// reaches neither the back-edge nor the post-loop join, so its
-/// `Moved` entries are path-local to the exit and must not poison the
-/// entry state (the return epilogue owns destruction there). When
+/// `Moved` entries and current writes are path-local to the exit and
+/// must not poison the entry state (the return epilogue owns destruction there). When
 /// false, `after`'s `Moved` entries are dropped before merging. This
 /// is structural (whole-body), never per-owner: a `break`/`continue`
 /// end-state still flows to the join / back-edge and keeps
@@ -376,9 +422,8 @@ pub(crate) fn merge_non_monotone(
 }
 
 /// The plain loop-entry join — MONOTONE (G3): per-owner any-Moved-wins
-/// (Moved is absorbing; first-observed otherwise), home/binding maps
-/// first-wins (the entry side is fixed, so these never change after the
-/// first merge), projection union. Returns
+/// (Moved is absorbing; first-observed otherwise), first-wins current owners,
+/// current-generation and projection set unions. Returns
 /// the binding-aware override writes UNAPPLIED so the caller decides
 /// (iteration: discard; final polish/merge: apply once, no feedback).
 ///
@@ -402,6 +447,9 @@ pub(crate) fn merge_loop_plain(
         after
             .states
             .retain(|_, s| !matches!(s, OwnerState::Moved { .. }));
+        after
+            .displaced_generation_states
+            .retain(|_, s| !matches!(s, OwnerState::Moved { .. }));
     }
     // Computed while `entry`/`after` are intact; the caller applies.
     // One side per fall-through policy (see the doc above).
@@ -421,10 +469,19 @@ pub(crate) fn merge_loop_plain(
     //    observed) wins.
     let mut merged_states = entry.states;
     merge_states_any_moved_wins(&mut merged_states, &after.states);
+    let mut displaced_generation_states = entry.displaced_generation_states;
+    merge_states_any_moved_wins(
+        &mut displaced_generation_states,
+        &after.displaced_generation_states,
+    );
 
-    // 2. Merge current_owner: first-wins.
+    // 2. Merge current owners first-wins and union current generations.
     let mut merged_current_owner = entry.current_owner;
     merge_current_owner_first_wins(&mut merged_current_owner, &after.current_owner);
+    let mut current_generations = entry.current_generations;
+    if after_flows_off_end {
+        merge_current_generations(&mut current_generations, &after.current_generations);
+    }
 
     // 3. Merge live_projections: union per root (P2 freeze ranges,
     //    final spec §3.2) — a view live on either side of the back-edge
@@ -434,6 +491,8 @@ pub(crate) fn merge_loop_plain(
 
     own.states = merged_states;
     own.current_owner = merged_current_owner;
+    own.current_generations = current_generations;
+    own.displaced_generation_states = displaced_generation_states;
     own.live_projections = merged_live_projections;
     writes
 }

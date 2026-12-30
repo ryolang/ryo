@@ -293,7 +293,7 @@ fn inout_str_param_reassign_escapes_no_dead_store_no_free() {
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
     assert_eq!(
         sc.free_on_reassign[asg.index()],
-        Some(TirRef::param(0)),
+        Some(ValueId::param(0)),
         "reassigning an inout str param must drop the incoming buffer at the reassign; free_on_reassign = {:?}",
         sc.free_on_reassign
     );

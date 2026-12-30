@@ -92,7 +92,7 @@ fn check_instruction_coverage(flow: &Flow, tir: &Tir) {
         }
     }
     for inst in flow.token_places.keys() {
-        covered.insert(*inst);
+        covered.insert(inst.source());
     }
 
     // Iterative DFS: operand links can nest arbitrarily deep (a long

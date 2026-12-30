@@ -21,11 +21,10 @@
 //! - `AfterStep{inst}` on a stepped instruction → the ENCLOSING
 //!   STATEMENT boundary: the first statement-root step at/after the
 //!   anchor in its block, resolved to the point AFTER that root step. A
-//!   statement-root step is a stepped instruction that is not an
-//!   `Operand`-kind child of any other stepped instruction or
-//!   terminator payload (see [`Flow::parent_of`] and
-//!   [`Flow::term_block_of`]); the root table is computed once per body
-//!   at [`FirePoints::new`]. No root step at/after the anchor → the
+//!   statement-root step is identified by the statement metadata built
+//!   and transactionally rebuilt with the body (see
+//!   [`Flow::is_statement_root`]); the root table is computed once per
+//!   body at [`FirePoints::new`]. No root step at/after the anchor → the
 //!   block's terminator point.
 //! - `AfterStep{inst}` on a terminator payload → the
 //!   construct-completion point(s): an `IfStmt` resolves to EVERY
@@ -80,7 +79,6 @@
 //!   can never double-fire (both emissions would be immediate returns).
 
 use super::{BlockId, DropPosition, Flow, Terminator, ValueId};
-use crate::tir::TirRef;
 
 /// An exact executable point: ordinals run `0..=n_steps` in a block —
 /// 0 is the block entry, ordinal i fires between step i-1 and step i,
@@ -143,26 +141,19 @@ pub enum AfterStepFire {
 /// per call); cheap to pass around (`Copy`-free but small).
 pub struct FirePoints<'f> {
     flow: &'f Flow,
-    /// Per global step index: the step's instruction is a statement
-    /// root — not an `Operand`-kind child of any other stepped
-    /// instruction or terminator payload. Computed once in [`new`].
+    /// Per global step index: the step's instruction is its explicit
+    /// statement root. Computed once in [`new`].
     step_roots: Vec<bool>,
 }
 
 impl<'f> FirePoints<'f> {
-    /// Build the resolver for one body: stamp the root bit of every
-    /// step. A step is a root when its instruction has no parent, or a
-    /// parent that is neither stepped nor a terminator payload (a
-    /// hand-built statement shape is still its own boundary).
+    /// Build the resolver for one body from its explicit statement roots.
     pub fn new(flow: &'f Flow) -> Self {
-        let mut step_roots = Vec::with_capacity(flow.steps.len());
-        for s in &flow.steps {
-            let root = match flow.parent_of(s.inst.source()) {
-                None => true,
-                Some(p) => flow.step_of(p).is_none() && flow.term_block_of(p).is_none(),
-            };
-            step_roots.push(root);
-        }
+        let step_roots = flow
+            .steps
+            .iter()
+            .map(|step| flow.is_statement_root(step.inst))
+            .collect();
         FirePoints { flow, step_roots }
     }
 
@@ -186,6 +177,16 @@ impl<'f> FirePoints<'f> {
                     FireVerdict::Unresolved
                 }
             }
+            DropPosition::AfterEdge { from, to } => {
+                if self.block_exists(from)
+                    && self.block_exists(to)
+                    && self.flow.successors(from).contains(&to)
+                {
+                    FireVerdict::Resolved(self.terminator_point(from))
+                } else {
+                    FireVerdict::Unresolved
+                }
+            }
             DropPosition::BeforeStep { inst } => match self.step_index_of(inst) {
                 Some((block, ordinal)) => FireVerdict::Resolved(FirePoint { block, ordinal }),
                 None => FireVerdict::Unresolved,
@@ -204,7 +205,8 @@ impl<'f> FirePoints<'f> {
     /// the consuming statement's boundary (fires from the
     /// post-statement hook) vs the block's terminator bucket vs the
     /// construct-handler payload bucket.
-    pub fn resolve_after_step(&self, inst: TirRef) -> AfterStepFire {
+    pub fn resolve_after_step(&self, inst: impl Into<ValueId>) -> AfterStepFire {
+        let inst = inst.into();
         if let Some((block, pos)) = self.step_index_of(inst) {
             let blk = &self.flow.blocks[block.0 as usize];
             let start = blk.steps_start as usize;
@@ -230,7 +232,7 @@ impl<'f> FirePoints<'f> {
 
     /// The point just before `inst`'s step, when `inst` is a stepped
     /// instruction.
-    fn step_index_of(&self, inst: TirRef) -> Option<(BlockId, u32)> {
+    fn step_index_of(&self, inst: ValueId) -> Option<(BlockId, u32)> {
         let block = self.flow.step_block_of(inst)?;
         let global = self.flow.step_index_of(inst)?;
         let start = self.flow.blocks[block.0 as usize].steps_start;
@@ -257,7 +259,7 @@ impl<'f> FirePoints<'f> {
     /// own. `None` when no matching test is reachable — a malformed
     /// hand-built body; the caller falls back to `NonExact` (a lower
     /// bound, never a guess).
-    fn loop_test_exit(&self, header: BlockId, loop_inst: TirRef) -> Option<BlockId> {
+    fn loop_test_exit(&self, header: BlockId, loop_inst: ValueId) -> Option<BlockId> {
         let mut visited = vec![false; self.flow.blocks.len()];
         let mut stack = vec![header];
         while let Some(b) = stack.pop() {
@@ -275,7 +277,7 @@ impl<'f> FirePoints<'f> {
                     loop_inst: li,
                     exit,
                     ..
-                } if *li == ValueId::from_tir(loop_inst) => return Some(*exit),
+                } if *li == loop_inst => return Some(*exit),
                 _ => stack.extend_from_slice(self.flow.successors(b)),
             }
         }
@@ -285,7 +287,7 @@ impl<'f> FirePoints<'f> {
     /// Construct-completion points of a terminator-payload anchor.
     /// `block` is the block whose terminator carries `inst` (the
     /// caller resolved it via `term_block_of`).
-    fn payload_points(&self, block: BlockId, inst: TirRef) -> FireVerdict {
+    fn payload_points(&self, block: BlockId, inst: ValueId) -> FireVerdict {
         // IfStmt: every non-diverging arm's continuation block is a
         // completion point (Flow already validated the join shapes:
         // falling-through arms close with `Goto`, diverging arms carry
@@ -319,13 +321,13 @@ impl<'f> FirePoints<'f> {
                 match_inst,
                 join: Some(join),
                 ..
-            } if *match_inst == ValueId::from_tir(inst) => FireVerdict::Resolved(FirePoint {
+            } if *match_inst == inst => FireVerdict::Resolved(FirePoint {
                 block: *join,
                 ordinal: 0,
             }),
             // Every arm diverges: the continuation is unreachable and
             // the anchor can never fire.
-            Terminator::Switch { match_inst, .. } if *match_inst == ValueId::from_tir(inst) => {
+            Terminator::Switch { match_inst, .. } if *match_inst == inst => {
                 FireVerdict::ResolvedPerArm(Vec::new())
             }
             // A loop completes at its exit block. A compound condition
@@ -345,7 +347,7 @@ impl<'f> FirePoints<'f> {
                             ordinal: 0,
                         })
                     }
-                    _ => match self.loop_test_exit(*header, loop_inst.source()) {
+                    _ => match self.loop_test_exit(*header, *loop_inst) {
                         Some(exit) => FireVerdict::Resolved(FirePoint {
                             block: exit,
                             ordinal: 0,

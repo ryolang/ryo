@@ -1406,6 +1406,62 @@ fn reseat_fallthrough_skipped_read_arm_runs_clean() {
 }
 
 #[test]
+fn conditional_move_then_dead_reseat_cleanup_jit() {
+    let source = r#"fn take(move value: str):
+	print(value)
+fn run(flag: bool):
+	mut s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "b"
+	if flag:
+		take(s)
+		s = "cccccccccccccccccccccccccccccccccccccccc" + "d"
+	print("end")
+fn main():
+	run(false)
+	run(true)
+"#;
+    assert_ryo_output(
+        "conditional_move_dead_reseat.ryo",
+        source,
+        "endaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabend",
+    );
+}
+
+#[test]
+fn moved_alias_and_replacement_cleanup_jit() {
+    assert_ryo_output(
+        "moved_alias_replacement.ryo",
+        "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn main():\n\tmut a = make(0)\n\tb = a\n\ta = make(1)\n\tprint(b)\n\tprint(a)\n",
+        "0 heap payload that needs cleanup1 heap payload that needs cleanup",
+    );
+}
+
+#[test]
+fn moved_alias_and_replacement_cleanup_aot() {
+    let code = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn main():\n\tmut a = make(0)\n\tb = a\n\ta = make(1)\n\tprint(b)\n\tprint(a)\n";
+    let temp_dir = TempDir::new().expect("temp");
+    let test_file = create_test_file(temp_dir.path(), "moved_alias_replacement.ryo", code);
+    let build_output = run_ryo_build(&test_file, temp_dir.path());
+    assert!(
+        build_output.status.success(),
+        "ryo build failed: {}",
+        String::from_utf8_lossy(&build_output.stderr)
+    );
+    let binary = exe_path(temp_dir.path(), "moved_alias_replacement");
+    let output = std::process::Command::new(binary)
+        .output()
+        .expect("run moved-alias binary");
+    assert!(
+        output.status.success(),
+        "moved-alias binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "0 heap payload that needs cleanup1 heap payload that needs cleanup"
+    );
+}
+
+#[test]
 fn heap_return_from_loop_jit() {
     // R4-C: a HEAP (> inline cap) value returned from inside a loop
     // must reach the caller intact — the return transfer discharges
@@ -1798,5 +1854,23 @@ fn dominance_handles_diverging_match_arm() {
         "dominance_diverging_match.ryo",
         "fn choose(flag: bool) -> str:\n\ts = \"0123456789012345678901234567890123456789\\n\"\n\twhile true:\n\t\tmatch flag:\n\t\t\ttrue:\n\t\t\t\treturn s\n\t\t\tfalse:\n\t\t\t\tbreak\n\treturn s\n\nfn main():\n\tprint(choose(true))\n\tprint(choose(false))\n",
         "0123456789012345678901234567890123456789\n0123456789012345678901234567890123456789\n",
+    );
+}
+
+#[test]
+fn conditional_move_on_one_if_arm_preserves_false_path_cleanup_jit() {
+    assert_ryo_output(
+        "conditional_move_false_path.ryo",
+        "fn take(move value: str):\n\tprint(value)\n\nfn finish(consume: bool):\n\towned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif consume:\n\t\ttake(owned)\n\treturn\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n",
+        "42 original payload that needs heap storage",
+    );
+}
+
+#[test]
+fn pre_loop_assignment_producer_break_cleanup_jit() {
+    assert_ryo_output(
+        "pre_loop_assignment_break.ryo",
+        "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\ts = make(1)\n\tmut i = 0\n\twhile i < n:\n\t\tbreak\n\ts = make(2)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n",
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n",
     );
 }

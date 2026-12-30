@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
-    BlockId, Flow, FlowBlock, InstMeta, Join, JoinArg, Place, PlaceId, PlaceWrite, Step, StepFacts,
-    Terminator, ValueId, WriteKind,
+    BlockId, Flow, FlowBlock, InstMeta, Join, JoinArg, Place, PlaceId, Step, StepFacts, Terminator,
+    ValueId,
 };
 use crate::extra::ExtraRange;
 use crate::spine::ChainSpine;
@@ -42,20 +42,19 @@ pub(super) struct FlowBuilder<'a> {
     loops: Vec<LoopFrame>,
     /// Dense per-instruction metadata (single arena alloc, R3).
     inst_meta: Vec<InstMeta>,
-    token_places: HashMap<TirRef, Box<[PlaceId]>>,
+    token_places: HashMap<ValueId, Box<[PlaceId]>>,
     /// Block → terminator payload instruction (see [`Flow::term_payload`]).
-    term_payload: Vec<Option<TirRef>>,
+    term_payload: Vec<Option<ValueId>>,
     /// Arm blocks recorded per `IfStmt` (see [`super::BranchArms`]).
-    branch_arms: HashMap<TirRef, super::BranchArms>,
-    /// Flat (place, write inst) pairs, counting-sorted into per-place
-    /// lineage at finish — one Vec total instead of one Vec per place.
-    writes_flat: Vec<(PlaceId, TirRef)>,
+    branch_arms: HashMap<ValueId, super::BranchArms>,
     /// Monotonic emission-order counter: every stamped instruction
     /// (step or terminator payload) gets a unique value reflecting the
     /// build sequence. Distinct from the step index — terminators emit
     /// no step but still consume an order.
     next_order: u32,
     cur: BlockId,
+    current_statement: Option<TirRef>,
+    construct_parent: Option<TirRef>,
     error: Option<String>,
 }
 
@@ -103,9 +102,10 @@ pub(super) fn build_flow(tir: &Tir, pool: &InternPool) -> Result<Flow, String> {
         token_places: HashMap::new(),
         term_payload: Vec::new(),
         branch_arms: HashMap::new(),
-        writes_flat: Vec::new(),
         next_order: 0,
         cur: BlockId::NONE,
+        current_statement: None,
+        construct_parent: None,
         error: None,
     };
     fb.run()
@@ -152,7 +152,7 @@ impl FlowBuilder<'_> {
             Some(block)
         };
 
-        Ok(self.finish(entry, implicit_fallthrough))
+        self.finish(entry, implicit_fallthrough)
     }
 
     // ---------- block plumbing ----------
@@ -210,8 +210,11 @@ impl FlowBuilder<'_> {
         self.terms[b.0 as usize] = Some(t);
         if let Some(inst) = payload {
             self.stamp_order(inst);
+            self.inst_meta[inst.index()].statement = self.current_statement.map(|stmt| stmt.raw());
+            self.inst_meta[inst.index()].statement_parent =
+                self.construct_parent.map(|parent| parent.raw());
             self.inst_meta[inst.index()].term_block = Some(b.0);
-            self.term_payload[b.0 as usize] = Some(inst);
+            self.term_payload[b.0 as usize] = Some(ValueId::from_tir(inst));
         }
     }
 
@@ -256,6 +259,9 @@ impl FlowBuilder<'_> {
         );
         self.inst_meta[inst.index()].step = Some(self.steps.len() as u32);
         self.inst_meta[inst.index()].block = Some(b.0);
+        self.inst_meta[inst.index()].statement = self.current_statement.map(|stmt| stmt.raw());
+        self.inst_meta[inst.index()].statement_parent =
+            self.construct_parent.map(|parent| parent.raw());
         self.stamp_order(inst);
         self.steps.push(Step {
             inst: ValueId::from_tir(inst),
@@ -291,10 +297,6 @@ impl FlowBuilder<'_> {
         if self.error.is_none() {
             self.error = Some(error);
         }
-    }
-
-    fn record_write(&mut self, place: PlaceId, inst: TirRef) {
-        self.writes_flat.push((place, inst));
     }
 
     // ---------- scopes ----------
@@ -407,14 +409,15 @@ impl FlowBuilder<'_> {
     }
 
     fn emit_stmt(&mut self, stmt: TirRef) {
-        // Stamp the single-parent consumer edge for the statement's
-        // operands, exactly as `emit_expr` does for expression
-        // internals (see `Flow::parent_of`).
-        self.tir.walk_operands(stmt, &mut |_p, child, kind| {
-            if kind == crate::tir::ChildKind::Operand {
-                self.inst_meta[child.index()].parent = Some(stmt.raw());
-            }
-        });
+        let previous_statement = self.current_statement.replace(stmt);
+        let previous_parent = self.construct_parent.replace(stmt);
+        self.emit_stmt_inner(stmt);
+        self.construct_parent = previous_parent;
+        self.current_statement = previous_statement;
+        self.inst_meta[stmt.index()].statement_parent = previous_parent.map(|parent| parent.raw());
+    }
+
+    fn emit_stmt_inner(&mut self, stmt: TirRef) {
         let inst = *self.tir.inst(stmt);
         match inst.tag {
             TirTag::VarDecl => {
@@ -432,85 +435,45 @@ impl FlowBuilder<'_> {
                     },
                 );
                 self.inst_meta[stmt.index()].local = Some(place);
-                self.record_write(place, stmt);
-                self.push_step(
-                    stmt,
-                    StepFacts {
-                        write: Some(PlaceWrite {
-                            place,
-                            kind: WriteKind::Init,
-                        }),
-                        ..StepFacts::default()
-                    },
-                );
+                self.push_step(stmt, StepFacts::default());
                 self.bind(v.id, place);
             }
             TirTag::Assign => {
                 let v = self.tir.assign_view(stmt);
                 self.emit_expr(v.value);
-                let Some(place) = self.resolve_write(v.id) else {
+                if self.resolve_write(v.id).is_none() {
                     return;
-                };
-                self.record_write(place, stmt);
-                self.push_step(
-                    stmt,
-                    StepFacts {
-                        write: Some(PlaceWrite {
-                            place,
-                            kind: WriteKind::Replace,
-                        }),
-                        ..StepFacts::default()
-                    },
-                );
+                }
+                self.push_step(stmt, StepFacts::default());
             }
             TirTag::CompoundAssign => {
                 let v = self.tir.compound_assign_view(stmt);
                 self.emit_expr(v.value);
-                let Some(place) = self.resolve_write(v.id) else {
+                if self.resolve_write(v.id).is_none() {
                     return;
-                };
-                self.push_step(
-                    stmt,
-                    StepFacts {
-                        read: Some(place),
-                        write: Some(PlaceWrite {
-                            place,
-                            kind: WriteKind::Mutate,
-                        }),
-                        ..StepFacts::default()
-                    },
-                );
+                }
+                self.push_step(stmt, StepFacts::default());
             }
             TirTag::FieldAssign | TirTag::CompoundFieldAssign => {
-                let (target, value, is_compound) = match inst.tag {
+                let (target, value) = match inst.tag {
                     TirTag::FieldAssign => {
                         let v = self.tir.field_assign_view(stmt);
-                        (v.target, v.value, false)
+                        (v.target, v.value)
                     }
                     _ => {
                         let v = self.tir.compound_field_assign_view(stmt);
-                        (v.target, v.value, true)
+                        (v.target, v.value)
                     }
                 };
                 self.emit_expr(target);
                 self.emit_expr(value);
-                let Some((base, field)) = self.resolve_field_target(target) else {
+                if self.resolve_field_target(target).is_none() {
                     if self.error.is_none() {
                         self.fail("field-assign target is not a place projection".into());
                     }
                     return;
-                };
-                self.push_step(
-                    stmt,
-                    StepFacts {
-                        read: is_compound.then_some(base),
-                        write: Some(PlaceWrite {
-                            place: base,
-                            kind: WriteKind::FieldReplace { field },
-                        }),
-                        ..StepFacts::default()
-                    },
-                );
+                }
+                self.push_step(stmt, StepFacts::default());
             }
             TirTag::IfStmt => self.build_if(stmt),
             TirTag::WhileLoop => self.build_while(stmt),
@@ -608,6 +571,13 @@ impl FlowBuilder<'_> {
         self.emit_expr_d(r, 0);
     }
 
+    fn emit_construct(&mut self, r: TirRef, build: impl FnOnce(&mut Self, TirRef)) {
+        let previous = self.construct_parent.replace(r);
+        build(self, r);
+        self.construct_parent = previous;
+        self.inst_meta[r.index()].statement_parent = previous.map(|parent| parent.raw());
+    }
+
     /// Depth-carrying body of [`FlowBuilder::emit_expr`]: the old
     /// demand recursion, verbatim, plus a budget check per level.
     /// Past [`FlowBuilder::EXPR_DEPTH_LIMIT`] the remaining subtree
@@ -616,26 +586,16 @@ impl FlowBuilder<'_> {
         if depth == Self::EXPR_DEPTH_LIMIT {
             return self.emit_expr_machine(r);
         }
-        // Stamp the single-parent consumer edge for every operand
-        // (the TIR is tree-shaped): consumers of Flow facts read
-        // `parent_of` instead of re-walking TIR operand trees. Only
-        // `Operand`-kind edges count — body statements are reachable,
-        // not consumed.
-        self.tir.walk_operands(r, &mut |_p, child, kind| {
-            if kind == crate::tir::ChildKind::Operand {
-                self.inst_meta[child.index()].parent = Some(r.raw());
-            }
-        });
         let inst = *self.tir.inst(r);
         match inst.tag {
             // Control constructs are position-agnostic: sema lowers
             // some calls (assert) to an IfStmt in expression position,
             // and a match is equally at home in an initializer or a
             // statement. The builders cut blocks wherever they stand.
-            TirTag::Match => self.build_match(r),
-            TirTag::IfStmt => self.build_if(r),
-            TirTag::WhileLoop => self.build_while(r),
-            TirTag::ForRange => self.build_for(r),
+            TirTag::Match => self.emit_construct(r, Self::build_match),
+            TirTag::IfStmt => self.emit_construct(r, Self::build_if),
+            TirTag::WhileLoop => self.emit_construct(r, Self::build_while),
+            TirTag::ForRange => self.emit_construct(r, Self::build_for),
             TirTag::BoolAnd | TirTag::BoolOr => {
                 // Short-circuit control flow made explicit: the RHS is
                 // reachable only through the taken edge. `lhs` is
@@ -751,26 +711,16 @@ impl FlowBuilder<'_> {
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Enter(x) => {
-                    // Stamp the single-parent consumer edge for every operand
-                    // (the TIR is tree-shaped): consumers of Flow facts read
-                    // `parent_of` instead of re-walking TIR operand trees. Only
-                    // `Operand`-kind edges count — body statements are reachable,
-                    // not consumed.
-                    self.tir.walk_operands(x, &mut |_p, child, kind| {
-                        if kind == crate::tir::ChildKind::Operand {
-                            self.inst_meta[child.index()].parent = Some(x.raw());
-                        }
-                    });
                     let inst = *self.tir.inst(x);
                     match inst.tag {
                         // Control constructs are position-agnostic: sema lowers
                         // some calls (assert) to an IfStmt in expression position,
                         // and a match is equally at home in an initializer or a
                         // statement. The builders cut blocks wherever they stand.
-                        TirTag::Match => self.build_match(x),
-                        TirTag::IfStmt => self.build_if(x),
-                        TirTag::WhileLoop => self.build_while(x),
-                        TirTag::ForRange => self.build_for(x),
+                        TirTag::Match => self.emit_construct(x, Self::build_match),
+                        TirTag::IfStmt => self.emit_construct(x, Self::build_if),
+                        TirTag::WhileLoop => self.emit_construct(x, Self::build_while),
+                        TirTag::ForRange => self.emit_construct(x, Self::build_for),
                         TirTag::BoolAnd | TirTag::BoolOr => {
                             let is_and = inst.tag == TirTag::BoolAnd;
                             let (lhs, rhs) = match inst.data {
@@ -910,28 +860,28 @@ impl FlowBuilder<'_> {
         let mut facts = StepFacts::default();
         match inst.data {
             crate::tir::TirData::Var(binding) => {
-                facts.read = self.resolve(binding);
+                let _ = self.resolve(binding);
             }
             crate::tir::TirData::FieldAccess { object, .. } => {
-                facts.read = self.resolve_view_base(object);
+                let _ = self.resolve_view_base(object);
             }
             crate::tir::TirData::Slice { base, .. } => {
-                facts.view = Some(self.mint_view(r, inst.ty, base));
+                self.mint_view(r, inst.ty, base);
             }
             _ => {}
         }
         match inst.tag {
             TirTag::ToView => {
                 if let crate::tir::TirData::UnOp(base) = inst.data {
-                    facts.read = self.resolve_view_base(base);
-                    facts.view = Some(self.mint_view(r, inst.ty, base));
+                    let _ = self.resolve_view_base(base);
+                    self.mint_view(r, inst.ty, base);
                 } else {
                     unreachable!("ToView carries UnOp")
                 }
             }
             TirTag::ViewAsOwner => {
                 if let crate::tir::TirData::UnOp(operand) = inst.data {
-                    facts.read = self.resolve_view_base(operand);
+                    let _ = self.resolve_view_base(operand);
                     if self.pool.needs_drop(inst.ty) {
                         self.mint_temp(r, inst.ty);
                     }
@@ -1122,7 +1072,7 @@ impl FlowBuilder<'_> {
         self.close_region(self.cur, join);
 
         self.branch_arms.insert(
-            stmt,
+            ValueId::from_tir(stmt),
             super::BranchArms {
                 then_block,
                 elif_blocks: elif_branch_blocks,
@@ -1216,7 +1166,6 @@ impl FlowBuilder<'_> {
         // backedge can reach them again.
         self.emit_expr(view.start);
         self.emit_expr(view.end);
-        self.record_write(var, stmt);
         self.set_term(
             self.cur,
             Terminator::For {
@@ -1422,48 +1371,15 @@ impl FlowBuilder<'_> {
                 )
             })
             .collect();
-        self.token_places.insert(inst, places.into_boxed_slice());
+        self.token_places
+            .insert(ValueId::from_tir(inst), places.into_boxed_slice());
     }
 
     fn token_places_of(&self, inst: TirRef) -> &[PlaceId] {
-        self.token_places.get(&inst).map(|p| &p[..]).unwrap_or(&[])
-    }
-
-    /// Per-place write lineage: counting-sort the flat (place, write)
-    /// pairs by place id (places are minted in emission order, so the
-    /// sort is stable in write order).
-    fn flatten_writes(
-        place_count: &usize,
-        writes_flat: &[(PlaceId, TirRef)],
-    ) -> (Vec<Range<u32>>, Vec<TirRef>) {
-        // Empty fast path: no writes — every place has an empty range.
-        if writes_flat.is_empty() {
-            return (vec![0u32..0; *place_count], Vec::new());
-        }
-        let mut place_write_ranges = vec![0u32..0; *place_count];
-        let mut place_write_list = Vec::with_capacity(writes_flat.len());
-        // One bucket vec serving as counts, then prefix offsets, then
-        // the fill cursor — three roles, one allocation.
-        let mut bucket = vec![0u32; *place_count];
-        for &(place, _) in writes_flat {
-            bucket[place.0 as usize] += 1;
-        }
-        let mut acc = 0u32;
-        for (i, c) in bucket.iter_mut().enumerate() {
-            let count = *c;
-            place_write_ranges[i] = acc..acc + count;
-            *c = acc;
-            acc += count;
-        }
-        // Placeholder is never observed: the counting sort writes every
-        // slot (slot count == pair count per place).
-        place_write_list.resize(writes_flat.len(), TirRef::from_raw(1));
-        for &(place, w) in writes_flat {
-            let slot = bucket[place.0 as usize];
-            bucket[place.0 as usize] += 1;
-            place_write_list[slot as usize] = w;
-        }
-        (place_write_ranges, place_write_list)
+        self.token_places
+            .get(&ValueId::from_tir(inst))
+            .map(|p| &p[..])
+            .unwrap_or(&[])
     }
 
     // ---------- finish ----------
@@ -1471,7 +1387,7 @@ impl FlowBuilder<'_> {
     /// The cascade-entry block → IfStmt reverse map (see
     /// [`Flow::branch_if`]). Every `IfStmt` stamps its first `Branch`'s
     /// block in `inst_meta.term_block` while lowering.
-    fn branch_if_map(&self) -> HashMap<BlockId, TirRef> {
+    fn branch_if_map(&self) -> HashMap<BlockId, ValueId> {
         self.branch_arms
             .keys()
             .filter_map(|&if_inst| {
@@ -1482,21 +1398,21 @@ impl FlowBuilder<'_> {
             .collect()
     }
 
-    fn finish(mut self, entry: BlockId, implicit_fallthrough: Option<BlockId>) -> Flow {
+    fn finish(
+        mut self,
+        entry: BlockId,
+        implicit_fallthrough: Option<BlockId>,
+    ) -> Result<Flow, String> {
         // Computed before the struct is consumed by moves below.
         let branch_if = self.branch_if_map();
-        // Single-block bodies (no control flow — the common case) need
-        // no reachability pass or predecessor buckets: the block has
-        // no successors and is trivially reachable. Skipping the graph
-        // machinery keeps the small-function case at a handful of
-        // allocations (R3).
+        let source_stamp = self.tir.representation_stamp();
+        // Single-block bodies need no separate reachability pass: the
+        // entry block is trivially reachable.
         if self.blocks.len() == 1 {
-            let (place_write_ranges, place_write_list) =
-                Self::flatten_writes(&self.places.len(), &self.writes_flat);
             let mut flow = Flow {
                 identity: crate::artifact::ArtifactId::fresh(),
                 source_body: self.tir.identity(),
-                source_stamp: self.tir.representation_stamp(),
+                source_stamp,
                 content_stamp: 0,
                 source_execution_stamp: 0,
                 layout_context: self.pool.identity(),
@@ -1512,7 +1428,7 @@ impl FlowBuilder<'_> {
                     .collect(),
                 joins: self.joins,
                 join_args: self.join_args,
-                values: super::ValueTable::from_tir(self.tir),
+                values: super::ValueTable::from_tir_with_stamp(self.tir, source_stamp),
                 places: self
                     .places
                     .into_iter()
@@ -1531,17 +1447,19 @@ impl FlowBuilder<'_> {
                 preds: one_empty_range(),
                 redges: Vec::new(),
                 inst_meta: self.inst_meta,
+                uses: super::UseTable::default(),
                 token_places: self.token_places,
                 branch_arms: self.branch_arms,
-                branch_if: branch_if.clone(),
+                branch_if,
                 term_payload: self.term_payload,
-                place_write_ranges,
-                place_write_list,
+                place_write_ranges: Vec::new(),
+                place_write_list: Vec::new(),
             };
+            flow.rebuild_derived_from_current_graph()?;
             flow.content_stamp = flow.representation_stamp();
             flow.source_execution_stamp = flow.content_stamp;
             flow.validate(self.tir, self.pool);
-            return flow;
+            return Ok(flow);
         }
         // CFG edges.
         let mut edges: Vec<BlockId> = Vec::new();
@@ -1656,13 +1574,10 @@ impl FlowBuilder<'_> {
         }
         self.join_args = live_join_args;
 
-        let (place_write_ranges, place_write_list) =
-            Self::flatten_writes(&self.places.len(), &self.writes_flat);
-
         let mut flow = Flow {
             identity: crate::artifact::ArtifactId::fresh(),
             source_body: self.tir.identity(),
-            source_stamp: self.tir.representation_stamp(),
+            source_stamp,
             content_stamp: 0,
             source_execution_stamp: 0,
             layout_context: self.pool.identity(),
@@ -1678,7 +1593,7 @@ impl FlowBuilder<'_> {
                 .collect(),
             joins: self.joins,
             join_args: self.join_args,
-            values: super::ValueTable::from_tir(self.tir),
+            values: super::ValueTable::from_tir_with_stamp(self.tir, source_stamp),
             places: self
                 .places
                 .into_iter()
@@ -1697,23 +1612,25 @@ impl FlowBuilder<'_> {
             preds,
             redges,
             inst_meta: self.inst_meta,
+            uses: super::UseTable::default(),
             token_places: self.token_places,
             branch_arms: self.branch_arms,
-            branch_if: branch_if.clone(),
+            branch_if,
             term_payload: self.term_payload,
-            place_write_ranges,
-            place_write_list,
+            place_write_ranges: Vec::new(),
+            place_write_list: Vec::new(),
         };
-        let mut graph_changed = false;
+        let mut rewired = false;
         for (index, term) in flow.terms.iter_mut().enumerate() {
             if !visited[index] && matches!(term, Terminator::Goto { .. }) {
                 *term = Terminator::Unreachable;
-                graph_changed = true;
+                rewired = true;
             }
         }
-        if graph_changed {
-            super::availability::refresh_graph(&mut flow)
-                .expect("Flow builder produced valid graph handles");
+        if rewired {
+            flow.rebuild_derived()?;
+        } else {
+            flow.rebuild_derived_from_current_graph()?;
         }
         if has_literal_true_loop {
             refine_implicit_fallthrough(&mut flow, self.tir);
@@ -1721,7 +1638,7 @@ impl FlowBuilder<'_> {
         flow.content_stamp = flow.representation_stamp();
         flow.source_execution_stamp = flow.content_stamp;
         flow.validate(self.tir, self.pool);
-        flow
+        Ok(flow)
     }
 }
 

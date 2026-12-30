@@ -1209,7 +1209,7 @@ impl TirBuilder {
     }
 }
 
-fn read_ref_list_view<'a>(slice: &'a [u32], pos: &mut usize) -> ExtraList<'a, TirRef> {
+fn read_ref_list_view<'a, R: ExtraValue>(slice: &'a [u32], pos: &mut usize) -> ExtraList<'a, R> {
     let count = slice[*pos] as usize;
     *pos += 1;
     let words = &slice[*pos..*pos + count];

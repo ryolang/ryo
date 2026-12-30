@@ -41,7 +41,7 @@ impl Flow {
             );
         }
         let points = FirePoints::new(self);
-        let plan = match super::cleanup::CleanupPlan::resolve(tir, self, cleanup, pool) {
+        let plan = match super::cleanup::CleanupPlan::resolve(self, cleanup, pool) {
             Ok(plan) => Some(plan),
             Err(error) => {
                 let _ = writeln!(
@@ -55,12 +55,20 @@ impl Flow {
         for (index, drop) in cleanup.drops.iter().enumerate() {
             let _ = writeln!(
                 text,
-                "  release {:?} storage {:?} @ {:?} => {:?}",
+                "  release {index} target {:?} @ {:?} => {:?}",
                 drop.target,
-                plan.as_ref().map(|plan| plan.releases[index]),
                 drop.position,
                 points.resolve(drop.position)
             );
+            if let Some(plan) = &plan {
+                for release in plan.releases_for(index) {
+                    let _ = writeln!(
+                        text,
+                        "    planned drop {} position {:?} point {:?} storage {:?}",
+                        release.drop, release.position, release.point, release.storage
+                    );
+                }
+            }
         }
         if let Some(plan) = &plan {
             for (index, payload) in plan.payloads.iter().enumerate() {

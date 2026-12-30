@@ -27,7 +27,7 @@ fn consuming_concat_reassign_recorded() {
     let concat = tir.assign_view(assign).value;
     assert_eq!(tir.inst(concat).tag, TirTag::StrConcat);
 
-    let entries: Vec<(usize, TirRef)> = sidecar
+    let entries: Vec<(usize, ValueId)> = sidecar
         .function(tirs[0].decl)
         .unwrap()
         .consumed_concat_lhs
@@ -42,7 +42,7 @@ fn consuming_concat_reassign_recorded() {
     );
     assert_eq!(
         entries[0],
-        (assign.index(), concat),
+        (assign.index(), ValueId::from_tir(concat)),
         "entry must be keyed at the Assign and point at the StrConcat"
     );
     // free_on_reassign still records the old owner — codegen (not the

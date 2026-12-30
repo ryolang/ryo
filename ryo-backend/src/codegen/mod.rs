@@ -288,6 +288,7 @@ struct DropFireMap(
     Vec<Vec<usize>>,
     Vec<Vec<usize>>,
     HashMap<ryo_core::flow::BlockId, Vec<usize>>,
+    HashMap<(ryo_core::flow::BlockId, ryo_core::flow::BlockId), Vec<usize>>,
     HashMap<ryo_core::flow::BlockId, Vec<usize>>,
     Vec<bool>,
 );
@@ -789,13 +790,17 @@ impl<M: Module> Codegen<M> {
         let mut fire_after_stmt: Vec<Vec<usize>> = vec![Vec::new(); tir.instructions.len()];
         let mut fire_by_payload: Vec<Vec<usize>> = vec![Vec::new(); tir.instructions.len()];
         let mut fire_at_term: HashMap<ryo_core::flow::BlockId, Vec<usize>> = HashMap::new();
+        let mut fire_at_edge: HashMap<
+            (ryo_core::flow::BlockId, ryo_core::flow::BlockId),
+            Vec<usize>,
+        > = HashMap::new();
         let mut fire_at_block_start: HashMap<ryo_core::flow::BlockId, Vec<usize>> = HashMap::new();
         // The shared firing-point resolver is the single authority on
         // position interpretation (ryo-core flow::fire_points): the
         // buckets below are keyed FROM its resolutions — no private
         // re-anchoring lives here anymore.
         let fire_points = ryo_core::flow::fire_points::FirePoints::new(flow);
-        let positions = func_sidecar.drops.iter().map(|drop| drop.position).chain(
+        let positions = plan.releases.iter().map(|release| release.position).chain(
             func_sidecar
                 .promotion_frees
                 .iter()
@@ -830,6 +835,17 @@ impl<M: Module> Codegen<M> {
                     );
                     debug_assert!(!inst.is_param(), "drop anchors are never param refs");
                     fire_before_step[inst.index()].push(idx);
+                }
+                ryo_core::flow::DropPosition::AfterEdge { from, to } => {
+                    debug_assert!(
+                        matches!(
+                            fire_points.resolve(position),
+                            ryo_core::flow::fire_points::FireVerdict::Resolved(p)
+                            if p.block == from && p.ordinal == flow.block_steps(from).len() as u32
+                        ),
+                        "AfterEdge resolves to the predecessor terminator"
+                    );
+                    fire_at_edge.entry((from, to)).or_default().push(idx);
                 }
                 ryo_core::flow::DropPosition::PreTerminator { block } => {
                     debug_assert!(
@@ -882,7 +898,7 @@ impl<M: Module> Codegen<M> {
                 }
             }
         }
-        let mut freed_at = vec![false; func_sidecar.drops.len()];
+        let mut freed_at = vec![false; plan.releases.len()];
         if optional_optimizations {
             Self::pre_elide_drops(
                 tir,
@@ -900,6 +916,7 @@ impl<M: Module> Codegen<M> {
             fire_after_stmt,
             fire_by_payload,
             fire_at_term,
+            fire_at_edge,
             fire_at_block_start,
             freed_at,
         )
@@ -930,6 +947,7 @@ impl<M: Module> Codegen<M> {
             fire_after_stmt,
             fire_by_payload,
             fire_at_term,
+            fire_at_edge,
             fire_at_block_start,
             freed_at,
         ) = Self::build_drop_fire_map(
@@ -1116,7 +1134,7 @@ impl<M: Module> Codegen<M> {
             // triple (8/16/24), per PROMO_SLOT_SIZE.
             let mut promo_slots: HashMap<TirRef, StackSlot> = HashMap::new();
             for pf in &func_sidecar.promotion_frees {
-                promo_slots.entry(pf.base).or_insert_with(|| {
+                promo_slots.entry(pf.base.source()).or_insert_with(|| {
                     builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         PROMO_SLOT_SIZE,
@@ -1159,12 +1177,13 @@ impl<M: Module> Codegen<M> {
                 param_values: vec![None; tir.params.len()],
                 freed_at,
                 #[cfg(debug_assertions)]
-                fire_marked: vec![false; func_sidecar.drops.len()],
+                fire_marked: vec![false; cleanup_plan.releases.len()],
                 freed_targets: std::collections::HashSet::new(),
                 fire_before_step,
                 fire_after_stmt,
                 fire_by_payload,
                 fire_at_term,
+                fire_at_edge,
                 fire_at_block_start,
                 flow_blocks: Vec::new(),
                 flow_sealed: Vec::new(),
@@ -1251,12 +1270,12 @@ impl<M: Module> Codegen<M> {
             // input must yield identical emission.
             let mut zeroed: HashSet<TirRef> = HashSet::new();
             for pf in &func_sidecar.promotion_frees {
-                if !zeroed.insert(pf.base) {
+                if !zeroed.insert(pf.base.source()) {
                     continue;
                 }
                 let slot = *ctx
                     .promo_slots
-                    .get(&pf.base)
+                    .get(&pf.base.source())
                     .expect("every promotion-free base has a scratch slot");
                 let addr = builder.ins().stack_addr(ctx.int_type, slot, 0);
                 let zero = builder.ins().iconst(types::I64, 0);

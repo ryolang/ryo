@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use super::availability::refresh_graph;
 use super::{BlockId, BranchArms, Flow, Terminator, ValueId};
 use crate::tir::TirData;
 
@@ -9,7 +8,6 @@ use crate::tir::TirData;
 pub struct FlowTransform {
     flow: Flow,
     error: Option<String>,
-    graph_dirty: bool,
 }
 
 impl Flow {
@@ -17,7 +15,6 @@ impl Flow {
         FlowTransform {
             flow: self.clone(),
             error: None,
-            graph_dirty: false,
         }
     }
 }
@@ -269,7 +266,6 @@ impl FlowTransform {
                 )
             })
             .collect::<HashMap<_, _>>();
-        self.graph_dirty = true;
         self
     }
 
@@ -277,9 +273,7 @@ impl FlowTransform {
         if let Some(error) = self.error {
             return Err(error);
         }
-        if self.graph_dirty {
-            refresh_graph(&mut self.flow)?;
-        }
+        self.flow.rebuild_derived()?;
         self.flow.identity = crate::artifact::ArtifactId::fresh();
         self.flow.content_stamp = self.flow.representation_stamp();
         self.flow.require_available(pool)?;

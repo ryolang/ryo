@@ -1,11 +1,13 @@
 //! Ownership transfer and moved-value checks.
 
+use super::FlowRegions;
 use super::{
     HazardKind, OwnerState, Ownership, check_field_move_out, consumed_binding_name, format_binding,
     inout_escape_owner,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
-use ryo_core::tir::{Span, Tir, TirRef};
+use ryo_core::flow::ValueId;
+use ryo_core::tir::Span;
 use ryo_core::types::{InternPool, StringId};
 
 // ---------- Consume transitions (shared by every consume site) ----------
@@ -13,16 +15,18 @@ use ryo_core::types::{InternPool, StringId};
 /// Use-site use-after-move authority (spec §5.3 Rule 1): resolve the
 /// operand's underlying owner and emit E0020 if it is `Moved`.
 pub(crate) fn check_use_moved(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     own: &Ownership,
     sink: &mut DiagSink,
-    operand: TirRef,
+    operand: ValueId,
     span: Span,
 ) {
     let owner = own.underlying_owner(operand);
-    if let Some(OwnerState::Moved { moved_at }) = own.states.get(&owner).cloned() {
-        let name = consumed_binding_name(tir, operand);
+    if let Some(OwnerState::Moved { moved_at }) =
+        own.owner_state_at_operand(regions.flow(), operand, owner)
+    {
+        let name = consumed_binding_name(regions, operand);
         sink.emit(
             Diag::error(span, DiagCode::UseAfterMove,
                 format!("use of moved value {}", format_binding(name, pool)))
@@ -47,17 +51,17 @@ pub(crate) enum BorrowedAction {
 /// W0003 hazard log when the consume lands.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn consume_for_assignment(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    init: TirRef,
+    init: ValueId,
     span: Span,
     name: Option<StringId>,
-    site: TirRef,
+    site: ValueId,
 ) {
     consume_underlying(
-        tir,
+        regions,
         pool,
         own,
         sink,
@@ -76,26 +80,25 @@ pub(crate) fn consume_for_assignment(
 /// no-op.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn consume_underlying(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    operand: TirRef,
+    operand: ValueId,
     span: Span,
     name: Option<StringId>,
     on_borrowed: BorrowedAction,
-    site: TirRef,
+    site: ValueId,
 ) {
     // M9: consuming a needs-drop field read moves only the field out of
     // its struct — rejected; the struct's fields move as one.
-    if check_field_move_out(tir, pool, sink, operand, span) {
+    if check_field_move_out(regions, pool, sink, operand, span) {
         return;
     }
     let underlying = own.underlying_owner(operand);
+    let saved_generations = own.saved_generations_at_operand(regions.flow(), operand, underlying);
     let mut state = own
-        .states
-        .get(&underlying)
-        .cloned()
+        .owner_state_at_operand(regions.flow(), operand, underlying)
         .unwrap_or(OwnerState::NotTracked);
     // A Valid value currently bound to an `inout str` param escapes
     // through the write-back pointer — treat it as borrowed at consume
@@ -105,8 +108,18 @@ pub(crate) fn consume_underlying(
     }
     match state {
         OwnerState::Valid => {
-            own.states
-                .insert(underlying, OwnerState::Moved { moved_at: span });
+            if !operand.is_param() && own.generations_at_read(operand).is_some() {
+                own.moved_saved_reads.insert(operand);
+            }
+            if let Some(generations) = saved_generations {
+                for generation in generations {
+                    own.displaced_generation_states
+                        .insert(generation, OwnerState::Moved { moved_at: span });
+                }
+            } else {
+                own.states
+                    .insert(underlying, OwnerState::Moved { moved_at: span });
+            }
             own.owner_hazards.push((underlying, site, HazardKind::Move));
         }
         OwnerState::Borrowed => {
@@ -131,7 +144,7 @@ pub(crate) fn consume_underlying(
             sink.emit(Diag::error(span, code, msg).with_help(help));
         }
         OwnerState::Moved { .. } => {
-            check_use_moved(tir, pool, own, sink, operand, span);
+            check_use_moved(regions, pool, own, sink, operand, span);
         }
         OwnerState::NotTracked => {}
     }

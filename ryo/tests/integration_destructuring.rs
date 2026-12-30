@@ -8,6 +8,7 @@
 mod common;
 use common::*;
 
+use std::process::Command;
 use tempfile::TempDir;
 
 const DIVMOD: &str =
@@ -588,5 +589,44 @@ fn destructure_failed_struct_definition_recovers() {
         !stderr.contains("panicked"),
         "destructuring must not panic on an undefined struct, got: {}",
         stderr
+    );
+}
+
+const CONDITIONAL_LAST_READ: &str = "fn run(read: bool):\n\t(payload, _) = {text = int_to_str(7) + \" heap payload that needs cleanup\", count = 0}\n\tif read:\n\t\tprint(payload + \"\\n\")\n\tprint(\"after\\n\")\n\nfn main():\n\trun(false)\n\trun(true)\n";
+
+#[test]
+fn destructured_payload_conditional_last_read_jit() {
+    assert_ryo_output(
+        "destructured_payload_conditional_last_read.ryo",
+        CONDITIONAL_LAST_READ,
+        "after\n7 heap payload that needs cleanup\nafter\n",
+    );
+}
+
+#[test]
+fn destructured_payload_conditional_last_read_aot() {
+    let test_name = "destructured_payload_conditional_last_read_aot.ryo";
+    let temp_dir = TempDir::new().expect("temp");
+    let test_file = create_test_file(temp_dir.path(), test_name, CONDITIONAL_LAST_READ);
+    let build = run_ryo_build(&test_file, temp_dir.path());
+    assert!(
+        build.status.success(),
+        "ryo build failed for {test_name}. STDERR: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(exe_path(
+        temp_dir.path(),
+        test_name.trim_end_matches(".ryo"),
+    ))
+    .output()
+    .expect("run binary");
+    assert!(
+        run.status.success(),
+        "binary {test_name} exited nonzero. stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "after\n7 heap payload that needs cleanup\nafter\n"
     );
 }

@@ -21,32 +21,37 @@
 //!   type needs-drop, schedules the old field value's free via
 //!   `field_free_on_reassign`.
 
+use super::FlowRegions;
 use super::{
     Owner, OwnerState, Ownership, Walk, check_source_projected, consume_for_assignment,
     consumed_binding_name, needs_tracking,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
+use ryo_core::flow::ValueId;
 use ryo_core::ownership::FunctionSidecar;
-use ryo_core::tir::{Span, Tir, TirData, TirRef, TirTag};
+use ryo_core::tir::{Span, TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 
 /// The root owner a `FieldAccess` chain reads from (G2): the chain's
 /// step's `read` fact names the ROOT place — Flow resolved the chain
 /// at build — so the root owner is `underlying_owner` of the chain
 /// inst itself. Kept as a named helper so call sites read correctly;
-/// `tir` is unused (payload-free resolution).
-pub(crate) fn struct_root(own: &Ownership, _tir: &Tir, r: TirRef) -> Option<Owner> {
+/// `regions` is unused (payload-free resolution).
+pub(crate) fn struct_root(own: &Ownership, _tir: &FlowRegions, r: ValueId) -> Option<Owner> {
     Some(own.underlying_owner(r))
 }
 
 /// The binding name at the base of a `FieldAccess` chain, for
 /// diagnostics (`p` for `p.name.first`). `None` when the chain is
 /// rooted in an anonymous value.
-pub(crate) fn struct_base_name(tir: &Tir, mut r: TirRef) -> Option<StringId> {
+pub(crate) fn struct_base_name(regions: &FlowRegions, mut r: ValueId) -> Option<StringId> {
     loop {
-        match tir.inst(r).data {
+        if let Some(index) = r.as_param_index() {
+            return Some(regions.params()[index as usize].name);
+        }
+        match regions.inst(r).data {
             TirData::FieldAccess { object, .. } => r = object,
-            TirData::Var(id) => return Some(tir.binding_name(id)),
+            TirData::Var(id) => return Some(regions.binding_name(id)),
             _ => return None,
         }
     }
@@ -58,10 +63,14 @@ pub(crate) fn struct_base_name(tir: &Tir, mut r: TirRef) -> Option<StringId> {
 /// storage within the root, so a freeze check can tell `p.a = x`
 /// (threatens slices of `p.a` only) apart from a sibling-field
 /// reassign.
-pub(crate) fn field_path_of(tir: &Tir, mut r: TirRef) -> Option<Vec<u32>> {
+pub(crate) fn field_path_of(regions: &FlowRegions, mut r: ValueId) -> Option<Vec<u32>> {
     let mut path = Vec::new();
     loop {
-        match tir.inst(r).data {
+        if r.is_param() {
+            path.reverse();
+            return Some(path);
+        }
+        match regions.inst(r).data {
             TirData::FieldAccess {
                 object,
                 field_index,
@@ -83,26 +92,26 @@ pub(crate) fn field_path_of(tir: &Tir, mut r: TirRef) -> Option<Vec<u32>> {
 /// `s`), a fresh temp is stamped `Moved` so the anon-temp free pass
 /// leaves it to the whole-struct free. A field value that is itself a
 /// needs-drop `FieldAccess` trips the `MoveOutOfField` guard inside
-/// `consume_underlying`. Copy-typed field values just evaluate.
+/// `consume_underlying`. Copy-typed field regions just evaluate.
 /// `lit` is the `StructLit` instruction, recorded as the consume site.
 pub(crate) fn consume_struct_lit_fields(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     pool: &InternPool,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    lit: TirRef,
+    lit: ValueId,
 ) {
-    let view = tir.struct_lit_view(lit);
+    let view = regions.struct_lit_view(lit);
     for (_, value) in view.fields() {
-        if !needs_tracking(tir.inst(value).ty, pool) {
+        if !needs_tracking(regions.ty(value), pool) {
             continue;
         }
-        let span = tir.span(value);
-        let consumed_name = consumed_binding_name(tir, value);
+        let span = regions.span(value);
+        let consumed_name = consumed_binding_name(regions, value);
         // P2 freeze (final spec §3.2): the consume moves the owner.
         check_source_projected(
-            tir,
+            regions,
             flow,
             pool,
             own,
@@ -112,7 +121,7 @@ pub(crate) fn consume_struct_lit_fields(
             "move",
             consumed_name,
         );
-        consume_for_assignment(tir, pool, own, sink, value, span, consumed_name, lit);
+        consume_for_assignment(regions, pool, own, sink, value, span, consumed_name, lit);
     }
 }
 
@@ -125,14 +134,14 @@ pub(crate) fn analyze_enum_lit(
     w: &mut Walk<'_>,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    lit: TirRef,
+    lit: ValueId,
 ) {
-    if needs_tracking(w.tir.inst(lit).ty, w.pool) {
+    if needs_tracking(w.regions.inst(lit).ty, w.pool) {
         let owner = own.owner_of_inst(lit);
         own.states.insert(owner, OwnerState::Valid);
         own.temp_owners.insert(owner);
     }
-    consume_enum_lit_fields(w.tir, w.flow, w.pool, own, sink, lit);
+    consume_enum_lit_fields(w.regions, w.flow, w.pool, own, sink, lit);
 }
 
 /// Consume each needs-drop payload arg of an `EnumLit` (M11) under the
@@ -145,22 +154,22 @@ pub(crate) fn analyze_enum_lit(
 /// payload args just evaluate. `lit` is the `EnumLit` instruction,
 /// recorded as the consume site.
 pub(crate) fn consume_enum_lit_fields(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     pool: &InternPool,
     own: &mut Ownership,
     sink: &mut DiagSink,
-    lit: TirRef,
+    lit: ValueId,
 ) {
-    for (_, value) in tir.enum_lit_view(lit).fields() {
-        if !needs_tracking(tir.inst(value).ty, pool) {
+    for (_, value) in regions.enum_lit_view(lit).fields() {
+        if !needs_tracking(regions.ty(value), pool) {
             continue;
         }
-        let span = tir.span(value);
-        let consumed_name = consumed_binding_name(tir, value);
+        let span = regions.span(value);
+        let consumed_name = consumed_binding_name(regions, value);
         // P2 freeze (final spec §3.2): the consume moves the owner.
         check_source_projected(
-            tir,
+            regions,
             flow,
             pool,
             own,
@@ -170,7 +179,7 @@ pub(crate) fn consume_enum_lit_fields(
             "move",
             consumed_name,
         );
-        consume_for_assignment(tir, pool, own, sink, value, span, consumed_name, lit);
+        consume_for_assignment(regions, pool, own, sink, value, span, consumed_name, lit);
     }
 }
 
@@ -182,23 +191,28 @@ pub(crate) fn consume_enum_lit_fields(
 /// ownership effect) and non-field operands. Copy-typed field reads
 /// return `false` so the caller's normal consume path no-ops on them.
 pub(crate) fn check_field_move_out(
-    tir: &Tir,
+    regions: &FlowRegions,
     pool: &InternPool,
     sink: &mut DiagSink,
-    access: TirRef,
+    access: ValueId,
     span: Span,
 ) -> bool {
-    if tir.inst(access).tag != TirTag::FieldAccess || !needs_tracking(tir.inst(access).ty, pool) {
+    if access.is_param() {
+        return false;
+    }
+    if regions.inst(access).tag != TirTag::FieldAccess
+        || !needs_tracking(regions.inst(access).ty, pool)
+    {
         return false;
     }
     let TirData::FieldAccess {
         object,
         field_index,
-    } = tir.inst(access).data
+    } = regions.inst(access).data
     else {
         unreachable!("FieldAccess must carry TirData::FieldAccess");
     };
-    let obj_ty = tir.inst(object).ty;
+    let obj_ty = regions.ty(object);
     // Sema guarantees the object is a struct or enum-shaped aggregate;
     // match owner tokens use the same field-access convention for enums,
     // declared errors, error sets, and compiler-dispatched error unions.
@@ -231,7 +245,7 @@ pub(crate) fn check_field_move_out(
     // shape (`(int, str)`, `{q: int, r: int}`) for anonymous ones —
     // `sview.name` is the empty sentinel for anon shapes.
     let struct_display = pool.display(obj_ty);
-    let base = struct_base_name(tir, object);
+    let base = struct_base_name(regions, object);
     let borrow_form = match base {
         Some(name) => format!("f({}.{field_name})", pool.str(name)),
         None => format!("f(x.{field_name})"),
@@ -253,7 +267,7 @@ pub(crate) fn check_field_move_out(
 /// move: no partial-move state survives it), and each bound field
 /// registers as a FRESH owner keyed on the `FieldAccess` token sema
 /// emitted immediately before the `Destructure` instruction
-/// (`Tir::destructure_bound_owner_refs`) — those refs are never
+/// (`ValueTable::destructure_bound_owner_refs`) — those refs are never
 /// evaluated by codegen; they exist purely so the moved-out fields have
 /// independent owner identities for the last-use / dead-store /
 /// branch-divergence free passes, which lower through the binding's
@@ -268,18 +282,18 @@ pub(crate) fn analyze_destructure(
     own: &mut Ownership,
     sink: &mut DiagSink,
     sidecar: &mut FunctionSidecar,
-    stmt: TirRef,
+    stmt: ValueId,
 ) {
     let flow = w.flow;
-    let view = w.tir.destructure_view(stmt);
+    let view = w.regions.destructure_view(stmt);
     let rhs = view.rhs;
-    let rhs_ty = w.tir.inst(rhs).ty;
+    let rhs_ty = w.regions.ty(rhs);
     if needs_tracking(rhs_ty, w.pool) {
-        let span = w.tir.span(stmt);
-        let consumed_name = consumed_binding_name(w.tir, rhs);
+        let span = w.regions.span(stmt);
+        let consumed_name = consumed_binding_name(w.regions, rhs);
         // P2 freeze (final spec §3.2): the consume moves the owner.
         check_source_projected(
-            w.tir,
+            w.regions,
             flow,
             w.pool,
             own,
@@ -289,10 +303,10 @@ pub(crate) fn analyze_destructure(
             "move",
             consumed_name,
         );
-        consume_for_assignment(w.tir, w.pool, own, sink, rhs, span, consumed_name, stmt);
+        consume_for_assignment(w.regions, w.pool, own, sink, rhs, span, consumed_name, stmt);
     }
 
-    let owners = w.tir.destructure_bound_owner_refs(stmt);
+    let owners = w.regions.destructure_bound_owner_refs(stmt);
     let owner_places = w.flow.token_places(stmt);
     debug_assert_eq!(
         owners.len(),

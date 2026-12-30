@@ -1242,3 +1242,234 @@ fn rejected_lowercase_payload_skips_statement_body_diagnostics() {
         "recovered arm must not add semantic diagnostics: {stderr}"
     );
 }
+
+const SIBLING_MATCH_RETURN: &str = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+#[test]
+fn sibling_match_assignment_preserves_return_cleanup_jit() {
+    assert_ryo_output(
+        "sibling_match_assignment_return.ryo",
+        SIBLING_MATCH_RETURN,
+        "7 replacement payload that needs heap storage",
+    );
+}
+
+#[test]
+fn sibling_match_assignment_preserves_return_cleanup_aot() {
+    assert_match_aot_output(
+        "sibling_match_assignment_return_aot.ryo",
+        SIBLING_MATCH_RETURN,
+        "7 replacement payload that needs heap storage",
+    );
+}
+
+const CONDITIONAL_CONTINUE_PAYLOAD: &str = "enum Item:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 4:\n\t\ti += 1\n\t\titem = match i:\n\t\t\t1: Item.Text(int_to_str(i) + \" first payload that needs heap storage\")\n\t\t\t2: Item.Text(int_to_str(i) + \" second payload that needs heap storage\")\n\t\t\t_: Item.Empty\n\t\tmatch item:\n\t\t\tText(payload):\n\t\t\t\tif i == 1:\n\t\t\t\t\tcontinue\n\t\t\t\tprint(payload + \"\\n\")\n\t\t\tEmpty:\n\t\t\t\tprint(\"empty\\n\")\n\tprint(\"done\\n\")\n";
+
+#[test]
+fn conditional_continue_releases_live_payload_jit() {
+    assert_ryo_output(
+        "conditional_continue_live_payload.ryo",
+        CONDITIONAL_CONTINUE_PAYLOAD,
+        "2 second payload that needs heap storage\nempty\nempty\ndone\n",
+    );
+}
+
+#[test]
+fn conditional_continue_releases_live_payload_aot() {
+    assert_match_aot_output(
+        "conditional_continue_live_payload_aot.ryo",
+        CONDITIONAL_CONTINUE_PAYLOAD,
+        "2 second payload that needs heap storage\nempty\nempty\ndone\n",
+    );
+}
+
+const FOLLOWING_MATCH_ASSIGNMENTS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn direct(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn wrapped(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn joined(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = \"prefix \" + (match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\tdirect(0)\n\tdirect(1)\n\twrapped(0)\n\twrapped(1)\n\tjoined(0)\n\tjoined(1)\n";
+
+#[test]
+fn following_match_assignments_cover_loop_break_jit() {
+    assert_ryo_output(
+        "following_match_assignments_break.ryo",
+        FOLLOWING_MATCH_ASSIGNMENTS,
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn following_match_assignments_cover_loop_break_aot() {
+    assert_match_aot_output(
+        "following_match_assignments_break_aot.ryo",
+        FOLLOWING_MATCH_ASSIGNMENTS,
+        "2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\n2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\nprefix 2 heap payload that needs cleanup\n",
+    );
+}
+
+const NESTED_MATCH_SIBLING_RETURN: &str = "fn finish(read: bool):\n\tif read:\n\t\ts = int_to_str(1) + \" heap payload that needs cleanup\"\n\t\tmatch read:\n\t\t\ttrue:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\tfalse:\n\t\t\t\treturn\n\tprint(\"after\\n\")\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+#[test]
+fn nested_match_sibling_last_use_preserves_return_cleanup_jit() {
+    assert_ryo_output(
+        "nested_match_sibling_return.ryo",
+        NESTED_MATCH_SIBLING_RETURN,
+        "after\n1 heap payload that needs cleanup\nafter\n",
+    );
+}
+
+#[test]
+fn nested_match_sibling_last_use_preserves_return_cleanup_aot() {
+    assert_match_aot_output(
+        "nested_match_sibling_return_aot.ryo",
+        NESTED_MATCH_SIBLING_RETURN,
+        "after\n1 heap payload that needs cleanup\nafter\n",
+    );
+}
+
+const PARAMETER_MOVE_CLEANUP_PATHS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn original(move p: str):\n\tprint(p + \"\\n\")\n\nfn conditional(move p: str, take: bool):\n\tmut destination = make(10)\n\tif take:\n\t\tdestination = p\n\tprint(destination + \"\\n\")\n\nfn choose(move p: str, first: bool):\n\tmut a = make(10)\n\tmut b = make(20)\n\tif first:\n\t\ta = p\n\telse:\n\t\tb = p\n\tprint(a + \"\\n\")\n\tprint(b + \"\\n\")\n\nfn main():\n\toriginal(make(0))\n\tconditional(make(1), false)\n\tconditional(make(2), true)\n\tchoose(make(3), true)\n\tchoose(make(4), false)\n";
+
+#[test]
+fn parameter_move_cleanup_paths_jit() {
+    assert_ryo_output(
+        "parameter_move_cleanup_paths.ryo",
+        PARAMETER_MOVE_CLEANUP_PATHS,
+        "0 heap payload that needs cleanup\n10 heap payload that needs cleanup\n2 heap payload that needs cleanup\n3 heap payload that needs cleanup\n20 heap payload that needs cleanup\n10 heap payload that needs cleanup\n4 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn parameter_move_cleanup_paths_aot() {
+    assert_match_aot_output(
+        "parameter_move_cleanup_paths_aot.ryo",
+        PARAMETER_MOVE_CLEANUP_PATHS,
+        "0 heap payload that needs cleanup\n10 heap payload that needs cleanup\n2 heap payload that needs cleanup\n3 heap payload that needs cleanup\n20 heap payload that needs cleanup\n10 heap payload that needs cleanup\n4 heap payload that needs cleanup\n",
+    );
+}
+
+const LOOP_MATCH_RETURN_ORDERS: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn immediate(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\t\t\t_: s = make(i)\n\tprint(s + \"\\n\")\n\nfn later(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\tmatch i:\n\t\t\t1: s = make(i)\n\t\t\t_:\n\t\t\t\tprint(s + \"\\n\")\n\t\t\t\treturn\n\tprint(s + \"\\n\")\n\nfn main():\n\timmediate(1)\n\timmediate(2)\n\tlater(1)\n\tlater(2)\n";
+
+#[test]
+fn loop_match_return_orders_jit() {
+    assert_ryo_output(
+        "loop_match_return_orders.ryo",
+        LOOP_MATCH_RETURN_ORDERS,
+        "0 heap payload that needs cleanup\n0 heap payload that needs cleanup\n1 heap payload that needs cleanup\n1 heap payload that needs cleanup\n",
+    );
+}
+
+#[test]
+fn loop_match_return_orders_aot() {
+    assert_match_aot_output(
+        "loop_match_return_orders_aot.ryo",
+        LOOP_MATCH_RETURN_ORDERS,
+        "0 heap payload that needs cleanup\n0 heap payload that needs cleanup\n1 heap payload that needs cleanup\n1 heap payload that needs cleanup\n",
+    );
+}
+
+const REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ: &str = "fn finish(replace: bool):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tmatch replace:\n\t\ttrue:\n\t\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\t\tprint(owned)\n\t\tfalse:\n\t\t\treturn\n\tprint(owned)\n\nfn main():\n\tfinish(false)\n\tfinish(true)\n";
+
+const REPLACEMENT_JOIN_OUTPUT: &str =
+    "7 replacement payload that needs heap storage7 replacement payload that needs heap storage";
+
+#[test]
+fn replacement_sibling_return_and_join_read_jit() {
+    assert_ryo_output(
+        "replacement_sibling_return_and_join_read.ryo",
+        REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ,
+        REPLACEMENT_JOIN_OUTPUT,
+    );
+}
+
+#[test]
+fn replacement_sibling_return_and_join_read_aot() {
+    assert_match_aot_output(
+        "replacement_sibling_return_and_join_read_aot.ryo",
+        REPLACEMENT_SIBLING_RETURN_AND_JOIN_READ,
+        REPLACEMENT_JOIN_OUTPUT,
+    );
+}
+
+const UNCHANGED_SIBLING_ARMS: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const UNCHANGED_SIBLING_OUTPUT: &str = "7 replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage";
+
+#[test]
+fn unchanged_sibling_arms_preserve_original_cleanup_jit() {
+    assert_ryo_output(
+        "unchanged_sibling_arms.ryo",
+        UNCHANGED_SIBLING_ARMS,
+        UNCHANGED_SIBLING_OUTPUT,
+    );
+}
+
+#[test]
+fn unchanged_sibling_arms_preserve_original_cleanup_aot() {
+    assert_match_aot_output(
+        "unchanged_sibling_arms_aot.ryo",
+        UNCHANGED_SIBLING_ARMS,
+        UNCHANGED_SIBLING_OUTPUT,
+    );
+}
+
+const REPEATED_RESEATS: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const REPEATED_RESEATS_OUTPUT: &str = "7 first replacement payload that needs heap storage7 first replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage8 second replacement payload that needs heap storage";
+
+#[test]
+fn repeated_reseats_preserve_cleanup_jit() {
+    assert_ryo_output(
+        "repeated_reseats.ryo",
+        REPEATED_RESEATS,
+        REPEATED_RESEATS_OUTPUT,
+    );
+}
+
+#[test]
+fn repeated_reseats_preserve_cleanup_aot() {
+    assert_match_aot_output(
+        "repeated_reseats_aot.ryo",
+        REPEATED_RESEATS,
+        REPEATED_RESEATS_OUTPUT,
+    );
+}
+
+const UNCHANGED_VIEW_LAST_USE: &str = "fn take(move value: str):\n\tprint(value)\n\nfn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tview = owned[0:2]\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" replacement payload that needs heap storage\"\n\t\ttake(owned)\n\telif choice == 1:\n\t\tprint(owned)\n\t\tprint(view)\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const UNCHANGED_VIEW_OUTPUT: &str = "7 replacement payload that needs heap storage42 original payload that needs heap storage4242 original payload that needs heap storage";
+
+#[test]
+fn unchanged_anchor_preserves_later_view_use_jit() {
+    assert_ryo_output(
+        "unchanged_view_last_use.ryo",
+        UNCHANGED_VIEW_LAST_USE,
+        UNCHANGED_VIEW_OUTPUT,
+    );
+}
+
+#[test]
+fn unchanged_anchor_preserves_later_view_use_aot() {
+    assert_match_aot_output(
+        "unchanged_view_last_use_aot.ryo",
+        UNCHANGED_VIEW_LAST_USE,
+        UNCHANGED_VIEW_OUTPUT,
+    );
+}
+
+const RETURN_WITH_LIVE_REPLACEMENT: &str = "fn finish(choice: int):\n\tmut owned = int_to_str(42) + \" original payload that needs heap storage\"\n\tif choice == 0:\n\t\towned = int_to_str(7) + \" first replacement payload that needs heap storage\"\n\t\tprint(owned)\n\telse:\n\t\tprint(owned)\n\tif choice == 2:\n\t\towned = int_to_str(8) + \" second replacement payload that needs heap storage\"\n\t\tprint(owned)\n\t\treturn\n\telse:\n\t\tprint(owned)\n\nfn main():\n\tfinish(0)\n\tfinish(1)\n\tfinish(2)\n";
+
+const RETURN_WITH_LIVE_REPLACEMENT_OUTPUT: &str = "7 first replacement payload that needs heap storage7 first replacement payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage42 original payload that needs heap storage8 second replacement payload that needs heap storage";
+
+#[test]
+fn return_with_live_replacement_preserves_cleanup_jit() {
+    assert_ryo_output(
+        "return_with_live_replacement.ryo",
+        RETURN_WITH_LIVE_REPLACEMENT,
+        RETURN_WITH_LIVE_REPLACEMENT_OUTPUT,
+    );
+}
+
+#[test]
+fn return_with_live_replacement_preserves_cleanup_aot() {
+    assert_match_aot_output(
+        "return_with_live_replacement_aot.ryo",
+        RETURN_WITH_LIVE_REPLACEMENT,
+        RETURN_WITH_LIVE_REPLACEMENT_OUTPUT,
+    );
+}

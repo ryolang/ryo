@@ -872,7 +872,7 @@ fn loop_nesting_chains_depth_three() {
     let tir = tb.finish(&[fr]);
 
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
-    let nesting = collect_loop_nesting(&tir, &flow);
+    let nesting = collect_loop_nesting(&FlowRegions::new(&flow), &flow);
 
     // Depths: the loop instructions themselves sit at the ENCLOSING
     // depth; their subtrees (bounds, conditions, bodies) sit one
@@ -887,7 +887,14 @@ fn loop_nesting_chains_depth_three() {
 
     // Ancestors by parent hops, innermost first.
     let ancestors: Vec<_> = nesting.ancestors_innermost_first(print_call).collect();
-    assert_eq!(ancestors, vec![wl_inner, wl_outer, fr]);
+    assert_eq!(
+        ancestors,
+        vec![
+            ValueId::from_tir(wl_inner),
+            ValueId::from_tir(wl_outer),
+            ValueId::from_tir(fr)
+        ]
+    );
     assert!(nesting.ancestors_innermost_first(fr).next().is_none());
 
     // `ancestor_at_depth(r, d)` == position `d` of the old
@@ -951,7 +958,7 @@ fn loop_nesting_cond_match_arms_stay_at_loop_depth() {
     let tir = tb.finish(&[x_decl, wl]);
 
     let flow = ryo_core::flow::Flow::build(&tir, &pool);
-    let nesting = collect_loop_nesting(&tir, &flow);
+    let nesting = collect_loop_nesting(&FlowRegions::new(&flow), &flow);
 
     // The loop statement sits at the enclosing depth; its whole subtree
     // — cond match and both arm bodies included — sits one level deeper.
@@ -991,14 +998,14 @@ fn loop_carried_concat_break_gets_no_jump_free() {
     );
     let tir = &tirs[0];
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
-    let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
+    let jumps: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::Break | TirTag::Continue))
         .collect();
     assert!(!jumps.is_empty(), "expected a break in the loop");
-    let concats: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::StrConcat))
+    let concats: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::StrConcat))
         .collect();
     assert_eq!(concats.len(), 1, "expected one concat; got {concats:?}");
     let concat = concats[0];
@@ -1037,19 +1044,19 @@ fn loop_carried_concat_continue_gets_no_jump_free() {
     );
     let tir = &tirs[0];
     let sc = take_function_sidecar(&mut sidecar, tir.decl);
-    let jumps: Vec<TirRef> = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .filter(|&r| matches!(tir.inst(r).tag, TirTag::Break | TirTag::Continue))
+    let jumps: Vec<ValueId> = (1..tir.instructions.len() as u32)
+        .map(ValueId::from_raw)
+        .filter(|&r| matches!(tir.inst(r.source()).tag, TirTag::Break | TirTag::Continue))
         .collect();
     assert!(
         jumps
             .iter()
-            .any(|&r| matches!(tir.inst(r).tag, TirTag::Continue)),
+            .any(|&r| matches!(tir.inst(r.source()).tag, TirTag::Continue)),
         "expected a continue in the loop"
     );
     let concat = (1..tir.instructions.len() as u32)
-        .map(TirRef::from_raw)
-        .find(|&r| matches!(tir.inst(r).tag, TirTag::StrConcat))
+        .map(ValueId::from_raw)
+        .find(|&r| matches!(tir.inst(r.source()).tag, TirTag::StrConcat))
         .expect("expected a concat");
     assert!(
         sc.drops
@@ -1319,6 +1326,43 @@ fn match_continue_arms_free_loop_local_before_continue() {
 }
 
 #[test]
+fn loop_carried_match_result_return_skips_same_home_epilogue() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn choose(n: int) -> str:\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ti += 1\n\t\ts = match i:\n\t\t\t1: make(i)\n\t\t\t_: make(i + 1)\n\treturn s\n\nfn main():\n\tprint(choose(2))\n";
+    let (diags, mut sidecar, tirs, _flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "loop-carried match assignment and return must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let choose = tirs
+        .iter()
+        .position(|tir| pool.str(tir.name) == "choose")
+        .expect("choose body");
+    let tir = &tirs[choose];
+    let return_inst = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Return)
+        .expect("return s");
+    let cleanup = take_function_sidecar(&mut sidecar, tir.decl);
+    let epilogue: Vec<_> = cleanup
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.position
+                == ryo_core::flow::DropPosition::AfterStep {
+                    inst: ValueId::from_tir(return_inst),
+                }
+        })
+        .collect();
+    assert!(
+        epilogue.is_empty(),
+        "returning the loop-carried home transfers its current allocation; epilogue would free it: {epilogue:?}\n{cleanup:?}"
+    );
+}
+
+#[test]
 fn loop_body_return_converges_and_does_not_poison_post_loop_use() {
     // Regression (G3 convergence test): a loop whose body's live exits
     // are Return-only (`while flag: return s`). The body moves `s` on a
@@ -1569,7 +1613,8 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
         .expect("while loop");
     let flow = build_flow(tir, pool);
     let dead_stores = DeadStoreAnalysis::default();
-    let mut walk = Walk::new(tir, &flow, pool, &dead_stores, None);
+    let regions = FlowRegions::new(&flow);
+    let mut walk = Walk::new(&regions, &flow, pool, &dead_stores, None);
     for (index, inst) in tir.instructions.iter().enumerate().skip(1) {
         if inst.tag != TirTag::VarDecl {
             continue;
@@ -1580,12 +1625,15 @@ fn loop_carried_decl_rank_distinguishes_binding_identity() {
         walk.decl_rank.entry(view.id).or_insert(rank);
     }
     walk.loop_regions
-        .push((loop_inst, flow.forward_order().collect()));
+        .push((ValueId::from_tir(loop_inst), flow.forward_order().collect()));
 
-    let owners = collect_loop_carried_owners(tir, &flow, &walk);
-    assert!(owners.contains(&outer_value), "genuine carried owner");
+    let owners = collect_loop_carried_owners(&FlowRegions::new(&flow), &flow, &walk);
     assert!(
-        !owners.contains(&inner_value),
+        owners.contains(&ValueId::from_tir(outer_value)),
+        "genuine carried owner"
+    );
+    assert!(
+        !owners.contains(&ValueId::from_tir(inner_value)),
         "same-spelled inner declaration must not inherit the outer rank"
     );
 }
@@ -1656,4 +1704,243 @@ fn break_releases_reassigned_inner_shadow_without_touching_outer() {
         }),
         "the outer owner must not be released by the inner shadow's break: {drops:?}"
     );
+}
+
+#[test]
+fn following_match_assignments_cover_loop_break_storage() {
+    let direct = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let wrapped = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn identity(move value: str) -> str:\n\treturn value\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = identity(match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let concat = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\tmut i = 0\n\twhile i < n:\n\t\ts = make(1)\n\t\tbreak\n\ts = \"prefix \" + (match true:\n\t\ttrue: make(2)\n\t\tfalse: make(3)\n\t)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    for (label, src) in [("direct", direct), ("wrapped", wrapped), ("concat", concat)] {
+        let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.severity != ryo_core::diag::Severity::Error),
+            "{label}: no errors expected; got {diags:?}"
+        );
+        let pool = context.pool_mut();
+        let tir = tirs
+            .iter()
+            .find(|tir| pool.str(tir.name) == "run")
+            .expect("run body");
+        let make_name = pool.intern_str("make");
+        let pre_owner = (1..tir.instructions.len())
+            .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+            .find(|&r| {
+                tir.inst(r).tag == ryo_core::tir::TirTag::Call && tir.call_view(r).name == make_name
+            })
+            .expect("initial producer");
+        let break_inst = (1..tir.instructions.len())
+            .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+            .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Break)
+            .expect("loop break");
+        let sc = take_function_sidecar(&mut sidecar, tir.decl);
+        assert!(
+            !sc.drops.iter().any(|drop| {
+                drop.target == pre_owner
+                    && drop.position.anchor_inst() == Some(ValueId::from_tir(break_inst))
+            }),
+            "{label}: the post-loop assignment must own displaced storage: {:?}",
+            sc.drops
+        );
+    }
+}
+
+#[test]
+fn following_assignment_covers_pre_loop_assignment_producer() {
+    let src = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn run(n: int):\n\tmut s = make(0)\n\ts = make(1)\n\tmut i = 0\n\twhile i < n:\n\t\tbreak\n\ts = make(2)\n\tprint(s + \"\\n\")\n\nfn main():\n\trun(0)\n\trun(1)\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != ryo_core::diag::Severity::Error),
+        "no errors expected; got {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "run")
+        .expect("run body");
+    let pre_loop_assign = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Assign)
+        .expect("pre-loop assignment");
+    let pre_owner = tir.assign_view(pre_loop_assign).value;
+    let break_inst = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::Break)
+        .expect("loop break");
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    assert!(
+        !sc.drops.iter().any(|drop| {
+            drop.target == pre_owner
+                && drop.position.anchor_inst() == Some(ValueId::from_tir(break_inst))
+        }),
+        "the post-loop assignment must displace the pre-loop assignment producer: {:?}",
+        sc.drops
+    );
+}
+
+#[test]
+fn empty_arm_conditional_move_is_scheduled_once_after_loop_rewalks() {
+    let src = "fn take(move value: str):\n\tprint(value + \"\\n\")\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tvalue = int_to_str(i) + \" heap payload that needs cleanup\"\n\t\tif i == 2:\n\t\t\ttake(value)\n\tprint(\"done\\n\")\n";
+    let (diags, mut sidecar, tirs, mut context) = check_src_full(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    let pool = context.pool_mut();
+    let tir = tirs
+        .iter()
+        .find(|tir| pool.str(tir.name) == "main")
+        .expect("main body");
+    let value_name = pool.intern_str("value");
+    let value_init = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find_map(|r| {
+            if tir.inst(r).tag == ryo_core::tir::TirTag::VarDecl {
+                let decl = tir.var_decl_view(r);
+                (tir.binding_name(decl.id) == value_name).then_some(decl.initializer)
+            } else {
+                None
+            }
+        })
+        .expect("loop-local value initializer");
+    let if_inst = (1..tir.instructions.len())
+        .map(|i| ryo_core::tir::TirRef::from_raw(i as u32))
+        .find(|&r| tir.inst(r).tag == ryo_core::tir::TirTag::IfStmt)
+        .expect("else-less if");
+    let flow = build_flow(tir, pool);
+    let else_block = flow
+        .branch_arm_blocks(ValueId::from_tir(if_inst))
+        .else_block;
+    let sc = take_function_sidecar(&mut sidecar, tir.decl);
+    let drops: Vec<_> = sc
+        .drops
+        .iter()
+        .filter(|drop| {
+            drop.target == value_init
+                && matches!(
+                    drop.position,
+                    ryo_core::flow::DropPosition::PreTerminator { block } if block == else_block
+                )
+        })
+        .collect();
+    assert_eq!(
+        drops.len(),
+        1,
+        "the final check pass must publish exactly one false-arm cleanup: {drops:?}"
+    );
+}
+
+#[test]
+fn break_and_conditional_return_cover_every_path() {
+    let src = "fn run(stop: bool, early: bool):\n\tmut value = \"original heap payload that needs cleanup\" + \"!\"\n\twhile stop:\n\t\tvalue = \"replacement heap payload that needs cleanup\" + \"?\"\n\t\tbreak\n\tif early:\n\t\tprint(value)\n\t\treturn\n\nfn main():\n\trun(true, false)\n\trun(true, true)\n\trun(false, false)\n";
+    let (diags, sidecar, tirs, flows, context) = check_src_full_with_flows(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "break and return paths must be valid: {diags:?}"
+    );
+    let pool = context.pool();
+    let tir = &tirs[0];
+    let flow = &flows[0];
+    let cleanup = sidecar.function(tir.decl).expect("break cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "every break and return path needs exactly one release: {cleanup:?}"
+        );
+    }
+    let declaration = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::VarDecl)
+        .expect("value declaration");
+    let home = flow.local_of_decl(declaration).expect("value home");
+    let assignment = (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .find(|&r| tir.inst(r).tag == TirTag::Assign)
+        .expect("loop replacement");
+    let replacement = ValueId::from_tir(tir.assign_view(assignment).value);
+    let return_blocks: Vec<_> = flow
+        .forward_order()
+        .filter(|&block| matches!(flow.term(block), ryo_core::flow::Terminator::ReturnVoid))
+        .collect();
+    assert_eq!(
+        return_blocks.len(),
+        2,
+        "conditional and fallthrough returns"
+    );
+    let analysis = ryo_core::flow::SeatAnalysis::analyze(flow, cleanup).expect("seat analysis");
+    let plan = ryo_core::flow::cleanup::CleanupPlan::resolve(flow, cleanup, pool)
+        .expect("break and return cleanup plan");
+    for block in return_blocks {
+        let covered = plan.releases.iter().any(|release| {
+            release.point.block == block && {
+                let drop = &cleanup.drops[release.drop];
+                analysis
+                    .release_generations_at(release.point, home, drop)
+                    .is_ok_and(|generations| generations.contains(&replacement))
+            }
+        });
+        assert!(
+            covered,
+            "return block {block:?} must release the replacement generation: {:?}",
+            plan.releases
+        );
+    }
+}
+
+#[test]
+fn continue_releases_only_the_taken_arm_payload_tokens() {
+    let src = "enum Packet:\n\tText(str)\n\tEmpty\n\nfn main():\n\tmut i = 0\n\twhile i < 2:\n\t\ti += 1\n\t\tif i == 1:\n\t\t\tfirst = Packet.Text(int_to_str(i) + \" first heap payload that needs cleanup\")\n\t\t\tmatch first:\n\t\t\t\tText(first_payload):\n\t\t\t\t\tprint(\"first arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"first empty\")\n\t\telse:\n\t\t\tsecond = Packet.Text(int_to_str(i) + \" second heap payload that needs cleanup\")\n\t\t\tmatch second:\n\t\t\t\tText(second_payload):\n\t\t\t\t\tprint(\"second arm\")\n\t\t\t\tEmpty:\n\t\t\t\t\tprint(\"second empty\")\n\t\tcontinue\n\tprint(\"done\")\n";
+    let (diags, sidecar, tirs, mut context) = check_src_full(src);
+    assert!(
+        diags
+            .iter()
+            .all(|diag| diag.severity != ryo_core::diag::Severity::Error),
+        "separate by-move matches must be valid: {diags:?}"
+    );
+    let pool = context.pool_mut();
+    let tir = &tirs[0];
+    let cleanup = sidecar.function(tir.decl).expect("loop cleanup");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            cleanup.validation_outcome(),
+            ryo_core::ownership::ValidationOutcome::Complete,
+            "each continue path must release only its taken payload: {cleanup:?}"
+        );
+    }
+    let flow = build_flow(tir, pool);
+    let regions = FlowRegions::new(&flow);
+    for match_inst in (1..tir.instructions.len() as u32)
+        .map(TirRef::from_raw)
+        .filter(|&value| tir.inst(value).tag == TirTag::Match)
+    {
+        let tokens = tir.match_by_move_owner_refs(match_inst, pool);
+        assert_eq!(tokens.len(), 1, "one by-move payload per match");
+        for token in tokens {
+            let releases: Vec<_> = cleanup
+                .drops
+                .iter()
+                .filter(|drop| drop.target == token)
+                .collect();
+            assert_eq!(
+                releases.len(),
+                1,
+                "payload token must have exactly one release: {:?}",
+                cleanup.drops
+            );
+            let anchor = releases[0]
+                .position
+                .anchor_inst()
+                .expect("payload release anchor");
+            assert!(
+                regions
+                    .match_arm_values(match_inst.into(), 0)
+                    .contains(&anchor),
+                "release for {token:?} must stay in its own match arm: {releases:?}"
+            );
+        }
+    }
 }

@@ -1535,7 +1535,7 @@ fn fire_points_basic_positions_resolve_exactly() {
         FireVerdict::Resolved(pt(entry, 0))
     );
     assert_eq!(
-        fp.resolve(DropPosition::BeforeStep { inst: sum }),
+        fp.resolve(DropPosition::BeforeStep { inst: sum.into() }),
         FireVerdict::Resolved(pt(entry, 2))
     );
     assert_eq!(
@@ -1575,7 +1575,7 @@ fn fire_points_after_step_inside_expression_reanchors_to_statement_root() {
     );
     // resolve() exposes the same point as an exact verdict.
     assert_eq!(
-        fp.resolve(DropPosition::AfterStep { inst: one }),
+        fp.resolve(DropPosition::AfterStep { inst: one.into() }),
         FireVerdict::Resolved(pt(entry, 4))
     );
 }
@@ -1640,7 +1640,7 @@ fn fire_points_after_step_without_following_root_is_block_terminator() {
         AfterStepFire::BlockTerminator(pt(header, 1))
     );
     assert_eq!(
-        fp.resolve(DropPosition::AfterStep { inst: cond }),
+        fp.resolve(DropPosition::AfterStep { inst: cond.into() }),
         FireVerdict::Resolved(pt(header, 1))
     );
 }
@@ -1879,7 +1879,7 @@ fn fire_points_while_compound_condition_resolves_the_loop_exit() {
         AfterStepFire::Payload(FireVerdict::Resolved(exit_entry))
     );
     assert_eq!(
-        fp.resolve(DropPosition::AfterStep { inst: whl }),
+        fp.resolve(DropPosition::AfterStep { inst: whl.into() }),
         FireVerdict::Resolved(exit_entry)
     );
 
@@ -1895,7 +1895,7 @@ fn fire_points_while_compound_condition_resolves_the_loop_exit() {
         AfterStepFire::Payload(FireVerdict::NonExact(pt(flow.entry, 2)))
     );
     assert_eq!(
-        fp.resolve(DropPosition::AfterStep { inst: whl }),
+        fp.resolve(DropPosition::AfterStep { inst: whl.into() }),
         FireVerdict::NonExact(pt(flow.entry, 2))
     );
 }
@@ -1940,11 +1940,11 @@ fn fire_points_unresolved_never_guesses() {
     let fp = FirePoints::new(&flow);
     assert_eq!(fp.resolve_after_step(stray), AfterStepFire::Unresolved);
     assert_eq!(
-        fp.resolve(DropPosition::AfterStep { inst: stray }),
+        fp.resolve(DropPosition::AfterStep { inst: stray.into() }),
         FireVerdict::Unresolved
     );
     assert_eq!(
-        fp.resolve(DropPosition::BeforeStep { inst: stray }),
+        fp.resolve(DropPosition::BeforeStep { inst: stray.into() }),
         FireVerdict::Unresolved
     );
     assert_eq!(

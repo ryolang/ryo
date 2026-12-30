@@ -109,23 +109,15 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// `tir.params.len()`. Only fat (str/bytes) and view params ever
     /// land here.
     pub(super) param_values: Vec<Option<ValueRepr>>,
-    /// Dense flag per `sidecar.drops` index: true once that entry's
-    /// Free has been consumed — either emitted at its Flow fire
-    /// position or marked consumed by the lowering-time provably-inline
-    /// pre-filter (position-mechanical: elision is a lowering-time no-op-free decision,
-    /// not an ownership decision). Each drop lives in exactly one fire
-    /// bucket, so consumption is exactly once by construction; the flag
-    /// both guards the pre-filter against the fire paths and backs the
-    /// debug-only all-consumed assertion.
+    /// Dense flag per planned release: true once that choice has been
+    /// consumed at its Flow fire point or by the lowering-time
+    /// provably-inline pre-filter. Each choice lives in exactly one fire
+    /// bucket, so consumption is exactly once by construction.
     pub(super) freed_at: Vec<bool>,
-    /// Debug-only: per-drop flag marking drops consumed AT A FIRE
-    /// POINT (the fire-map buckets, including same-target duplicates
-    /// consumed there) — as opposed to the lowering-time pre-filter's
-    /// marks in `freed_at`. The split lets the place-resolution
-    /// assertion check every pre-elided drop against the elision
-    /// predicate (a pre-elided drop never resolved storage, so the
-    /// "has storage" leg must not excuse it) and every fired drop
-    /// against storage resolution.
+    /// Debug-only: per-choice flag marking planned releases consumed at
+    /// a fire point rather than by the lowering-time pre-filter. The
+    /// split lets the place-resolution assertion check elision and fired
+    /// storage independently.
     #[cfg(debug_assertions)]
     pub(super) fire_marked: Vec<bool>,
     /// Targets whose destruction has already been emitted in the
@@ -169,6 +161,9 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     pub(super) fire_after_stmt: Vec<Vec<usize>>,
     pub(super) fire_by_payload: Vec<Vec<usize>>,
     pub(super) fire_at_term: HashMap<ryo_core::flow::BlockId, Vec<usize>>,
+    /// `AfterEdge` drops, keyed by their exact predecessor/successor edge.
+    pub(super) fire_at_edge:
+        HashMap<(ryo_core::flow::BlockId, ryo_core::flow::BlockId), Vec<usize>>,
     /// `BlockStart` drops (position-mechanical unification): fired once per
     /// Flow block, when the driver switches into the mapped Cranelift
     /// block, BEFORE the block's steps. Two kinds share the bucket,
@@ -259,6 +254,7 @@ pub(crate) struct FunctionContext<'a, M: Module> {
     /// fires. Entries identify representation only; Flow establishes ownership.
     pub(super) fat_binding_storage: Vec<Option<FatLocals>>,
     pub(super) assignment_aliases: Vec<bool>,
+    /// Path-local release choices plus payload metadata indexed by logical drop.
     pub(super) cleanup_plan: ryo_core::flow::cleanup::CleanupPlan,
     pub(super) fat_locals_undo: Vec<(u32, Option<FatLocals>)>,
     /// Borrowed-param view bases (Slice/ToView) that were promoted

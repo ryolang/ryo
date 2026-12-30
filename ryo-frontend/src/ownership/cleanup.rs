@@ -1,42 +1,44 @@
 //! Cleanup scheduling and destruction anchors.
 
+use super::FlowRegions;
+use super::exit_frees::every_path_passes_through;
 use super::{
     DeadStoreAnalysis, Dominators, HazardKind, Owner, OwnerState, Ownership, PromoCandidate,
     UNTRACKED_PLACE, anchored_after, body_may_return, branch_may_not_return,
-    convert_honored_reseat_drops, declared_before_stmt, enclosing_if_main_cond,
-    if_may_fall_through, inout_escape_owner, last_use_anchor, outermost_branch_of,
-    outermost_loop_of, owner_sort_key, schedule_loop_exit_frees_in, schedule_return_epilogue_frees,
+    canonicalize_current_home_releases, convert_honored_reseat_drops, declaration_dominates_anchor,
+    declared_before_stmt, enclosing_if_main_cond, if_may_fall_through, inout_escape_owner,
+    last_use_anchor, outermost_branch_of, outermost_loop_of, owner_sort_key,
+    schedule_loop_exit_frees_in, schedule_return_epilogue_frees, schedule_unchanged_reseat_frees,
     suppress_redundant_exit_frees,
 };
 use ryo_core::diag::{Diag, DiagCode, DiagSink};
+use ryo_core::flow::ValueId;
 use ryo_core::flow::fire_points::FirePoints;
 use ryo_core::flow::{BlockId, DropOp, DropPosition, Flow, Terminator};
 use ryo_core::ownership::{FunctionSidecar, PromoFree};
-use ryo_core::tir::{ExtraList, Tir, TirRef, TirTag};
+use ryo_core::tir::{TirData, TirTag};
 use ryo_core::types::{InternPool, StringId, TypeKind};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct CleanupContext<'a> {
-    pub(super) tir: &'a Tir,
+    pub(super) regions: &'a FlowRegions<'a>,
     pub(super) flow: &'a Flow,
     pub(super) pool: &'a InternPool,
     pub(super) fire_points: FirePoints<'a>,
     pub(super) dominators: OnceCell<Dominators>,
-    pub(super) body_stmts: ExtraList<'a, TirRef>,
     pub(super) order: &'a [u32],
-    pub(super) projections_of: &'a HashMap<Owner, Vec<TirRef>>,
-    pub(super) last_use: &'a HashMap<TirRef, TirRef>,
-    pub(super) last_read_by_name: &'a HashMap<StringId, TirRef>,
-    pub(super) loop_carried_owners: &'a HashSet<TirRef>,
+    pub(super) projections_of: &'a HashMap<Owner, Vec<ValueId>>,
+    pub(super) last_use: &'a HashMap<ValueId, ValueId>,
+    pub(super) last_read_by_name: &'a HashMap<StringId, ValueId>,
+    pub(super) loop_carried_owners: &'a HashSet<ValueId>,
     pub(super) reassign_targets: &'a HashSet<Owner>,
     pub(super) live_binding_owners: &'a HashSet<Owner>,
     pub(super) inout_escape_owners: &'a HashSet<Owner>,
-    #[cfg(debug_assertions)]
-    pub(super) reassign_orders: &'a HashMap<TirRef, Vec<TirRef>>,
-    pub(super) displacement_orders: &'a HashMap<TirRef, Vec<TirRef>>,
-    pub(super) decl_of_init: &'a HashMap<TirRef, TirRef>,
-    pub(super) assign_value_of: &'a HashMap<TirRef, TirRef>,
+    pub(super) reassign_orders: &'a HashMap<ValueId, Vec<ValueId>>,
+    pub(super) displacement_orders: &'a HashMap<ValueId, Vec<ValueId>>,
+    pub(super) decl_of_init: &'a HashMap<ValueId, ValueId>,
+    pub(super) assign_value_of: &'a HashMap<ValueId, ValueId>,
     pub(super) dead_stores: &'a DeadStoreAnalysis,
 }
 
@@ -45,7 +47,7 @@ fn instruction_last_use_drop(
     own: &Ownership,
     sidecar: &FunctionSidecar,
     owner: Owner,
-    r: TirRef,
+    r: ValueId,
 ) -> Option<DropOp> {
     let stale_reassign_target =
         ctx.reassign_targets.contains(&owner) && !ctx.live_binding_owners.contains(&owner);
@@ -56,15 +58,26 @@ fn instruction_last_use_drop(
     // Arm prologues deep-copy shared catch payloads after the scrutinee
     // step, so the original error cannot be released at that earlier read.
     let after = ctx
-        .tir
-        .direct_catch_matches
-        .iter()
-        .copied()
+        .regions
+        .direct_catch_matches()
         .find(|&match_inst| {
-            let scrutinee = ctx.tir.match_view(match_inst).scrutinee;
+            let scrutinee = ctx.regions.match_view(match_inst).scrutinee;
             scrutinee == after && own.underlying_owner(scrutinee) == owner
         })
         .unwrap_or(after);
+    if own.saved_read_moved_on_merged_paths(ctx.flow, after) {
+        return None;
+    }
+    let after = if own.generations_at_read(after).is_some() {
+        ctx.flow
+            .uses_of(after)
+            .iter()
+            .max_by_key(|usage| ctx.flow.order_of(usage.user).unwrap_or(0))
+            .map(|usage| usage.user)
+            .unwrap_or(after)
+    } else {
+        after
+    };
     // P5 (final spec §3.2): defer the destruction to
     // the last use of any projection of this owner.
     let after = defer_anchor(
@@ -82,7 +95,7 @@ fn instruction_last_use_drop(
     // value is dead on ALL paths, EXCEPT a loop-carried
     // owner whose binding is read again after the loop.
     let anchor = last_use_anchor(
-        ctx.tir,
+        ctx.regions,
         ctx.flow,
         ctx.pool,
         r,
@@ -96,7 +109,10 @@ fn instruction_last_use_drop(
         own.owner_hazards.iter().any(|&(o, site, kind)| {
             o == owner
                 && matches!(kind, HazardKind::Move)
-                && matches!(ctx.tir.inst(site).tag, TirTag::Return | TirTag::ReturnVoid)
+                && matches!(
+                    ctx.regions.inst(site).tag,
+                    TirTag::Return | TirTag::ReturnVoid
+                )
         }),
     )?;
     if covered_by_later_reassign(ctx, owner, r, anchor) {
@@ -106,15 +122,15 @@ fn instruction_last_use_drop(
         position: DropPosition::AfterStep { inst: anchor },
         target: r,
         binding: None,
-        span: ctx.tir.span(r),
+        span: ctx.regions.span(r),
     })
 }
 
 fn covered_by_later_reassign(
     ctx: &CleanupContext<'_>,
     owner: Owner,
-    r: TirRef,
-    anchor: TirRef,
+    r: ValueId,
+    anchor: ValueId,
 ) -> bool {
     // Anchor-order suppression: the owner is its
     // binding's current owner (the stale-target check
@@ -122,14 +138,13 @@ fn covered_by_later_reassign(
     // reseat leaves the PRE-reassign owner seated), but
     // the binding is reassigned AFTER this anchor. The
     // reassign-Free then releases this exact buffer at
-    // the first store that displaces it, and codegen's
-    // binding-path redirect frees the slot's CURRENT
-    // content wherever a later Free targets this owner —
+    // the first store that displaces it, and a later
+    // current-home release frees the slot's content —
     // so scheduling a last-use Free here double-frees.
     // Whatever the binding holds after its last
     // reassign is released by that value's own final
     // Free (last-use / dead-store / loop-exit), which
-    // redirects to the same home slot. The reassign set
+    // uses the same home slot. The reassign set
     // is the owner's OWN binding (its declaring
     // VarDecl): a same-named shadow's reassigns target
     // a different binding and home slot, so they must
@@ -148,7 +163,7 @@ fn covered_by_later_reassign(
         && let Some(&binding) = ctx.decl_of_init.get(&r).or(ctx.assign_value_of.get(&r))
         && ctx.displacement_orders.get(&binding).is_some_and(|v| {
             v.iter()
-                .any(|&rr| anchored_after(ctx.tir, ctx.order, rr, anchor))
+                .any(|&rr| anchored_after(ctx.regions, ctx.order, rr, anchor))
         })
     {
         return true;
@@ -165,7 +180,7 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
         return None;
     };
     let idx = *index as usize;
-    if ctx.tir.params[idx].mode == ryo_core::tir::ParamMode::Inout {
+    if ctx.regions.params()[idx].mode == ryo_core::tir::ParamMode::Inout {
         return None;
     }
     // Anchor the Free after the param's last read — the
@@ -174,7 +189,7 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
     // A never-read param keeps the old anchor (after the
     // last body statement): it must still be freed exactly
     // once.
-    let after = match ctx.last_use.get(&TirRef::param(idx)) {
+    let after = match ctx.last_use.get(&ValueId::param(idx)) {
         Some(&after) => {
             // P5 (final spec §3.2): defer the destruction to
             // the last use of any projection of this param
@@ -196,15 +211,15 @@ fn param_last_use_drop(ctx: &CleanupContext<'_>, own: &Ownership, owner: Owner) 
             // by the return epilogue. The declared-before
             // check locals need is trivially true here:
             // params precede the body.
-            Some(outermost_branch_of(ctx.tir, after).unwrap_or(after))
+            Some(outermost_branch_of(ctx.regions, after).unwrap_or(after))
         }
-        None => ctx.body_stmts.iter().next_back(),
+        None => ctx.regions.last_body_value(),
     }?;
     Some(DropOp {
         position: DropPosition::AfterStep { inst: after },
-        target: TirRef::param(idx),
+        target: ValueId::param(idx),
         binding: None,
-        span: ctx.tir.params[idx].span,
+        span: ctx.regions.params()[idx].span,
     })
 }
 
@@ -222,11 +237,44 @@ pub(crate) fn schedule_last_use_frees(
         if !matches!(state, OwnerState::Valid) {
             continue;
         }
-        let drop = match owner.inst_tirref(ctx.flow) {
+        let drop = match owner.inst_value(ctx.flow) {
             Some(r) => instruction_last_use_drop(ctx, own, sidecar, *owner, r),
             None => param_last_use_drop(ctx, own, *owner),
         };
-        if let Some(drop) = drop {
+        if let Some(mut drop) = drop {
+            if own.current_owner.get(&owner.0) == Some(owner)
+                && own
+                    .current_generations
+                    .get(&owner.0)
+                    .is_some_and(|generations| generations.len() > 1)
+            {
+                drop.binding = Some(owner.0);
+            }
+            sidecar.drops.push(drop);
+        }
+    }
+    // Joined alternatives share the owner pass's single current-home release.
+    let mut current_home_writes: Vec<_> = own
+        .current_generations
+        .iter()
+        .filter_map(|(home, writes)| {
+            if writes.len() == 1 {
+                writes.first().map(|write| (*home, *write))
+            } else {
+                None
+            }
+        })
+        .filter(|(home, write)| {
+            let owner = Owner(*home);
+            own.replaced_read_homes.contains(home)
+                && own.current_owner.get(home) == Some(&owner)
+                && matches!(own.states.get(&owner), Some(OwnerState::Valid))
+                && *write != owner.value(ctx.flow)
+        })
+        .collect();
+    current_home_writes.sort_by_key(|(home, write)| (home.0, write.raw()));
+    for (home, write) in current_home_writes {
+        if let Some(drop) = instruction_last_use_drop(ctx, own, sidecar, Owner(home), write) {
             sidecar.drops.push(drop);
         }
     }
@@ -238,7 +286,7 @@ pub(crate) fn schedule_anonymous_temp_frees(
     sidecar: &mut FunctionSidecar,
 ) {
     // Anonymous-temporary frees: temp_owners still Valid at function
-    // exit need their own Free anchored after their single consumer —
+    // exit need their own Free anchored after their latest consumer —
     // UNLESS the temp was ever a named binding's initializer/value, in
     // which case its Free is owned by the last-use / dead-store /
     // free_on_reassign / loop-exit pass and must be skipped here to
@@ -253,14 +301,13 @@ pub(crate) fn schedule_anonymous_temp_frees(
     // by the loop-exit pass, so the dynamic classifier would schedule
     // a spurious second Free). The static set is provably equivalent
     // to the old sticky set across all cases.
-    let named_inits: HashSet<TirRef> = collect_named_inits(ctx.tir, ctx.flow);
-    let mut consumer_of: HashMap<TirRef, TirRef> = HashMap::new();
-    find_consumers(ctx.flow, ctx.tir.instructions.len(), &mut consumer_of);
+    let named_inits: HashSet<ValueId> = collect_named_inits(ctx.regions, ctx.flow);
+    let consumer_of = find_consumers(ctx.flow);
     let mut sorted_temps: Vec<Owner> = own.temp_owners.iter().copied().collect();
     sorted_temps.sort_by_key(owner_sort_key);
     for temp in sorted_temps {
         // Temps always name an instruction, never a param.
-        let Some(t) = temp.inst_tirref(ctx.flow) else {
+        let Some(t) = temp.inst_value(ctx.flow) else {
             continue;
         };
         if named_inits.contains(&t) {
@@ -272,7 +319,20 @@ pub(crate) fn schedule_anonymous_temp_frees(
             // Already moved (flowed into a `move` arg, return, etc.).
             continue;
         }
-        if let Some(&consumer) = consumer_of.get(&t) {
+        let consumer = consumer_of
+            .get(&t)
+            .and_then(|consumers| {
+                consumers
+                    .iter()
+                    .copied()
+                    .max_by_key(|consumer| ctx.order.get(consumer.index()).copied().unwrap_or(0))
+            })
+            .or_else(|| {
+                ctx.flow
+                    .statement_root(t)
+                    .filter(|&root| root != t || matches!(ctx.regions.inst(t).tag, TirTag::Call))
+            });
+        if let Some(consumer) = consumer {
             // P5 (final spec §3.2): a sliced temp stays alive until
             // the projection's last use (e.g. `v = (a + b)[0:1]` keeps
             // the concat buffer alive through reads of `v`).
@@ -294,46 +354,51 @@ pub(crate) fn schedule_anonymous_temp_frees(
             // (every arm returns or jumps out) — the anchor would never
             // fire there; the return-epilogue / loop-exit passes own
             // those paths.
-            let anchor = match enclosing_if_main_cond(ctx.tir, t) {
-                Some(if_stmt) if if_may_fall_through(ctx.tir, if_stmt) => if_stmt,
+            let anchor = match enclosing_if_main_cond(ctx.regions, t) {
+                Some(if_stmt) if if_may_fall_through(ctx.regions, if_stmt) => if_stmt,
                 _ => anchor,
             };
-            // A P5-deferred anchor can land inside an if arm (a view of
-            // the temp used only there). When the producer dominates the
-            // if and the if falls through, re-anchor at the if: the
-            // merge fires the Free on every path, where the producer's
-            // slot is initialized. An arm anchor leaks on the not-taken
-            // paths (path coverage proves it). A producer created
-            // inside the conditional keeps the arm anchor: its slot is
-            // uninitialized on the other paths, so a merge-anchored
-            // Free would release garbage.
-            let anchor = match outermost_branch_of(ctx.tir, anchor) {
-                Some(branch_stmt)
-                    if ctx.tir.inst(branch_stmt).tag == TirTag::IfStmt
-                        && if_may_fall_through(ctx.tir, branch_stmt)
-                        && !ctx.tir.contains_reachable(branch_stmt, t)
-                        && ctx.order.get(t.index()).copied().unwrap_or(0)
-                            < ctx.order.get(branch_stmt.index()).copied().unwrap_or(0) =>
-                {
-                    branch_stmt
-                }
-                _ => anchor,
-            };
+            // A P5-deferred anchor can land inside a conditional arm (a
+            // view of the temp used only there). When the producer
+            // dominates the conditional, re-anchor at its completion:
+            // fallthrough paths release at the join and diverging paths
+            // use return-epilogue cleanup. An arm anchor would leak on
+            // the other paths (path coverage proves it). A producer
+            // created inside the conditional keeps the arm anchor: its
+            // slot is uninitialized on the other paths, so a
+            // completion-anchored Free would release garbage.
+            let anchor = ctx
+                .regions
+                .ancestors(anchor)
+                .into_iter()
+                .find(|&branch_stmt| {
+                    matches!(
+                        ctx.regions.inst(branch_stmt).tag,
+                        TirTag::IfStmt | TirTag::Match
+                    ) && declaration_dominates_anchor(
+                        ctx.flow,
+                        &ctx.fire_points,
+                        &ctx.dominators,
+                        t,
+                        branch_stmt,
+                    )
+                })
+                .unwrap_or(anchor);
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: anchor },
                 target: t,
                 binding: None,
-                span: ctx.tir.span(t),
+                span: ctx.regions.span(t),
             });
         }
-        // No consumer = unreachable from any body statement; can't
-        // happen in well-formed TIR. Don't emit (no consumer means
-        // codegen's inst_values won't have ptr/cap either).
+        // No consumer or enclosing statement = unreachable from any
+        // body statement. Don't emit (codegen's inst_values won't have
+        // ptr/cap either).
     }
 }
 
-fn promotion_anchor(ctx: &CleanupContext<'_>, own: &Ownership, cand: PromoCandidate) -> TirRef {
-    let rank = |r: TirRef| ctx.order.get(r.index()).copied().unwrap_or(0);
+fn promotion_anchor(ctx: &CleanupContext<'_>, own: &Ownership, cand: PromoCandidate) -> ValueId {
+    let rank = |r: ValueId| ctx.order.get(r.index()).copied().unwrap_or(0);
     let bound = own.root_owner.contains_key(&Owner(
         own.inst_place[cand.view_inst.index()].expect("view owner place"),
     ));
@@ -365,9 +430,9 @@ fn promotion_anchor(ctx: &CleanupContext<'_>, own: &Ownership, cand: PromoCandid
         // branch, else the slot may be uninitialized on the
         // skipped path (mirrors the declared-before check of
         // the Owner::Param free path).
-        match outermost_branch_of(ctx.tir, lu) {
+        match outermost_branch_of(ctx.regions, lu) {
             Some(branch_stmt)
-                if branch_may_not_return(ctx.tir, branch_stmt)
+                if branch_may_not_return(ctx.regions, branch_stmt)
                     && rank(cand.view_inst) < rank(branch_stmt) =>
             {
                 branch_stmt
@@ -386,9 +451,9 @@ fn promotion_anchor(ctx: &CleanupContext<'_>, own: &Ownership, cand: PromoCandid
 fn schedule_promotion_exit_frees(
     ctx: &CleanupContext<'_>,
     sidecar: &mut FunctionSidecar,
-    exit_stmt: TirRef,
-    promo_anchors: &[(TirRef, TirRef)],
-    emitted: &mut HashSet<(TirRef, TirRef)>,
+    exit_stmt: ValueId,
+    promo_anchors: &[(ValueId, ValueId)],
+    emitted: &mut HashSet<(ValueId, ValueId)>,
 ) {
     // Each candidate's normal free has one anchor, so returns and the
     // synthesized fallthrough return need backstop frees on paths that
@@ -405,7 +470,7 @@ fn schedule_promotion_exit_frees(
         sidecar.promotion_frees.push(PromoFree {
             position: DropPosition::AfterStep { inst: exit_stmt },
             base,
-            span: ctx.tir.span(exit_stmt),
+            span: ctx.regions.span(exit_stmt),
         });
     }
 }
@@ -418,13 +483,13 @@ pub(crate) fn schedule_promotion_frees(
 ) {
     let candidates = std::mem::take(&mut own.promo_candidates);
     // (base, normal anchor) pairs, kept for the exit epilogues below.
-    let mut promo_anchors: Vec<(TirRef, TirRef)> = Vec::with_capacity(candidates.len());
+    let mut promo_anchors: Vec<(ValueId, ValueId)> = Vec::with_capacity(candidates.len());
     for cand in candidates {
         let after = promotion_anchor(ctx, own, cand);
         sidecar.promotion_frees.push(PromoFree {
             position: DropPosition::AfterStep { inst: after },
             base: cand.base,
-            span: ctx.tir.span(cand.view_inst),
+            span: ctx.regions.span(cand.view_inst),
         });
         // Pair the allocation identity with the base's releases.
         sidecar.promo_allocs.push(PromoFree {
@@ -432,14 +497,14 @@ pub(crate) fn schedule_promotion_frees(
                 inst: cand.view_inst,
             },
             base: cand.base,
-            span: ctx.tir.span(cand.view_inst),
+            span: ctx.regions.span(cand.view_inst),
         });
         promo_anchors.push((cand.base, after));
     }
 
-    let mut return_stmts: Vec<TirRef> = Vec::new();
+    let mut return_stmts: Vec<ValueId> = Vec::new();
     collect_return_stmts(ctx.flow, block_order, &mut return_stmts);
-    let mut promo_epilogue_emitted: HashSet<(TirRef, TirRef)> = HashSet::new();
+    let mut promo_epilogue_emitted: HashSet<(ValueId, ValueId)> = HashSet::new();
     for return_stmt in return_stmts {
         schedule_promotion_exit_frees(
             ctx,
@@ -450,10 +515,10 @@ pub(crate) fn schedule_promotion_frees(
         );
     }
 
-    if let Some(last) = ctx.body_stmts.iter().next_back() {
-        let may_fall_through = match ctx.tir.inst(last).tag {
+    if let Some(last) = ctx.regions.last_body_value() {
+        let may_fall_through = match ctx.regions.inst(last).tag {
             TirTag::Return | TirTag::ReturnVoid => false,
-            TirTag::IfStmt => if_may_fall_through(ctx.tir, last),
+            TirTag::IfStmt => if_may_fall_through(ctx.regions, last),
             _ => true,
         };
         if may_fall_through {
@@ -479,7 +544,7 @@ pub(crate) fn drain_dead_stores(
     // when the whole unit is error-free, so an error from any function
     // — analyzed before or after this one — silences them all.
 
-    // Release owned values left at exit. A read on a later iteration
+    // Release owned regions left at exit. A read on a later iteration
     // suppresses W0001 and leaves exit cleanup in place. Skip owners
     // already covered by `free_on_reassign`.
     let mut sorted_dead: Vec<(Owner, super::DeadStoreEntry)> = ctx
@@ -502,7 +567,7 @@ pub(crate) fn drain_dead_stores(
         if matches!(
             ctx.flow.place(*home),
             ryo_core::flow::Place::Param { index, .. }
-                if ctx.tir.params[*index as usize].mode == ryo_core::tir::ParamMode::Inout
+                if ctx.regions.params()[*index as usize].mode == ryo_core::tir::ParamMode::Inout
         ) {
             continue;
         }
@@ -530,9 +595,31 @@ pub(crate) fn drain_dead_stores(
         {
             continue;
         }
-        if ctx.reassign_targets.contains(owner) {
+        let saved_initializer =
+            if !decl_inst.is_param() && ctx.regions.inst(*decl_inst).tag == TirTag::VarDecl {
+                let initializer = ctx.regions.var_decl_view(*decl_inst).initializer;
+                (!initializer.is_param()
+                    && *home != owner.0
+                    && own.generations_at_read(initializer).is_some())
+                .then_some(initializer)
+            } else {
+                None
+            };
+        if ctx.reassign_targets.contains(owner) && saved_initializer.is_none() {
             // The reassignment Free already covers this owner;
             // emitting another dead-store Free would double-free.
+            continue;
+        }
+        if own.owner_hazards.iter().any(|(candidate, site, kind)| {
+            *candidate == *owner
+                && *kind == HazardKind::Move
+                && ctx
+                    .flow
+                    .step_block_of(*site)
+                    .or_else(|| ctx.flow.term_block_of(*site))
+                    .is_some_and(|block| !ctx.flow.blocks[block.0 as usize].unreachable)
+                && ctx.order[site.index()] > ctx.order[decl_inst.index()]
+        }) {
             continue;
         }
         // A dead reassign INSIDE A LOOP for a binding declared
@@ -545,36 +632,31 @@ pub(crate) fn drain_dead_stores(
         // A non-revisit store needs an in-loop Free when the body may
         // return. A revisit store instead uses the return epilogue so a
         // later iteration can still read it before the loop-exit Free.
-        let (anchor, also_in_body) =
-            match outermost_loop_of(ctx.tir, *decl_inst) {
-                Some(loop_stmt)
-                    if ctx.flow.place(*home).binding_id().is_some_and(|binding| {
-                        declared_before_stmt(ctx.tir, binding, loop_stmt)
-                    }) =>
-                {
-                    let body = ctx
-                        .tir
-                        .loop_body_view(loop_stmt)
-                        .expect("outermost_loop_of returns loops");
-                    let may_return = body_may_return(ctx.tir, &body);
-                    (
-                        loop_stmt,
-                        may_return && !ctx.dead_stores.reads_on_revisit(owner),
-                    )
-                }
-                _ => (*decl_inst, false),
-            };
+        let (anchor, also_in_body) = match outermost_loop_of(ctx.regions, *decl_inst) {
+            Some(loop_stmt)
+                if ctx.flow.place(*home).binding_id().is_some_and(|binding| {
+                    declared_before_stmt(ctx.regions, binding, loop_stmt)
+                }) =>
+            {
+                let may_return = body_may_return(ctx.regions, loop_stmt);
+                (
+                    loop_stmt,
+                    may_return && !ctx.dead_stores.reads_on_revisit(owner),
+                )
+            }
+            _ => (*decl_inst, false),
+        };
         sidecar.drops.push(DropOp {
             position: DropPosition::AfterStep { inst: anchor },
-            target: owner.tirref(ctx.flow),
-            binding: None,
+            target: saved_initializer.unwrap_or_else(|| owner.value(ctx.flow)),
+            binding: saved_initializer.is_some().then_some(*home),
             span: *span,
         });
         if also_in_body {
             sidecar.drops.push(DropOp {
                 position: DropPosition::AfterStep { inst: *decl_inst },
-                target: owner.tirref(ctx.flow),
-                binding: None,
+                target: saved_initializer.unwrap_or_else(|| owner.value(ctx.flow)),
+                binding: saved_initializer.is_some().then_some(*home),
                 span: *span,
             });
         }
@@ -584,12 +666,12 @@ pub(crate) fn drain_dead_stores(
     // already scheduled their arm-gated Frees; only W0001 belongs here.
     for (name, span, _, home) in ctx.dead_stores.arm_dead_stores() {
         let hidden_union_binding = ctx.flow.token_places_iter().any(|(owner, places)| {
-            if !places.contains(&home) || ctx.tir.inst(owner).tag != TirTag::Match {
+            if !places.contains(&home) || ctx.regions.inst(owner).tag != TirTag::Match {
                 return false;
             }
-            let scrutinee = ctx.tir.match_view(owner).scrutinee;
+            let scrutinee = ctx.regions.match_view(owner).scrutinee;
             matches!(
-                ctx.pool.kind(ctx.tir.inst(scrutinee).ty),
+                ctx.pool.kind(ctx.regions.inst(scrutinee).ty),
                 TypeKind::ErrorUnion | TypeKind::InferredErrorUnion
             )
         });
@@ -605,16 +687,152 @@ pub(crate) fn drain_dead_stores(
     }
 }
 
+/// Resolve RHS move hazards into join obligations. `SeatAnalysis` splits each
+/// block-start obligation into retained-edge releases and transferred-edge no-ops.
+fn schedule_short_circuit_frees(
+    ctx: &CleanupContext<'_>,
+    own: &Ownership,
+    sidecar: &mut FunctionSidecar,
+) {
+    let short_circuits: Vec<_> = ctx
+        .flow
+        .forward_order()
+        .flat_map(|block| ctx.flow.block_steps(block).iter())
+        .filter_map(|step| {
+            let inst = ctx.regions.inst(step.inst);
+            if !matches!(inst.tag, TirTag::BoolAnd | TirTag::BoolOr) {
+                return None;
+            }
+            let TirData::BinOp { rhs, .. } = inst.data else {
+                return None;
+            };
+            ctx.flow
+                .step_block_of(step.inst)
+                .map(|join| (step.inst, rhs, join))
+        })
+        .collect();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for &(owner, site, kind) in &own.owner_hazards {
+        if kind != HazardKind::Move
+            || !matches!(own.states.get(&owner), Some(OwnerState::Moved { .. }))
+        {
+            continue;
+        }
+        if ctx
+            .flow
+            .step_block_of(site)
+            .or_else(|| ctx.flow.term_block_of(site))
+            .is_none_or(|block| ctx.flow.blocks[block.0 as usize].unreachable)
+        {
+            continue;
+        }
+        let value = owner.value(ctx.flow);
+        let home = match ctx.flow.place(owner.0) {
+            ryo_core::flow::Place::Local { .. } | ryo_core::flow::Place::Param { .. } => {
+                Some(owner.0)
+            }
+            _ => {
+                let binding = ctx
+                    .flow
+                    .local_of_decl(value)
+                    .map(|_| value)
+                    .or_else(|| ctx.decl_of_init.get(&value).copied())
+                    .or_else(|| ctx.assign_value_of.get(&value).copied());
+                binding.and_then(|binding| {
+                    ctx.flow.local_of_decl(binding).or_else(|| {
+                        binding
+                            .as_param_index()
+                            .map(|index| own.param_places[index as usize])
+                    })
+                })
+            }
+        };
+        let Some(home) = home else { continue };
+        for &(bool_inst, rhs, join) in &short_circuits {
+            if site != rhs && !ctx.regions.contains(rhs, site) {
+                continue;
+            }
+            let transferred_later =
+                own.owner_hazards
+                    .iter()
+                    .any(|&(other, other_site, other_kind)| {
+                        other == owner
+                            && other_kind == HazardKind::Move
+                            && other_site != site
+                            && ctx.order[other_site.index()] > ctx.order[bool_inst.index()]
+                            && ctx
+                                .flow
+                                .step_block_of(other_site)
+                                .or_else(|| ctx.flow.term_block_of(other_site))
+                                .is_some_and(|block| {
+                                    every_path_passes_through(ctx.flow, join, block)
+                                })
+                    });
+            if transferred_later || !seen.insert((owner, join)) {
+                continue;
+            }
+            candidates.push(DropOp {
+                position: DropPosition::BlockStart { block: join },
+                target: value,
+                binding: Some(home),
+                span: owner.span(ctx.flow, ctx.regions),
+            });
+        }
+    }
+    for candidate in &candidates {
+        let DropPosition::BlockStart { block: join } = candidate.position else {
+            unreachable!("short-circuit candidates start at the join")
+        };
+        sidecar.drops.retain(|drop| {
+            if drop.target != candidate.target {
+                return true;
+            }
+            match drop.position {
+                DropPosition::BlockStart { block } if block == join => false,
+                DropPosition::AfterEdge { to, .. } if to == join => false,
+                DropPosition::AfterStep { inst }
+                    if ctx
+                        .flow
+                        .step_block_of(inst)
+                        .or_else(|| ctx.flow.term_block_of(inst))
+                        == Some(join) =>
+                {
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+    sidecar.drops.extend(candidates);
+}
+
 pub(crate) fn finalize_cleanup(
     ctx: &CleanupContext<'_>,
     own: &Ownership,
     sidecar: &mut FunctionSidecar,
     optional_optimizations: bool,
     _sink: &mut DiagSink,
-) {
+) -> Result<(), String> {
+    sidecar.transfers = own
+        .owner_hazards
+        .iter()
+        .filter_map(|&(owner, site, kind)| {
+            (kind == HazardKind::Move).then_some(ryo_core::ownership::StorageTransfer {
+                source: owner.0,
+                target: owner.value(ctx.flow),
+                site,
+            })
+        })
+        .collect();
+    sidecar
+        .transfers
+        .sort_by_key(|transfer| (transfer.site.raw(), transfer.source.0));
+    sidecar.transfers.dedup();
+
     // Release the original owner on arm exits that still hold it.
     convert_honored_reseat_drops(
-        ctx.tir,
+        ctx.regions,
         own,
         ctx.dead_stores,
         ctx.flow,
@@ -623,11 +841,12 @@ pub(crate) fn finalize_cleanup(
         ctx.assign_value_of,
     );
 
-    // Drop redundant branch-exit Frees of branch-reseated values before
+    // Drop redundant branch-exit Frees of branch-reseated regions before
     // the loop-exit / return-epilogue passes dedup against the schedule.
     suppress_redundant_exit_frees(
-        ctx.tir,
+        ctx.regions,
         ctx.flow,
+        own,
         sidecar,
         ctx.order,
         ctx.decl_of_init,
@@ -639,48 +858,52 @@ pub(crate) fn finalize_cleanup(
     // `drops` schedule and only add jump-anchored Frees for inside-loop
     // owners that no earlier pass already covered.
     schedule_loop_exit_frees_in(
-        ctx.tir,
+        ctx.regions,
         ctx.flow,
         ctx.pool,
         own,
         sidecar,
-        &ctx.body_stmts,
-        None,
         &ctx.dominators,
     );
 
     schedule_return_epilogue_frees(
-        ctx.tir,
+        ctx.regions,
         ctx.flow,
         own,
         ctx.dead_stores,
         sidecar,
-        &ctx.body_stmts,
         ctx.order,
         ctx.decl_of_init,
         ctx.assign_value_of,
         ctx.displacement_orders,
     );
-
+    schedule_short_circuit_frees(ctx, own, sidecar);
+    canonicalize_current_home_releases(
+        ctx.regions,
+        ctx.flow,
+        own,
+        ctx.order,
+        sidecar,
+        ctx.decl_of_init,
+        ctx.assign_value_of,
+        ctx.reassign_orders,
+    );
     if !optional_optimizations {
         sidecar.consumed_concat_lhs.fill(None);
     }
-    sidecar.transfers = own
-        .owner_hazards
-        .iter()
-        .filter_map(|&(owner, site, kind)| {
-            (kind == HazardKind::Move).then_some(ryo_core::ownership::StorageTransfer {
-                source: owner.0,
-                target: owner.tirref(ctx.flow),
-                site,
-            })
-        })
-        .collect();
-    sidecar
-        .transfers
-        .sort_by_key(|transfer| (transfer.site.raw(), transfer.source.0));
-    sidecar.transfers.dedup();
+    schedule_unchanged_reseat_frees(
+        ctx.regions,
+        ctx.flow,
+        own,
+        ctx.projections_of,
+        ctx.last_use,
+        ctx.order,
+        sidecar,
+        ctx.decl_of_init,
+        ctx.assign_value_of,
+    )?;
 
+    sidecar.seal();
     // backend validators: debug-only cleanup-schedule completeness validator (see
     // `cleanup_validation`). Runs after every scheduling pass so the sidecar is
     // final; any broken invariant is a compiler bug, so panic. The path
@@ -689,7 +912,7 @@ pub(crate) fn finalize_cleanup(
     #[cfg(debug_assertions)]
     {
         let summary = super::cleanup_validation::validate_cleanup(
-            ctx.tir,
+            ctx.regions,
             ctx.flow,
             ctx.pool,
             own,
@@ -700,6 +923,7 @@ pub(crate) fn finalize_cleanup(
         sidecar.validation = Some(summary);
     }
     sidecar.seal();
+    Ok(())
 }
 
 /// Document-order rank: the build's emission stamp
@@ -707,7 +931,7 @@ pub(crate) fn finalize_cleanup(
 /// dead continuations emitted in place. Replaces the old TIR pre-order
 /// `program_order` scan; the Flow builder stamps every instruction
 /// exactly once while lowering, so no second walk is needed.
-pub(crate) fn document_rank(flow: &Flow, r: TirRef) -> u32 {
+pub(crate) fn document_rank(flow: &Flow, r: ValueId) -> u32 {
     flow.order_of(r).unwrap_or(0)
 }
 
@@ -726,14 +950,34 @@ pub(crate) fn document_rank(flow: &Flow, r: TirRef) -> u32 {
 /// view instruction, so strview/bytesview and future slice[T]/list[T]/
 /// map[K][V] views defer their bases identically.
 pub(crate) fn defer_anchor(
-    anchor: TirRef,
+    anchor: ValueId,
     owner: &Owner,
-    projections_of: &HashMap<Owner, Vec<TirRef>>,
-    last_use: &HashMap<TirRef, TirRef>,
-    view_last_use: &[Option<TirRef>],
+    projections_of: &HashMap<Owner, Vec<ValueId>>,
+    last_use: &HashMap<ValueId, ValueId>,
+    view_last_use: &[Option<ValueId>],
     order: &[u32],
-) -> TirRef {
-    let rank = |r: TirRef| order.get(r.index()).copied().unwrap_or(0);
+) -> ValueId {
+    defer_anchor_where(
+        anchor,
+        owner,
+        projections_of,
+        last_use,
+        view_last_use,
+        order,
+        |_| true,
+    )
+}
+
+pub(crate) fn defer_anchor_where(
+    anchor: ValueId,
+    owner: &Owner,
+    projections_of: &HashMap<Owner, Vec<ValueId>>,
+    last_use: &HashMap<ValueId, ValueId>,
+    view_last_use: &[Option<ValueId>],
+    order: &[u32],
+    include: impl Fn(ValueId) -> bool,
+) -> ValueId {
+    let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
     let mut best = anchor;
     if let Some(views) = projections_of.get(owner) {
         for &view in views {
@@ -743,7 +987,7 @@ pub(crate) fn defer_anchor(
                 .into_iter()
                 .chain(Ownership::dense_get(view_last_use, view));
             for read in uses {
-                if rank(read) > rank(best) {
+                if include(read) && rank(read) > rank(best) {
                     best = read;
                 }
             }
@@ -752,7 +996,7 @@ pub(crate) fn defer_anchor(
     best
 }
 
-/// Collect the init/value `TirRef` of every `VarDecl`/`Assign`/
+/// Collect the init/value `ValueId` of every `VarDecl`/`Assign`/
 /// `Destructure` in the body — the "named" producers whose Free is
 /// owned by the last-use / dead-store / `free_on_reassign` / loop-exit
 /// pass; the anon-temp pass skips them to avoid a double-free. Driven
@@ -762,23 +1006,23 @@ pub(crate) fn defer_anchor(
 /// `current_owner.values()` derivation this static set is merge-immune:
 /// a temp reassigned inside a loop body is statically the loop-body
 /// `Assign`'s value regardless of any loop-merge state.
-pub(crate) fn collect_named_inits(tir: &Tir, flow: &Flow) -> HashSet<TirRef> {
+pub(crate) fn collect_named_inits(regions: &FlowRegions, flow: &Flow) -> HashSet<ValueId> {
     let mut set = HashSet::new();
     for b in flow.forward_order() {
         for step in flow.block_steps(b) {
-            match tir.inst(step.inst.source()).tag {
+            match regions.inst(step.inst).tag {
                 TirTag::VarDecl => {
-                    set.insert(tir.var_decl_view(step.inst.source()).initializer);
+                    set.insert(regions.var_decl_view(step.inst).initializer);
                 }
                 TirTag::Assign => {
-                    set.insert(tir.assign_view(step.inst.source()).value);
+                    set.insert(regions.assign_view(step.inst).value);
                 }
                 TirTag::Destructure => {
                     // M10: a destructured rhs is "named" by the
                     // destructure — the anon-temp pass must skip it or
                     // it would schedule a whole-struct Free on top of
                     // the field moves (double-free).
-                    set.insert(tir.destructure_view(step.inst.source()).rhs);
+                    set.insert(regions.destructure_view(step.inst).rhs);
                 }
                 _ => {}
             }
@@ -793,7 +1037,7 @@ pub(crate) fn collect_named_inits(tir: &Tir, flow: &Flow) -> HashSet<TirRef> {
 /// normal anchor. Driven from Flow IR terminators: a return is a
 /// terminator payload, and the walk order covers returns inside match
 /// arms and nested positions with no statement recursion.
-pub(crate) fn collect_return_stmts(flow: &Flow, block_order: &[BlockId], out: &mut Vec<TirRef>) {
+pub(crate) fn collect_return_stmts(flow: &Flow, block_order: &[BlockId], out: &mut Vec<ValueId>) {
     for &b in block_order {
         match flow.term(b) {
             Terminator::Return { .. } | Terminator::ReturnVoid => {
@@ -806,7 +1050,7 @@ pub(crate) fn collect_return_stmts(flow: &Flow, block_order: &[BlockId], out: &m
     }
 }
 
-/// Snapshot the owners still `Valid` at a return — values the function
+/// Snapshot the owners still `Valid` at a return — regions the function
 /// must destroy on that exit path (see `Ownership::return_epilogue`).
 /// The returned value itself is already `Moved` by `analyze_return`,
 /// so it is naturally excluded; inout-escape owners are excluded too —
@@ -815,44 +1059,77 @@ pub(crate) fn collect_return_stmts(flow: &Flow, block_order: &[BlockId], out: &m
 /// subtree are also dropped: a value produced lexically later than the
 /// return cannot exist when it executes. Such owners only appear `Valid`
 /// here because loop convergence re-walks seed body-local owners from
-/// the backedge state (`merge_non_monotone`) — recording them would
-/// schedule a Free the return's path never needs (and codegen cannot
-/// lower, since the producer is never materialized on that path).
+/// the backedge state (`merge_non_monotone`). Unseated producers must
+/// dominate the return. A named home may carry an earlier iteration's
+/// generation, but its declaration must also dominate the return.
 pub(crate) fn record_return_epilogue(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &ryo_core::flow::Flow,
     own: &mut Ownership,
-    return_stmt: TirRef,
+    return_stmt: ValueId,
 ) {
     // Rank table, built once per function and cached on `Ownership` —
     // loop convergence re-walks Returns, and rebuilding the per-
     // function Vec for each one is pure waste. The rank is the
     // Flow builder's emission stamp (see `document_rank`).
     if own.order.is_empty() {
-        own.order = (0..tir.instructions.len() as u32)
+        own.order = (0..regions.len() as u32)
             .map(|i| {
                 if i == 0 {
                     0
                 } else {
-                    document_rank(flow, TirRef::from_raw(i))
+                    document_rank(flow, ValueId::from_raw(i))
                 }
             })
             .collect();
     }
     let order = &own.order;
-    let rank = |r: TirRef| order.get(r.index()).copied().unwrap_or(0);
+    let rank = |r: ValueId| order.get(r.index()).copied().unwrap_or(0);
+    let return_block = flow.term_block_of(return_stmt);
+    let dominators = return_block.map(|_| Dominators::new(flow));
     // The return's operand subtree is contiguous in the build's
     // emission order, and the operand's own step is stamped LAST in
     // it — so the subtree's max rank is the value step's stamp. No
     // TIR operand recursion.
-    let ret_rank = match tir.inst(return_stmt).data {
-        ryo_core::tir::TirData::UnOp(value) => flow
-            .step_of(value)
-            .map(|s| rank(s.inst.source()))
-            .unwrap_or(0),
+    let ret_rank = match regions.inst(return_stmt).data {
+        ryo_core::tir::TirData::UnOp(value) => {
+            flow.step_of(value).map(|s| rank(s.inst)).unwrap_or(0)
+        }
         _ => rank(return_stmt),
     };
 
+    let mut owner_homes = HashMap::new();
+    for (home, owner) in &own.current_owner {
+        owner_homes.insert(owner.value(flow), *home);
+    }
+    for step in &flow.steps {
+        let Some(write) = step.facts.write else {
+            continue;
+        };
+        let value = match flow.values().inst(step.inst).tag {
+            TirTag::VarDecl => flow.values().var_decl_view(step.inst).initializer,
+            TirTag::Assign => flow.values().assign_view(step.inst).value,
+            _ => continue,
+        };
+        owner_homes.entry(value).or_insert(write.place);
+    }
+    let home_dominates_return = |home: &ryo_core::flow::PlaceId| {
+        if matches!(flow.place(*home), ryo_core::flow::Place::Param { .. }) {
+            return true;
+        }
+        let declaration = Owner(*home).value(flow);
+        match (
+            flow.step_block_of(declaration)
+                .or_else(|| flow.term_block_of(declaration)),
+            return_block,
+            &dominators,
+        ) {
+            (Some(declaration), Some(return_block), Some(dominators)) => {
+                dominators.dominates(declaration, return_block)
+            }
+            _ => false,
+        }
+    };
     let mut live: Vec<Owner> = own
         .states
         .iter()
@@ -860,10 +1137,27 @@ pub(crate) fn record_return_epilogue(
             if !matches!(s, OwnerState::Valid) || inout_escape_owner(own, **o) {
                 return false;
             }
-            match o.inst_tirref(flow) {
+            match o.inst_value(flow) {
                 // Params predate every statement.
                 None => true,
-                Some(r) => rank(r) <= ret_rank,
+                Some(r) if rank(r) > ret_rank => false,
+                Some(_)
+                    if owner_homes.get(&o.value(flow)).is_some_and(|home| {
+                        own.current_owner.contains_key(home) && home_dominates_return(home)
+                    }) =>
+                {
+                    true
+                }
+                Some(r) => match (
+                    flow.step_block_of(r).or_else(|| flow.term_block_of(r)),
+                    return_block,
+                    &dominators,
+                ) {
+                    (Some(producer), Some(return_block), Some(dominators)) => {
+                        dominators.dominates(producer, return_block)
+                    }
+                    _ => true,
+                },
             }
         })
         .map(|(o, _)| *o)
@@ -875,25 +1169,20 @@ pub(crate) fn record_return_epilogue(
     }
 }
 
-/// Build a `child_TirRef → parent_TirRef` map from the Flow builder's
-/// single-parent stamps: `Flow::parent_of` records the consuming
-/// instruction of every operand while lowering — no TIR operand walk.
-/// Used by the anonymous-temporary-free pass to anchor each temp's
-/// Free after its single consumer. (Body-statement edges contribute
-/// nothing: `parent_of` stamps `Operand` kind only.)
-pub(crate) fn find_consumers(
-    flow: &Flow,
-    arena_len: usize,
-    consumer_of: &mut HashMap<TirRef, TirRef>,
-) {
-    // The Flow builder stamps the single consuming parent of every
-    // operand while lowering (`Flow::parent_of`) — the tree-shaped
-    // TIR gives each inst at most one parent, so this is the complete
-    // child → consumer map with no TIR operand recursion.
-    for i in 1..arena_len {
-        let r = TirRef::from_raw(u32::try_from(i).expect("TIR arena index fits u32"));
-        if let Some(parent) = flow.parent_of(r) {
-            consumer_of.entry(r).or_insert(parent);
+/// Build the complete reverse-use table, retaining every occurrence.
+pub(crate) fn find_consumers(flow: &Flow) -> HashMap<ValueId, Vec<ValueId>> {
+    let mut consumer_of: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for raw in 1..flow.values().len() as u32 {
+        let value = ValueId::from_raw(raw);
+        for site in flow.uses_of(value) {
+            consumer_of.entry(value).or_default().push(site.user);
         }
     }
+    for index in 0..flow.values().params().len() {
+        let value = ValueId::param(index);
+        for site in flow.uses_of(value) {
+            consumer_of.entry(value).or_default().push(site.user);
+        }
+    }
+    consumer_of
 }

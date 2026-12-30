@@ -33,7 +33,8 @@ impl FunctionSidecar {
         hash.finish()
     }
 
-    /// Publish only after the owning analysis and its available validators finish.
+    /// Seal local content before validation. External publication is a separate step.
+    /// Reseal after attaching the validation summary.
     pub fn seal(&mut self) {
         self.content_stamp = Some(self.representation_stamp());
     }
@@ -49,10 +50,10 @@ impl FunctionSidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flow::ValueId;
     use crate::flow::{BlockId, DropOp, DropPosition, PlaceId};
     use crate::source::SourceId;
     use crate::span::Span;
-    use crate::tir::TirRef;
     use crate::types::StringId;
 
     #[test]
@@ -60,7 +61,7 @@ mod tests {
         let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
         sidecar.drops.push(DropOp {
             position: DropPosition::PreTerminator { block: BlockId(0) },
-            target: TirRef::from_raw(1),
+            target: ValueId::from_raw(1),
             binding: Some(PlaceId(0)),
             span: Span::EMPTY,
         });
@@ -71,11 +72,21 @@ mod tests {
     }
 
     #[test]
+    fn attaching_validation_requires_a_fresh_publication_seal() {
+        let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
+        sidecar.seal();
+        sidecar.validation = Some(crate::ownership::ValidationSummary::default());
+        assert!(sidecar.require_unchanged().is_err());
+        sidecar.seal();
+        assert!(sidecar.require_unchanged().is_ok());
+    }
+
+    #[test]
     fn source_identity_changes_cleanup_representation_stamp() {
         let mut sidecar = FunctionSidecar::new(StringId::from_raw(1), 2);
         sidecar.drops.push(DropOp {
             position: DropPosition::BlockStart { block: BlockId(0) },
-            target: TirRef::from_raw(1),
+            target: ValueId::from_raw(1),
             binding: None,
             span: Span::in_source(SourceId::from_raw_parts(1, 0), 0, 1),
         });

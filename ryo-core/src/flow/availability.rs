@@ -1,12 +1,46 @@
 use std::collections::HashSet;
 
-use super::{BlockId, Flow, Join, Step, Terminator, ValueId};
+use super::{BlockId, Flow, Join, Place, Step, Terminator, ValueId};
 use crate::tir::TirRef;
 use crate::types::{InternPool, TypeId, TypeKind};
 
 pub(super) struct Graph {
     pub successors: Vec<Vec<BlockId>>,
     pub predecessors: Vec<Vec<BlockId>>,
+}
+
+trait GraphView {
+    fn len(&self) -> usize;
+    fn successors(&self, block: BlockId) -> &[BlockId];
+    fn predecessors(&self, block: BlockId) -> &[BlockId];
+}
+
+impl GraphView for Graph {
+    fn len(&self) -> usize {
+        self.successors.len()
+    }
+
+    fn successors(&self, block: BlockId) -> &[BlockId] {
+        &self.successors[block.0 as usize]
+    }
+
+    fn predecessors(&self, block: BlockId) -> &[BlockId] {
+        &self.predecessors[block.0 as usize]
+    }
+}
+
+impl GraphView for Flow {
+    fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn successors(&self, block: BlockId) -> &[BlockId] {
+        Flow::successors(self, block)
+    }
+
+    fn predecessors(&self, block: BlockId) -> &[BlockId] {
+        Flow::predecessors(self, block)
+    }
 }
 
 fn block_count(flow: &Flow) -> Result<usize, String> {
@@ -100,6 +134,150 @@ pub(super) fn refresh_graph(flow: &mut Flow) -> Result<(), String> {
     Ok(())
 }
 
+impl Flow {
+    pub(crate) fn rebuild_derived(&mut self) -> Result<(), String> {
+        refresh_graph(self)?;
+        self.rebuild_derived_from_current_graph()
+    }
+
+    pub(super) fn rebuild_derived_from_current_graph(&mut self) -> Result<(), String> {
+        self.rebuild_instruction_locations()?;
+        self.uses = self.build_use_table()?;
+        self.rebuild_step_facts()?;
+        validate_write_declarations(self)?;
+        self.rebuild_place_writes()?;
+        Ok(())
+    }
+
+    fn rebuild_instruction_locations(&mut self) -> Result<(), String> {
+        for meta in &mut self.inst_meta {
+            meta.step = None;
+            meta.block = None;
+            meta.term_block = None;
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            let value = step.inst;
+            let meta = self
+                .inst_meta
+                .get_mut(value.index())
+                .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+            if meta.step.replace(index as u32).is_some() {
+                return Err(format!("Flow value {value:?} has multiple step locations"));
+            }
+        }
+        for (index, header) in self.blocks.iter().enumerate() {
+            if header.steps_len == 0 {
+                continue;
+            }
+            let start = header.steps_start as usize;
+            let end = start
+                .checked_add(header.steps_len as usize)
+                .ok_or_else(|| "Flow step range overflows".to_string())?;
+            if end > self.steps.len() {
+                return Err(format!(
+                    "Flow block {:?} has an invalid step range",
+                    BlockId(index as u32)
+                ));
+            }
+            for step in start..end {
+                let value = self.steps[step].inst;
+                let meta = self
+                    .inst_meta
+                    .get_mut(value.index())
+                    .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+                if meta.block.replace(index as u32).is_some() {
+                    return Err(format!("Flow value {value:?} has multiple block locations"));
+                }
+            }
+        }
+        for (index, meta) in self.inst_meta.iter().enumerate() {
+            if meta.step.is_some() && meta.block.is_none() {
+                return Err(format!(
+                    "Flow step {:?} has no containing block",
+                    ValueId::from_raw(index as u32)
+                ));
+            }
+        }
+        if self.term_payload.len() != self.blocks.len() {
+            return Err("Flow terminator payload metadata has the wrong length".into());
+        }
+        for (block, payload) in self.term_payload.iter().copied().enumerate() {
+            let Some(value) = payload else {
+                continue;
+            };
+            let meta = self
+                .inst_meta
+                .get_mut(value.index())
+                .ok_or_else(|| format!("Flow value {value:?} has no operation"))?;
+            if meta.term_block.replace(block as u32).is_some() {
+                return Err(format!(
+                    "Flow value {value:?} has multiple terminator locations"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_write_declarations(flow: &Flow) -> Result<(), String> {
+    let mut dominator_state = None;
+    for step in &flow.steps {
+        let Some(write) = step.facts.write else {
+            continue;
+        };
+        let Some(write_block) = flow.step_block_of(step.inst) else {
+            return Err(format!(
+                "Flow write {:?} has no containing block",
+                step.inst
+            ));
+        };
+        let init_mismatch = write.kind == super::WriteKind::Init
+            && matches!(flow.place(write.place), Place::Local { decl, .. } if *decl != step.inst);
+        let declaration = match flow.place(write.place) {
+            Place::Param { .. } => continue,
+            Place::Local { decl, .. } | Place::Token { inst: decl, .. } => *decl,
+            Place::LoopVar { loop_inst, .. } => *loop_inst,
+            Place::Temp { .. } | Place::MatchResult { .. } | Place::View { .. } => continue,
+        };
+        let declaration_block = flow
+            .step_block_of(declaration)
+            .or_else(|| flow.term_block_of(declaration));
+        let ordered_in_block = declaration_block == Some(write_block)
+            && flow.order_of(declaration).unwrap_or(u32::MAX)
+                <= flow.order_of(step.inst).unwrap_or(0);
+        if !init_mismatch && ordered_in_block {
+            continue;
+        }
+        if dominator_state.is_none() {
+            dominator_state = Some(dominators(flow, flow.entry)?);
+        }
+        let dominators = dominator_state.as_ref().expect("dominators initialized");
+        if !dominators.reachable[write_block.0 as usize] {
+            continue;
+        }
+        if init_mismatch {
+            let Place::Local { decl, .. } = flow.place(write.place) else {
+                unreachable!("init mismatch requires a local declaration")
+            };
+            return Err(format!(
+                "Flow declaration {:?} does not match home declaration {decl:?}",
+                step.inst
+            ));
+        }
+        if declaration_block.is_none_or(|declaration_block| {
+            !dominators.reachable[declaration_block.0 as usize]
+                || !dominators.contains(declaration_block, write_block)
+                || (declaration_block == write_block && !ordered_in_block)
+        }) {
+            return Err(format!(
+                "Flow write target declaration {declaration:?} does not dominate {:?}",
+                step.inst
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn steps_for(flow: &Flow, block: BlockId) -> Result<&[Step], String> {
     let header = &flow.blocks[block.0 as usize];
     if header.steps_len == 0 {
@@ -180,15 +358,14 @@ impl Dominators {
     }
 }
 
-fn reverse_postorder(graph: &Graph, entry: BlockId) -> Vec<BlockId> {
-    let mut seen = vec![false; graph.successors.len()];
+fn reverse_postorder<G: GraphView>(graph: &G, entry: BlockId) -> Vec<BlockId> {
+    let mut seen = vec![false; graph.len()];
     let mut postorder = Vec::new();
     let mut stack = vec![(entry, 0usize)];
     seen[entry.0 as usize] = true;
     while let Some((block, next)) = stack.last_mut() {
-        let index = block.0 as usize;
-        if *next < graph.successors[index].len() {
-            let successor = graph.successors[index][*next];
+        if *next < graph.successors(*block).len() {
+            let successor = graph.successors(*block)[*next];
             *next += 1;
             if !seen[successor.0 as usize] {
                 seen[successor.0 as usize] = true;
@@ -220,8 +397,8 @@ fn intersect(
     first
 }
 
-fn dominators(graph: &Graph, entry: BlockId) -> Result<Dominators, String> {
-    let count = graph.successors.len();
+fn dominators<G: GraphView>(graph: &G, entry: BlockId) -> Result<Dominators, String> {
+    let count = graph.len();
     let rpo = reverse_postorder(graph, entry);
     let mut order = vec![usize::MAX; count];
     let mut reachable = vec![false; count];
@@ -236,7 +413,7 @@ fn dominators(graph: &Graph, entry: BlockId) -> Result<Dominators, String> {
         for &block in rpo.iter().skip(1) {
             let index = block.0 as usize;
             let mut new_idom = BlockId::NONE;
-            for &pred in &graph.predecessors[index] {
+            for &pred in graph.predecessors(block) {
                 if idom[pred.0 as usize] == BlockId::NONE {
                     continue;
                 }
@@ -370,12 +547,7 @@ fn productions(flow: &Flow, dominators: &Dominators) -> Result<Vec<Option<Produc
         }
     }
     for (if_inst, arms) in &flow.branch_arms {
-        complete_at(
-            &mut productions,
-            dominators,
-            ValueId::from_tir(*if_inst),
-            arms.join,
-        )?;
+        complete_at(&mut productions, dominators, *if_inst, arms.join)?;
     }
     for (index, reachable) in dominators.reachable.iter().enumerate() {
         if !reachable {
@@ -946,7 +1118,7 @@ fn require_match_tokens(
     match_inst: ValueId,
     places: &[super::PlaceId],
 ) -> Result<(), String> {
-    let view = flow.values.match_view(match_inst)?;
+    let view = flow.values.try_match_view(match_inst)?;
     let scrutinee_ty = value_type(flow, view.scrutinee)?;
     require_match_binding_layouts(flow, pool, &view, scrutinee_ty)?;
     let mut tokens = places.iter();
@@ -1055,7 +1227,6 @@ fn require_destructure_tokens(
 
 fn require_owner_tokens(flow: &Flow, pool: &InternPool) -> Result<(), String> {
     for (owner, places) in flow.token_places_iter() {
-        let owner = ValueId::from_tir(owner);
         match flow.values.get(owner).map(|inst| inst.tag) {
             Some(crate::tir::TirTag::Match) => {
                 require_match_tokens(flow, pool, owner, places)?;
@@ -1069,8 +1240,8 @@ fn require_owner_tokens(flow: &Flow, pool: &InternPool) -> Result<(), String> {
     Ok(())
 }
 
-fn if_conditions(flow: &Flow, if_inst: TirRef) -> Result<Vec<ValueId>, String> {
-    let range = operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+fn if_conditions(flow: &Flow, if_inst: ValueId) -> Result<Vec<ValueId>, String> {
+    let range = operation_extra(flow, if_inst, crate::tir::TirTag::IfStmt)?;
     let words = flow.values.extra_words(range)?;
     let malformed = || format!("Flow IfStmt {if_inst:?} has a malformed payload");
     let count = |index| {
@@ -1159,8 +1330,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
     match *flow.term(block) {
         Terminator::Branch { cond, .. } => {
             if let Some(if_inst) = flow.branch_if(block) {
-                let range =
-                    operation_extra(flow, ValueId::from_tir(if_inst), crate::tir::TirTag::IfStmt)?;
+                let range = operation_extra(flow, if_inst, crate::tir::TirTag::IfStmt)?;
                 if flow.values.extra_value_at(range, 0) != Some(cond) {
                     return Err("Flow terminator condition does not match its IfStmt".into());
                 }
@@ -1172,7 +1342,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
             arms,
             ..
         } => {
-            let view = flow.values.match_view(match_inst)?;
+            let view = flow.values.try_match_view(match_inst)?;
             let arm_range = arms
                 .try_as_range()
                 .ok_or_else(|| "Flow switch arm range overflows".to_string())?;
@@ -1181,7 +1351,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
                 .get(arm_range)
                 .ok_or_else(|| "Flow switch arm range is out of bounds".to_string())?
                 .len();
-            if flow.term_payload(block) != Some(match_inst.source())
+            if flow.term_payload(block) != Some(match_inst)
                 || view.scrutinee != scrutinee
                 || view.len() != arm_count
             {
@@ -1214,7 +1384,7 @@ fn require_terminator_consistency(flow: &Flow, block: BlockId) -> Result<(), Str
         Terminator::Return { value } => {
             let valid = flow.term_payload(block).is_some_and(|payload| {
                 flow.values
-                    .get(ValueId::from_tir(payload))
+                    .get(payload)
                     .is_some_and(|inst| {
                         inst.tag == crate::tir::TirTag::Return
                             && matches!(inst.data, crate::tir::TirData::UnOp(expected) if expected == value)
@@ -1310,7 +1480,7 @@ impl Flow {
                 {
                     continue;
                 }
-                let required_write = self.operation_write(value);
+                let required_write = self.operation_write(value)?;
                 if step.facts.write != required_write {
                     return Err(format!(
                         "Flow step {value:?} write facts do not match its operation"

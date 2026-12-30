@@ -298,13 +298,17 @@ impl<M: Module> Codegen<M> {
         let FlowTerm::Switch { arms: rng, .. } = ctx.flow.term(sw_block) else {
             unreachable!("match is a switch")
         };
-        let arm_entry: Vec<Option<Block>> = rng
-            .as_range()
-            .map(|i| {
-                let ab = ryo_core::flow::BlockId(ctx.flow.extra[i]);
-                Some(ctx.flow_blocks[ab.0 as usize])
-            })
-            .collect();
+        let mut arm_entry = Vec::with_capacity(rng.as_range().len());
+        for i in rng.as_range() {
+            let arm = ryo_core::flow::BlockId(ctx.flow.extra[i]);
+            arm_entry.push(Some(Self::after_edge_target(
+                builder,
+                ctx,
+                sw_block,
+                arm,
+                &[],
+            )?));
+        }
         match scrut {
             ScrutineeHome::Slot(addr) if is_enum_type(scrut_ty, ctx.pool) => {
                 Self::route_enum_dispatch(builder, ctx, scrut_ty, &view, addr, &arm_entry)?;
@@ -335,6 +339,17 @@ impl<M: Module> Codegen<M> {
                 )?;
             }
         }
+        for (i, entry) in rng.as_range().zip(arm_entry) {
+            let arm = ryo_core::flow::BlockId(ctx.flow.extra[i]);
+            Self::emit_after_edge(
+                builder,
+                ctx,
+                sw_block,
+                arm,
+                entry.expect("every match arm has an entry block"),
+                &[],
+            )?;
+        }
         Ok(())
     }
 
@@ -347,7 +362,7 @@ impl<M: Module> Codegen<M> {
     ) -> Result<(), String> {
         let scrut = ctx
             .match_records
-            .get(&payload.match_inst)
+            .get(&payload.match_inst.source())
             .and_then(|record| record.scrut)
             .ok_or_else(|| "payload release has no scrutinee storage".to_string())?;
         let ScrutineeHome::Slot(addr) = scrut else {
@@ -492,7 +507,7 @@ impl<M: Module> Codegen<M> {
                         // this handler); the promotion family keeps its
                         // own hook.
                         fire_join_bucket(builder, ctx)?;
-                        Self::emit_region_jump(builder, ctx, from, join);
+                        Self::emit_region_jump(builder, ctx, from, join)?;
                     }
                     MatchShape::Scalar(_) => {
                         // The arm body expression was a step in this
@@ -507,7 +522,7 @@ impl<M: Module> Codegen<M> {
                             .ins()
                             .store(MemFlagsData::trusted(), v, slot_addr, 0);
                         fire_join_bucket(builder, ctx)?;
-                        Self::emit_region_jump(builder, ctx, from, join);
+                        Self::emit_region_jump(builder, ctx, from, join)?;
                     }
                     MatchShape::Void => {
                         let _ = Self::eval_inst(builder, ctx, e)?;
@@ -516,7 +531,7 @@ impl<M: Module> Codegen<M> {
                         // this handler); the promotion family keeps its
                         // own hook.
                         fire_join_bucket(builder, ctx)?;
-                        Self::emit_region_jump(builder, ctx, from, join);
+                        Self::emit_region_jump(builder, ctx, from, join)?;
                     }
                     MatchShape::Never => {
                         unreachable!("never match has no falling arm")
@@ -530,7 +545,7 @@ impl<M: Module> Codegen<M> {
                 match shape {
                     MatchShape::Void => {
                         fire_join_bucket(builder, ctx)?;
-                        Self::emit_region_jump(builder, ctx, from, join);
+                        Self::emit_region_jump(builder, ctx, from, join)?;
                     }
                     MatchShape::Scalar(_) | MatchShape::Aggregate(_) => {
                         return Err(

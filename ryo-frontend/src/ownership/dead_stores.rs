@@ -1,13 +1,15 @@
 //! Flow-sensitive dead-store analysis over lexical binding homes and store generations.
 
+use super::FlowRegions;
 #[cfg(test)]
 use super::collect_loop_nesting;
 use super::{
     DeadStoreEntry, Dominators, LoopNesting, Owner, RegionStop, UNTRACKED_PLACE, collect_region,
-    flow_owner_place, loop_test_block, needs_tracking,
+    flow_owner_place, loop_test_block, needs_tracking, parameter_owner_place,
 };
+use ryo_core::flow::ValueId;
 use ryo_core::flow::{BlockId, Flow, Place, PlaceId, Terminator};
-use ryo_core::tir::{ParamMode, Tir, TirRef, TirTag};
+use ryo_core::tir::{ParamMode, TirTag};
 use ryo_core::types::InternPool;
 use std::collections::HashMap;
 
@@ -90,7 +92,7 @@ struct StoreGeneration {
     owner: Owner,
     entry: DeadStoreEntry,
     def_block: Option<BlockId>,
-    arm: Option<(TirRef, usize)>,
+    arm: Option<(ValueId, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,29 +124,37 @@ pub(crate) struct DeadStoreAnalysis {
 
 impl DeadStoreAnalysis {
     #[cfg(test)]
-    pub(crate) fn analyze(tir: &Tir, flow: &Flow, pool: &InternPool) -> Self {
-        let nesting = collect_loop_nesting(tir, flow);
-        Self::analyze_with_nesting(tir, flow, pool, &nesting)
+    pub(crate) fn analyze(regions: &FlowRegions, flow: &Flow, pool: &InternPool) -> Self {
+        let nesting = collect_loop_nesting(regions, flow);
+        Self::analyze_with_nesting(regions, flow, pool, &nesting)
     }
 
     pub(crate) fn analyze_with_nesting(
-        tir: &Tir,
+        regions: &FlowRegions,
         flow: &Flow,
         pool: &InternPool,
         nesting: &LoopNesting,
     ) -> Self {
-        let (stores, by_home, initial) = collect_stores(tir, flow, pool, nesting);
-        let generations = index_generations(tir, &stores);
-        let reads = stores_with_later_reads(tir, flow, &stores, nesting);
+        let (stores, by_home, initial) = collect_stores(regions, flow, pool, nesting);
+        let generations = index_generations(regions, &stores);
+        let reads = stores_with_later_reads(regions, flow, &stores, nesting);
         if reads.iter().all(|&read| read == StoreRead::Later) {
             return Self::default();
         }
-        let transfers = build_transfers(tir, flow, pool, &stores, &by_home, &generations, nesting);
+        let transfers = build_transfers(
+            regions,
+            flow,
+            pool,
+            &stores,
+            &by_home,
+            &generations,
+            nesting,
+        );
         let dominators = Dominators::new(flow);
         let outs = propagate(flow, &stores, &transfers, &initial, &dominators);
         let pending = collect_pending(flow, &stores, &outs, &dominators, &reads);
         let (arm_dead, arm_dead_order) =
-            collect_arm_dead(tir, flow, pool, &stores, &generations, &outs, &reads);
+            collect_arm_dead(regions, flow, pool, &stores, &generations, &outs, &reads);
         Self {
             pending,
             arm_dead,
@@ -187,7 +197,7 @@ fn add_store(
     owner: Owner,
     entry: DeadStoreEntry,
     def_block: Option<BlockId>,
-    arm: Option<(TirRef, usize)>,
+    arm: Option<(ValueId, usize)>,
 ) {
     let id = u32::try_from(stores.len()).expect("store generation index fits u32");
     let home = entry.3;
@@ -215,16 +225,16 @@ fn generate_store(id: u32, home: PlaceId, by_home: &[Vec<u32>], transfer: &mut B
 }
 
 fn collect_stores(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     nesting: &LoopNesting,
 ) -> (Vec<StoreGeneration>, Vec<Vec<u32>>, BitSet) {
     let mut stores = Vec::new();
     let mut by_home = vec![Vec::new(); flow.places.len()];
-    let mut initial = BitSet::new(tir.params.len());
+    let mut initial = BitSet::new(regions.params().len());
 
-    for (index, param) in tir.params.iter().enumerate() {
+    for (index, param) in regions.params().iter().enumerate() {
         if param.mode == ParamMode::Inout {
             continue;
         }
@@ -240,7 +250,7 @@ fn collect_stores(
         let id = stores.len() as u32;
         stores.push(StoreGeneration {
             owner: Owner(home),
-            entry: (param.name, param.span, TirRef::param(index), home),
+            entry: (param.name, param.span, ValueId::param(index), home),
             def_block: None,
             arm: None,
         });
@@ -253,7 +263,7 @@ fn collect_stores(
             match_inst, arms, ..
         } = *flow.term(block)
         {
-            let view = tir.match_view(match_inst);
+            let view = regions.match_view(match_inst);
             let token_places = flow.token_places(match_inst);
             let mut token_cursor = 0;
             for (arm_index, arm) in view.arms().enumerate() {
@@ -269,22 +279,22 @@ fn collect_stores(
                         &mut by_home,
                         Owner(home),
                         (
-                            tir.binding_name(binding.id),
-                            tir.span(match_inst),
-                            match_inst.source(),
+                            regions.binding_name(binding.id),
+                            regions.span(match_inst),
+                            match_inst,
                             home,
                         ),
                         Some(arm_block),
-                        Some((match_inst.source(), arm_index)),
+                        Some((match_inst, arm_index)),
                     );
                 }
             }
         }
 
         for step in flow.block_steps(block) {
-            let r = step.inst.source();
-            if tir.inst(r).tag == TirTag::Destructure {
-                let view = tir.destructure_view(r);
+            let r = step.inst;
+            if regions.inst(r).tag == TirTag::Destructure {
+                let view = regions.destructure_view(r);
                 let token_places = flow.token_places(r);
                 let mut token_cursor = 0;
                 for field in &view.fields {
@@ -298,29 +308,31 @@ fn collect_stores(
                             &mut stores,
                             &mut by_home,
                             Owner(home),
-                            (tir.binding_name(id), tir.span(r), r, home),
+                            (regions.binding_name(id), regions.span(r), r, home),
                             Some(block),
                             None,
                         );
                     }
                 }
             }
-            let value = match tir.inst(r).tag {
-                TirTag::VarDecl => Some(tir.var_decl_view(r).initializer),
-                TirTag::Assign => Some(tir.assign_view(r).value),
+            let value = match regions.inst(r).tag {
+                TirTag::VarDecl => Some(regions.var_decl_view(r).initializer),
+                TirTag::Assign => Some(regions.assign_view(r).value),
                 _ => None,
             };
             let (Some(value), Some(write)) = (value, step.facts.write) else {
                 continue;
             };
             let home = write.place;
-            let inout = matches!(flow.place(home), Place::Param { index, .. } if tir.params[*index as usize].mode == ParamMode::Inout);
+            let inout = matches!(flow.place(home), Place::Param { index, .. } if regions.params()[*index as usize].mode == ParamMode::Inout);
             if inout {
                 continue;
             }
-            let tracked = needs_tracking(tir.inst(value).ty, pool);
+            let param_index = value.as_param_index().map(|index| index as usize);
+            let value_ty = regions.ty(value);
+            let tracked = needs_tracking(value_ty, pool);
             if tracked
-                && tir.inst(value).tag == TirTag::Var
+                && (param_index.is_some() || regions.inst(value).tag == TirTag::Var)
                 && flow
                     .step_of(value)
                     .is_some_and(|step| step.facts.read == Some(home))
@@ -328,14 +340,15 @@ fn collect_stores(
                 continue;
             }
             let owner = if tracked {
-                let loop_carried = tir.inst(value).tag == TirTag::Match
+                let loop_carried = param_index.is_none()
+                    && regions.inst(value).tag == TirTag::Match
                     && match flow.place(home) {
                         Place::Local { decl, .. } => nesting
                             .ancestors_innermost_first(r)
                             .any(|loop_inst| flow.order_of(*decl) < flow.order_of(loop_inst)),
                         _ => false,
                     };
-                if loop_carried {
+                if loop_carried || parameter_owner_place(flow, value).is_some() {
                     Owner(home)
                 } else {
                     Owner(
@@ -352,7 +365,7 @@ fn collect_stores(
                 &mut stores,
                 &mut by_home,
                 owner,
-                (name, tir.span(r), r, home),
+                (name, regions.span(r), r, home),
                 Some(block),
                 None,
             );
@@ -362,8 +375,23 @@ fn collect_stores(
     (stores, by_home, initial)
 }
 
+fn direct_parameter_homes(flow: &Flow, inst: ValueId) -> Vec<PlaceId> {
+    let mut homes = Vec::new();
+    flow.values()
+        .walk_child_operands(inst, &mut |value| {
+            if value.is_param()
+                && let Some(home) = parameter_owner_place(flow, value)
+            {
+                homes.push(home);
+            }
+            Ok(())
+        })
+        .expect("verified Flow operands");
+    homes
+}
+
 fn build_transfers(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     stores: &[StoreGeneration],
@@ -395,8 +423,8 @@ fn build_transfers(
     for block in flow.forward_order() {
         let transfer = &mut transfers[block.0 as usize];
         for step in flow.block_steps(block) {
-            let r = step.inst.source();
-            if let Some(home) = step.facts.read {
+            let r = step.inst;
+            let mut kill_read = |home: PlaceId| {
                 kill_home(home, by_home, transfer);
                 if let Some(loop_inst) = condition_loops[block.0 as usize] {
                     for id in &by_home[home.0 as usize] {
@@ -409,9 +437,19 @@ fn build_transfers(
                         }
                     }
                 }
+            };
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
+                kill_read(home);
             }
-            if tir.inst(r).tag == TirTag::Destructure {
-                let view = tir.destructure_view(r);
+            for home in direct_parameter_homes(flow, r) {
+                kill_read(home);
+            }
+            if regions.inst(r).tag == TirTag::Destructure {
+                let view = regions.destructure_view(r);
                 let token_places = flow.token_places(r);
                 let mut token_cursor = 0;
                 for field in &view.fields {
@@ -425,7 +463,7 @@ fn build_transfers(
                     }
                 }
             }
-            let home = match tir.inst(r).tag {
+            let home = match regions.inst(r).tag {
                 TirTag::VarDecl | TirTag::Assign => step.facts.write.map(|write| write.place),
                 _ => None,
             };
@@ -433,12 +471,15 @@ fn build_transfers(
                 continue;
             };
             kill_home(home, by_home, transfer);
-            let inout = matches!(flow.place(home), Place::Param { index, .. } if tir.params[*index as usize].mode == ParamMode::Inout);
-            let self_assignment = tir.inst(r).tag == TirTag::Assign
-                && needs_tracking(tir.inst(tir.assign_view(r).value).ty, pool)
-                && flow
-                    .step_of(tir.assign_view(r).value)
-                    .is_some_and(|value_step| value_step.facts.read == Some(home));
+            let inout = matches!(flow.place(home), Place::Param { index, .. } if regions.params()[*index as usize].mode == ParamMode::Inout);
+            let self_assignment = regions.inst(r).tag == TirTag::Assign && {
+                let value = regions.assign_view(r).value;
+                needs_tracking(regions.ty(value), pool)
+                    && (flow
+                        .step_of(value)
+                        .is_some_and(|value_step| value_step.facts.read == Some(home))
+                        || parameter_owner_place(flow, value) == Some(home))
+            };
             if !inout && !self_assignment {
                 let id =
                     generation_at(generations, r, home).expect("collected assignment generation");
@@ -455,8 +496,11 @@ fn build_transfers(
     transfers
 }
 
-fn index_generations(tir: &Tir, stores: &[StoreGeneration]) -> Vec<Vec<(PlaceId, u32)>> {
-    let mut table = vec![Vec::new(); tir.instructions.len()];
+fn index_generations(
+    regions: &FlowRegions,
+    stores: &[StoreGeneration],
+) -> Vec<Vec<(PlaceId, u32)>> {
+    let mut table = vec![Vec::new(); regions.len()];
     for (id, store) in stores.iter().enumerate() {
         if !store.entry.2.is_param() {
             table[store.entry.2.index()].push((store.entry.3, id as u32));
@@ -467,7 +511,7 @@ fn index_generations(tir: &Tir, stores: &[StoreGeneration]) -> Vec<Vec<(PlaceId,
 
 fn generation_at(
     generations: &[Vec<(PlaceId, u32)>],
-    inst: impl Into<TirRef>,
+    inst: impl Into<ValueId>,
     home: PlaceId,
 ) -> Option<u32> {
     let inst = inst.into();
@@ -611,7 +655,7 @@ struct ReplacementReads {
 }
 
 fn stores_with_later_reads(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     stores: &[StoreGeneration],
     nesting: &LoopNesting,
@@ -620,7 +664,7 @@ fn stores_with_later_reads(
     for (index, store) in stores.iter().enumerate() {
         let (_, _, site, home) = store.entry;
         if let Some(block) = store.def_block
-            && tir.inst(site).tag == TirTag::Assign
+            && regions.inst(site).tag == TirTag::Assign
         {
             let order = flow.order_of(site).unwrap_or(0);
             replacements
@@ -639,14 +683,24 @@ fn stores_with_later_reads(
         #[cfg(test)]
         READ_ANALYSIS_VISITS.set(READ_ANALYSIS_VISITS.get() + 1);
         for step in flow.block_steps(block) {
-            if let Some(home) = step.facts.read {
-                let order = flow.order_of(step.inst.source()).unwrap_or(0);
+            let order = flow.order_of(step.inst).unwrap_or(0);
+            let mut record_read = |home: PlaceId| {
                 let last = &mut last_read_orders[home.0 as usize];
                 *last = (*last).max(order);
                 if let Some(replacement) = replacements.get_mut(&home) {
                     let last = replacement.last_reads.entry(block).or_default();
                     *last = (*last).max(order);
                 }
+            };
+            if let Some(home) = step
+                .facts
+                .read
+                .filter(|_| !flow.uses_of(step.inst).is_empty())
+            {
+                record_read(home);
+            }
+            for home in direct_parameter_homes(flow, step.inst) {
+                record_read(home);
             }
         }
     }
@@ -749,7 +803,7 @@ fn stores_with_later_reads(
 }
 
 fn collect_arm_dead(
-    tir: &Tir,
+    regions: &FlowRegions,
     flow: &Flow,
     pool: &InternPool,
     stores: &[StoreGeneration],
@@ -770,7 +824,7 @@ fn collect_arm_dead(
         else {
             continue;
         };
-        let view = tir.match_view(match_inst);
+        let view = regions.match_view(match_inst);
         let token_places = flow.token_places(match_inst);
         let mut token_cursor = 0;
         for (arm_index, arm) in view.arms().enumerate() {
@@ -876,7 +930,7 @@ mod tests {
         let flow = Flow::build(&tirs[0], pool);
 
         READ_ANALYSIS_VISITS.set(0);
-        let analysis = DeadStoreAnalysis::analyze(&tirs[0], &flow, pool);
+        let analysis = DeadStoreAnalysis::analyze(&FlowRegions::new(&flow), &flow, pool);
         assert_eq!(analysis.pending().count(), 0, "the final read is reachable");
         let visits = READ_ANALYSIS_VISITS.get();
         assert!(
@@ -903,11 +957,14 @@ mod tests {
         }
         let (_, _, tirs, context) = check_src_full(&source);
         let pool = context.pool();
-        let tir = tirs.iter().find(|tir| pool.str(tir.name) == "run").unwrap();
-        let flow = Flow::build(tir, pool);
+        let regions = tirs
+            .iter()
+            .find(|regions| pool.str(regions.name) == "run")
+            .unwrap();
+        let flow = Flow::build(regions, pool);
 
         READ_ANALYSIS_VISITS.set(0);
-        let analysis = DeadStoreAnalysis::analyze(tir, &flow, pool);
+        let analysis = DeadStoreAnalysis::analyze(&FlowRegions::new(&flow), &flow, pool);
         assert_eq!(analysis.pending().count(), 0);
         let visits = READ_ANALYSIS_VISITS.get();
         assert!(

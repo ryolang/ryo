@@ -114,7 +114,105 @@ fn call_signatures_allow_same_typed_replacements() {
 }
 
 #[test]
-fn inout_call_replacement_rejects_stale_mutation_storage() {
+fn mutating_and_borrow_call_replacements_reject_callee_changes() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let str_ty = pool.str_();
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let text = b.str_const(pool.intern_str("text"), str_ty, Span::EMPTY);
+    let local = crate::tir::test_bindings::declare(&mut b, pool.intern_str("local"), str_ty, true);
+    let declaration = b.var_decl(local, true, str_ty, text, Span::EMPTY);
+    let push_arg = b.var(local, str_ty, Span::EMPTY);
+    let suffix = b.str_const(pool.intern_str("suffix"), str_ty, Span::EMPTY);
+    let push = b.call(
+        DeclId::NONE,
+        pool.intern_str("str_push"),
+        &[push_arg, suffix],
+        &[ParamMode::Borrow, ParamMode::Borrow],
+        str_ty,
+        Span::EMPTY,
+    );
+    let push_stmt = b.unary(TirTag::ExprStmt, pool.void(), push, Span::EMPTY);
+    let print_arg = b.var(local, str_ty, Span::EMPTY);
+    let print = b.call(
+        DeclId::NONE,
+        pool.intern_str("print"),
+        &[print_arg],
+        &[ParamMode::Borrow],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let print_stmt = b.unary(TirTag::ExprStmt, pool.void(), print, Span::EMPTY);
+    let tir = b.finish(&[declaration, push_stmt, print_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    for (target, replacement) in [(push, print), (print, push)] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("mutating and ordinary callees cannot exchange mutation behavior");
+        assert!(error.contains("signature"), "{error}");
+    }
+}
+
+#[test]
+fn call_replacements_reject_inout_borrow_mode_changes() {
+    let mut pool = InternPool::new();
+    let main = pool.intern_str("main");
+    let int = pool.int();
+    let callee = pool.intern_str("callee");
+    let mut b = TirBuilder::new(main, vec![], pool.void(), Span::EMPTY);
+    let initial = b.int_const(1, int, Span::EMPTY);
+    let declaration = crate::tir::test_bindings::var_decl(
+        &mut b,
+        pool.intern_str("value"),
+        true,
+        int,
+        initial,
+        Span::EMPTY,
+    );
+    let inout_arg = b.var(crate::tir::BindingId::from_index(0), int, Span::EMPTY);
+    let inout_call = b.call(
+        DeclId::NONE,
+        callee,
+        &[inout_arg],
+        &[ParamMode::Inout],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let inout_stmt = b.unary(TirTag::ExprStmt, pool.void(), inout_call, Span::EMPTY);
+    let borrow_arg = b.var(crate::tir::BindingId::from_index(0), int, Span::EMPTY);
+    let borrow_call = b.call(
+        DeclId::NONE,
+        callee,
+        &[borrow_arg],
+        &[ParamMode::Borrow],
+        pool.void(),
+        Span::EMPTY,
+    );
+    let borrow_stmt = b.unary(TirTag::ExprStmt, pool.void(), borrow_call, Span::EMPTY);
+    let tir = b.finish(&[declaration, inout_stmt, borrow_stmt]);
+    let flow = Flow::build(&tir, &pool);
+
+    for (target, replacement) in [(inout_call, borrow_call), (borrow_call, inout_call)] {
+        let error = flow
+            .transform()
+            .replace_value(
+                ValueId::from_tir(target),
+                flow.values.inst(ValueId::from_tir(replacement)).data,
+            )
+            .finish(&pool)
+            .expect_err("inout and borrow modes cannot exchange mutation behavior");
+        assert!(error.contains("signature"), "{error}");
+    }
+}
+
+#[test]
+fn inout_call_replacement_rebuilds_mutation_storage() {
     let mut pool = InternPool::new();
     let main = pool.intern_str("main");
     let int = pool.int();
@@ -161,13 +259,24 @@ fn inout_call_replacement_rejects_stale_mutation_storage() {
     let tir = b.finish(&[first_decl, second_decl, other_stmt, target_stmt]);
     let flow = Flow::build(&tir, &pool);
 
-    let error = flow
+    let first_place = flow.resolve(crate::tir::BindingId::from_index(0)).unwrap();
+    let second_place = flow.resolve(crate::tir::BindingId::from_index(1)).unwrap();
+    let updated = flow
         .transform()
         .replace_value(
             ValueId::from_tir(target),
             flow.values.inst(ValueId::from_tir(other)).data,
         )
         .finish(&pool)
-        .expect_err("mutation facts must match the replacement argument's storage");
-    assert!(error.contains("mutation"), "{error}");
+        .expect("the rewritten inout argument has available storage");
+    let target_step = updated.step_of(target).expect("rewritten call step");
+    assert_eq!(
+        updated.mutations(&target_step.facts).collect::<Vec<_>>(),
+        vec![second_place]
+    );
+    let original_step = flow.step_of(target).expect("original call step");
+    assert_eq!(
+        flow.mutations(&original_step.facts).collect::<Vec<_>>(),
+        vec![first_place]
+    );
 }

@@ -176,17 +176,21 @@ fn emit_error_field_value<M: Module>(
 }
 
 fn borrow_mode_argument<M: Module>(ctx: &FunctionContext<'_, M>, r: TirRef) -> bool {
-    ctx.flow.parent_of(r).is_some_and(|parent| {
-        if ctx.tir.inst(parent).tag != ryo_core::tir::TirTag::Call {
-            return false;
-        }
-        let call = ctx.tir.call_view(parent);
-        call.args.iter().enumerate().any(|(index, arg)| {
-            arg == r
-                && call.callee.is_some()
-                && call.modes.get(index) == Some(ryo_core::tir::ParamMode::Borrow)
+    let value = ryo_core::flow::ValueId::from_tir(r);
+    let uses = ctx.flow.uses_of(value);
+    !uses.is_empty()
+        && uses.iter().all(|site| {
+            let parent = site.user.source();
+            if ctx.tir.inst(parent).tag != ryo_core::tir::TirTag::Call {
+                return false;
+            }
+            let call = ctx.tir.call_view(parent);
+            call.callee.is_some()
+                && matches!(site.kind, ryo_core::flow::UseKind::Operand { index }
+                    if call.args.get(index as usize) == Some(r)
+                        && call.modes.get(index as usize)
+                            == Some(ryo_core::tir::ParamMode::Borrow))
         })
-    })
 }
 
 pub(crate) fn emit_error_union_coerce<M: Module>(

@@ -15,9 +15,9 @@ type FreeBindingTables = (Vec<Option<BindingId>>, Vec<Option<BindingId>>);
 
 impl<M: Module> Codegen<M> {
     /// Emit the drops assigned to one resolved firing-point bucket.
-    /// Each scheduled drop lives in exactly one bucket (built once per
-    /// function from its Flow position), so every drop fires exactly
-    /// once — arm/branch conditionality is the anchor step's block
+    /// Each planned release lives in exactly one bucket (built once per
+    /// function from its Flow position), so every choice fires exactly
+    /// once — arm/branch conditionality is the firing point's block
     /// membership, never a cached-value or sweep predicate. Entries the
     /// lowering-time pre-filter marked consumed are skipped.
     pub(crate) fn fire_bucket(
@@ -34,8 +34,8 @@ impl<M: Module> Codegen<M> {
         // entries remain no-ops.
         let mut pending: Vec<(usize, TirRef)> = Vec::new();
         for &idx in indices {
-            if idx >= ctx.sidecar.drops.len() {
-                Self::emit_promo_frees(builder, ctx, vec![idx - ctx.sidecar.drops.len()])?;
+            if idx >= ctx.cleanup_plan.releases.len() {
+                Self::emit_promo_frees(builder, ctx, vec![idx - ctx.cleanup_plan.releases.len()])?;
                 continue;
             }
             if ctx.freed_at[idx] {
@@ -46,7 +46,9 @@ impl<M: Module> Codegen<M> {
             {
                 ctx.fire_marked[idx] = true;
             }
-            let target = ctx.sidecar.drops[idx].target;
+            let target = ctx.sidecar.drops[ctx.cleanup_plan.releases[idx].drop]
+                .target
+                .source();
             if !ctx.freed_targets.contains(&target) {
                 pending.push((idx, target));
             }
@@ -152,12 +154,13 @@ impl<M: Module> Codegen<M> {
         func_sidecar: &ryo_core::ownership::FunctionSidecar,
         freed_at: &mut [bool],
     ) {
-        for (idx, drop) in func_sidecar.drops.iter().enumerate() {
+        for (idx, release) in plan.releases.iter().enumerate() {
             if freed_at[idx] {
                 continue;
             }
+            let drop = &func_sidecar.drops[release.drop];
             if matches!(
-                drop.position,
+                release.position,
                 ryo_core::flow::DropPosition::BlockStart { .. }
             ) {
                 // Block-start drops fire through their own emission
@@ -175,11 +178,10 @@ impl<M: Module> Codegen<M> {
                 && tir.inst(target).tag == TirTag::Call
                 && ryo_core::builtins::max_output_len(pool.str(tir.call_view(target).name))
                     .is_some_and(|max| max as usize <= ryo_runtime::INLINE_CAP);
-            // Mirror `emit_frees`' two branches exactly (the redirect's
-            // applicability is a lowering-time lineage fact), so a mark
-            // here always agrees with the branch the emission path
-            // would take.
-            let binding = match plan.releases[idx] {
+            // Mirror `emit_frees`' current-home and exact-value branches
+            // so a mark here always agrees with the branch the emission
+            // path would take.
+            let binding = match release.storage {
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => {
                     flow.place(place).binding_id()
                 }
@@ -187,7 +189,7 @@ impl<M: Module> Codegen<M> {
             };
             match binding {
                 Some(binding) => {
-                    // Binding-redirect path: the free releases the
+                    // Current-home path: the free releases the
                     // binding's CURRENT home contents, so NO
                     // static-literal elision is sound — in-place
                     // mutation (push, ensure-heap promotion) may have
@@ -362,7 +364,7 @@ impl<M: Module> Codegen<M> {
         let mut bytes_free_ref: Option<FuncRef> = None;
         for (idx, target) in pending {
             ctx.freed_at[idx] = true;
-            let binding = match ctx.cleanup_plan.releases[idx] {
+            let binding = match ctx.cleanup_plan.releases[idx].storage {
                 ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => {
                     Some(ctx.flow.place(place).binding_id().ok_or_else(|| {
                         format!("cleanup binding has no backend storage: {place:?}")
@@ -518,8 +520,8 @@ impl<M: Module> Codegen<M> {
         // match (target == scrutinee); group them by that match so each
         // drop emits exactly its arm's field set.
         for idx in indices {
-            if idx >= ctx.sidecar.drops.len() {
-                Self::emit_promo_frees(builder, ctx, vec![idx - ctx.sidecar.drops.len()])?;
+            if idx >= ctx.cleanup_plan.releases.len() {
+                Self::emit_promo_frees(builder, ctx, vec![idx - ctx.cleanup_plan.releases.len()])?;
                 continue;
             }
             if ctx.freed_at[idx] {
@@ -530,8 +532,12 @@ impl<M: Module> Codegen<M> {
             {
                 ctx.fire_marked[idx] = true;
             }
-            let target = ctx.sidecar.drops[idx].target;
-            if let Some(payload) = ctx.cleanup_plan.payloads[idx].clone() {
+            let target = ctx.sidecar.drops[ctx.cleanup_plan.releases[idx].drop]
+                .target
+                .source();
+            if let Some(payload) =
+                ctx.cleanup_plan.payloads[ctx.cleanup_plan.releases[idx].drop].clone()
+            {
                 if ctx.freed_targets.contains(&target) {
                     continue;
                 }
@@ -683,8 +689,10 @@ impl<M: Module> Codegen<M> {
                     .map(|&idx| {
                         (
                             idx,
-                            ctx.sidecar.drops[idx].target.index(),
-                            ctx.sidecar.drops[idx]
+                            ctx.sidecar.drops[ctx.cleanup_plan.releases[idx].drop]
+                                .target
+                                .index(),
+                            ctx.sidecar.drops[ctx.cleanup_plan.releases[idx].drop]
                                 .position
                                 .anchor_inst()
                                 .map(|a| a.index()),
@@ -715,26 +723,27 @@ impl<M: Module> Codegen<M> {
                         ctx.pool.str(ctx.tir.call_view(target).name),
                     )
                     .is_some_and(|max| max as usize <= ryo_runtime::INLINE_CAP);
-                let redirect = match ctx.cleanup_plan.releases[idx] {
+                let storage_binding = match ctx.cleanup_plan.releases[idx].storage {
                     ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => {
                         ctx.flow.place(place).binding_id()
                     }
                     ryo_core::flow::cleanup::ReleaseStorage::Value(_) => None,
                 };
-                match redirect {
+                match storage_binding {
                     Some(binding) => inline_producer && !fat_mutated[binding.index()],
                     None => static_literal || (inline_producer && !view_base_insts[target.index()]),
                 }
             };
             let mut bad_elision: Vec<(usize, usize)> = Vec::new();
             let mut bad_resolution: Vec<(usize, usize)> = Vec::new();
-            for (idx, drop) in ctx.sidecar.drops.iter().enumerate() {
+            for (idx, release) in ctx.cleanup_plan.releases.iter().enumerate() {
                 if !ctx.freed_at[idx] {
                     continue; // the consumption assert reports it
                 }
-                let target = drop.target;
+                let drop = &ctx.sidecar.drops[release.drop];
+                let target = drop.target.source();
                 if ctx.fire_marked[idx] {
-                    let resolved = match ctx.cleanup_plan.releases[idx] {
+                    let resolved = match ctx.cleanup_plan.releases[idx].storage {
                         ryo_core::flow::cleanup::ReleaseStorage::Binding(place) => {
                             ctx.flow.place(place).binding_id().is_some_and(|binding| {
                                 Self::read_slot(&ctx.aggregate_binding_storage, binding).is_some()
@@ -746,9 +755,9 @@ impl<M: Module> Codegen<M> {
                             })
                         }
                         ryo_core::flow::cleanup::ReleaseStorage::Value(value) => {
-                            Self::cached_repr(ctx, value).is_some()
+                            Self::cached_repr(ctx, value.source()).is_some()
                         }
-                    } || ctx.cleanup_plan.payloads[idx].is_some();
+                    } || ctx.cleanup_plan.payloads[release.drop].is_some();
                     if !resolved {
                         bad_resolution.push((idx, target.index()));
                     }
@@ -811,17 +820,24 @@ impl<M: Module> Codegen<M> {
             let Some(read) = step.facts.read else {
                 continue;
             };
-            let mut cursor = step.inst.source();
-            while let Some(parent) = flow.parent_of(cursor) {
-                if tir.inst(parent).tag == TirTag::Assign
-                    && flow
-                        .facts_of(parent)
-                        .and_then(|f| f.write)
-                        .is_some_and(|w| w.place == read)
-                {
-                    aliases[parent.index()] = true;
+            let mut pending = vec![step.inst];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(cursor) = pending.pop() {
+                if !visited.insert(cursor) {
+                    continue;
                 }
-                cursor = parent;
+                for site in flow.uses_of(cursor) {
+                    let parent = site.user;
+                    if tir.inst(parent.source()).tag == TirTag::Assign
+                        && flow
+                            .facts_of(parent)
+                            .and_then(|f| f.write)
+                            .is_some_and(|w| w.place == read)
+                    {
+                        aliases[parent.index()] = true;
+                    }
+                    pending.push(parent);
+                }
             }
         }
         aliases

@@ -3,7 +3,7 @@ use ryo_core::compilation::CompilationContext;
 use ryo_core::diag::{DiagSink, Severity};
 use ryo_core::flow::cleanup::{CleanupPlan, ReleaseStorage};
 use ryo_core::flow::fire_points::{FirePoints, FireVerdict};
-use ryo_core::flow::{DropPosition, Flow};
+use ryo_core::flow::{DropPosition, Flow, ValueId};
 use ryo_core::ownership::OwnershipSidecar;
 use ryo_core::tir::{Tir, TirRef, TirTag};
 use ryo_core::types::InternPool;
@@ -25,6 +25,15 @@ fn main():
 	run(true)
 	run(false)
 "#;
+
+const SHORT_CIRCUIT_LOCAL_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool) -> bool:\n\towned = \"and local heap payload that needs cleanup\" + \"!\"\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool) -> bool:\n\towned = \"or local heap payload that needs cleanup\" + \"!\"\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false) == false, \"and retained\")\n\tassert(run_and(true), \"and transferred\")\n\tassert(run_or(true), \"or retained\")\n\tassert(run_or(false), \"or transferred\")\n";
+const SHORT_CIRCUIT_PARAMETER_CLEANUP: &str = "fn consume(move value: str) -> bool:\n\treturn true\n\nfn run_and(choice: bool, move owned: str) -> bool:\n\treturn choice and consume(owned)\n\nfn run_or(choice: bool, move owned: str) -> bool:\n\treturn choice or consume(owned)\n\nfn main():\n\tassert(run_and(false, \"and retained heap payload\" + \"!\") == false, \"and retained\")\n\tassert(run_and(true, \"and transferred heap payload\" + \"!\"), \"and transferred\")\n\tassert(run_or(true, \"or retained heap payload\" + \"!\"), \"or retained\")\n\tassert(run_or(false, \"or transferred heap payload\" + \"!\"), \"or transferred\")\n";
+
+const DISJOINT_AGGREGATE_PARAMETER_MATCHES: &str = "struct Person:\n\tname: str\n\nfn single(move person: Person) -> str:\n\treturn match true:\n\t\ttrue: person.name\n\t\tfalse: \"single fallback\"\n\nfn disjoint(move person: Person, choice: bool) -> str:\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"then fallback\"\n\treturn match false:\n\t\ttrue: \"else fallback\"\n\t\tfalse: person.name\n\nfn local(choice: bool) -> str:\n\tperson = Person{name=\"local heap payload\" + \"!\"}\n\tif choice:\n\t\treturn match true:\n\t\t\ttrue: person.name\n\t\t\tfalse: \"local then fallback\"\n\treturn match false:\n\t\ttrue: \"local else fallback\"\n\t\tfalse: person.name\n\nfn main():\n\tprint(single(Person{name=\"single heap payload\" + \"!\"}) + \"\\n\")\n\tprint(disjoint(Person{name=\"then heap payload\" + \"!\"}, true) + \"\\n\")\n\tprint(disjoint(Person{name=\"else heap payload\" + \"!\"}, false) + \"\\n\")\n\tprint(local(true) + \"\\n\")\n\tprint(local(false) + \"\\n\")\n";
+
+const BOTH_ARMS_YIELD_PARAMETER: &str = "fn choose(move value: str, choice: bool) -> str:\n\treturn match choice:\n\t\ttrue: value\n\t\tfalse: value\n\nfn main():\n\tprint(choose(\"true heap payload\" + \"!\", true) + \"\\n\")\n\tprint(choose(\"false heap payload\" + \"!\", false) + \"\\n\")\n";
+
+const NESTED_RESEAT_WRITE_OWNER: &str = "fn make(tag: int) -> str:\n\treturn int_to_str(tag) + \" heap payload that needs cleanup\"\n\nfn choose(move p: str, outer: bool, inner: bool):\n\tmut source = p\n\tmut destination = make(0)\n\tif outer:\n\t\tif inner:\n\t\t\tdestination = source\n\t\tsource = make(1)\n\nfn main():\n\tchoose(\"outer and inner\" + \"!\", true, true)\n\tchoose(\"outer without inner\" + \"!\", true, false)\n\tchoose(\"inner without outer\" + \"!\", false, true)\n\tchoose(\"neither branch\" + \"!\", false, false)\n";
 
 const NOMINAL_IDENTITY_SMOKE: &str = r#"struct Point:
 	value: int
@@ -255,7 +264,7 @@ fn require_inner_loop_exit_cleanup(
     let cleanup = sidecar
         .function(tirs[main].decl)
         .expect("main cleanup artifact");
-    let plan = CleanupPlan::resolve(tir, flow, cleanup, pool)?;
+    let plan = CleanupPlan::resolve(flow, cleanup, pool)?;
     let value_name = pool.intern_str("value");
     let declarations: Vec<_> = tir
         .instructions
@@ -314,20 +323,29 @@ fn require_inner_loop_exit_cleanup(
                 cleanup.drops
             )
         })?;
-    if plan.releases.get(inner_drop) != Some(&ReleaseStorage::Binding(inner_place)) {
+    let inner: Vec<_> = plan
+        .releases_for(inner_drop)
+        .map(|release| release.storage)
+        .collect();
+    if inner != [ReleaseStorage::Binding(inner_place)] {
         return Err("inner loop-exit release resolves to the wrong binding".into());
     }
     let outer_drop = cleanup
         .drops
         .iter()
         .position(|drop| {
-            drop.target == outer_initializer && drop.position.anchor_inst() != Some(loop_inst)
+            drop.target == outer_initializer
+                && drop.position.anchor_inst() != Some(ValueId::from_tir(loop_inst))
         })
         .ok_or_else(|| "outer binding has no later cleanup".to_string())?;
     if outer_drop == inner_drop {
         return Err("inner and outer cleanup entries are conflated".into());
     }
-    if plan.releases.get(outer_drop) != Some(&ReleaseStorage::Binding(outer_place)) {
+    let outer: Vec<_> = plan
+        .releases_for(outer_drop)
+        .map(|release| release.storage)
+        .collect();
+    if outer != [ReleaseStorage::Binding(outer_place)] {
         return Err("outer later release resolves to the wrong binding".into());
     }
     let final_read = tir
@@ -435,7 +453,10 @@ fn outer_cleanup_assertion_rejects_release_before_final_read() {
             .iter_mut()
             .find(|drop| drop.target == outer_initializer)
             .expect("outer release")
-            .position = DropPosition::BeforeStep { inst: final_read };
+            .position = DropPosition::BeforeStep {
+            inst: ValueId::from_tir(final_read),
+        };
+        cleanup.function_mut(tirs[main].decl).unwrap().seal();
         let error = require_inner_loop_exit_cleanup(&tirs, &flows, pool, &cleanup)
             .expect_err("predicate accepted a release before the final outer read");
         assert!(error.contains("after final outer read"), "{error}");
@@ -515,6 +536,11 @@ fn run_binding_execution_child(case: usize) -> bool {
         5 => CONDITIONAL_INOUT_CLEANUP,
         6 => NOMINAL_IDENTITY_SMOKE,
         7 => ERROR_FAMILY_WIDENING_SMOKE,
+        8 => SHORT_CIRCUIT_LOCAL_CLEANUP,
+        9 => SHORT_CIRCUIT_PARAMETER_CLEANUP,
+        10 => DISJOINT_AGGREGATE_PARAMETER_MATCHES,
+        11 => BOTH_ARMS_YIELD_PARAMETER,
+        12 => NESTED_RESEAT_WRITE_OWNER,
         _ => return false,
     };
     execute_binding_mode(source, &mode);
@@ -661,19 +687,17 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
         let cleanup = cleanup
             .function_mut(tirs[run].decl)
             .expect("run cleanup artifact");
-        let plan = CleanupPlan::resolve(tir, flow, cleanup, pool).expect("cleanup plan");
+        let plan = CleanupPlan::resolve(flow, cleanup, pool).expect("cleanup plan");
         let home = flow
             .steps
             .iter()
             .find_map(|step| step.facts.write.map(|write| write.place))
             .expect("local binding home");
-        let edge_releases: Vec<_> = cleanup
-            .drops
+        let edge_releases: Vec<_> = plan
+            .releases
             .iter()
-            .zip(plan.releases)
-            .filter_map(|(drop, storage)| {
-                matches!(drop.position, DropPosition::PreTerminator { .. }).then_some(storage)
-            })
+            .filter(|release| matches!(release.position, DropPosition::PreTerminator { .. }))
+            .map(|release| release.storage)
             .collect();
         assert_eq!(edge_releases, [ReleaseStorage::Binding(home)]);
 
@@ -684,7 +708,8 @@ fn branch_exit_cleanup_releases_current_inout_storage() {
             .find(|drop| matches!(drop.position, DropPosition::PreTerminator { .. }))
             .expect("branch exit drop");
         edge.binding = Some(flag);
-        let error = CleanupPlan::resolve(tir, flow, cleanup, pool)
+        cleanup.seal();
+        let error = CleanupPlan::resolve(flow, cleanup, pool)
             .err()
             .expect("a drop may not point to a different binding");
         assert!(error.contains("does not belong"), "{error}");
@@ -724,5 +749,65 @@ fn error_family_widening_execution_matches_optimized_and_unoptimized() {
         "error_family_widening_execution_matches_optimized_and_unoptimized",
         7,
         "ok\nbad\ndone\n42\nbad\ndisk\nz\n7\n9\n9\n1\n2\n4\n2\n1\n2\n4\n7\n8\n8\n7\n1\n4\n",
+    );
+}
+
+#[test]
+fn short_circuit_local_rhs_moves_execute_in_jit_and_aot() {
+    if run_binding_execution_child(8) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "short_circuit_local_rhs_moves_execute_in_jit_and_aot",
+        8,
+        "",
+    );
+}
+
+#[test]
+fn short_circuit_parameter_rhs_moves_execute_in_jit_and_aot() {
+    if run_binding_execution_child(9) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "short_circuit_parameter_rhs_moves_execute_in_jit_and_aot",
+        9,
+        "",
+    );
+}
+
+#[test]
+fn disjoint_aggregate_parameter_matches_execute_in_jit_and_aot() {
+    if run_binding_execution_child(10) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "disjoint_aggregate_parameter_matches_execute_in_jit_and_aot",
+        10,
+        "single heap payload!\nthen heap payload!\nelse heap payload!\nlocal heap payload!\nlocal heap payload!\n",
+    );
+}
+
+#[test]
+fn both_arms_yielding_parameter_execute_in_jit_and_aot() {
+    if run_binding_execution_child(11) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "both_arms_yielding_parameter_execute_in_jit_and_aot",
+        11,
+        "true heap payload!\nfalse heap payload!\n",
+    );
+}
+
+#[test]
+fn nested_reseat_write_owner_executes_all_branch_combinations() {
+    if run_binding_execution_child(12) {
+        return;
+    }
+    assert_binding_execution_matrix(
+        "nested_reseat_write_owner_executes_all_branch_combinations",
+        12,
+        "",
     );
 }
