@@ -728,18 +728,57 @@ pub(crate) fn place_roots(
 /// from it returns to it) — codegen's per-block-visit `freed_targets`
 /// dedup is cleared on re-entry, so the co-located double-anchor
 /// exemption does not apply there.
-fn block_on_cycle(flow: &Flow, block: BlockId) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack: Vec<BlockId> = flow.successors(block).to_vec();
-    while let Some(b) = stack.pop() {
-        if b == block {
-            return true;
+fn cyclic_blocks(flow: &Flow) -> Vec<bool> {
+    let count = flow.blocks.len();
+    let mut visited = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    for start in 0..count {
+        if visited[start] {
+            continue;
         }
-        if seen.insert(b) {
-            stack.extend_from_slice(flow.successors(b));
+        visited[start] = true;
+        let mut stack = vec![(BlockId(start as u32), 0usize)];
+        while let Some((block, next)) = stack.pop() {
+            let successors = flow.successors(block);
+            if next < successors.len() {
+                stack.push((block, next + 1));
+                let successor = successors[next];
+                if !visited[successor.0 as usize] {
+                    visited[successor.0 as usize] = true;
+                    stack.push((successor, 0));
+                }
+            } else {
+                order.push(block);
+            }
         }
     }
-    false
+    let mut components = vec![usize::MAX; count];
+    let mut sizes = Vec::new();
+    for &start in order.iter().rev() {
+        if components[start.0 as usize] != usize::MAX {
+            continue;
+        }
+        let component = sizes.len();
+        let mut size = 0;
+        let mut stack = vec![start];
+        components[start.0 as usize] = component;
+        while let Some(block) = stack.pop() {
+            size += 1;
+            for &predecessor in flow.predecessors(block) {
+                if components[predecessor.0 as usize] == usize::MAX {
+                    components[predecessor.0 as usize] = component;
+                    stack.push(predecessor);
+                }
+            }
+        }
+        sizes.push(size);
+    }
+    (0..count)
+        .map(|index| {
+            let block = BlockId(index as u32);
+            sizes[components[index]] > 1 || flow.successors(block).contains(&block)
+        })
+        .collect()
 }
 
 /// Drop-target → owning place, resolved through the same identity
@@ -1066,6 +1105,86 @@ fn index_events_by_point(events: &[Event]) -> HashMap<Point, Vec<usize>> {
         })
 }
 
+fn future_event_indices(
+    flow: &Flow,
+    cuts: &HashMap<BlockId, Vec<u32>>,
+    events: &[Event],
+) -> (HashMap<Point, usize>, Vec<Vec<u64>>) {
+    let by_point = index_events_by_point(events);
+    let points: Vec<_> = by_point.keys().copied().collect();
+    let indices: HashMap<_, _> = points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| (*point, index))
+        .collect();
+    let words = events.len().div_ceil(64);
+    let mut future = vec![vec![0u64; words]; points.len()];
+    for (index, point) in points.iter().enumerate() {
+        for &event in &by_point[point] {
+            future[index][event / 64] |= 1 << (event % 64);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (index, point) in points.iter().enumerate() {
+            let mut next = future[index].clone();
+            let mut successors = Vec::new();
+            push_successors(flow, Some(cuts), *point, &mut successors);
+            for successor in successors {
+                if let Some(&other) = indices.get(&successor) {
+                    for word in 0..words {
+                        next[word] |= future[other][word];
+                    }
+                }
+            }
+            if next != future[index] {
+                future[index] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (indices, future)
+}
+
+fn witness_path(
+    flow: &Flow,
+    cuts: &HashMap<BlockId, Vec<u32>>,
+    first: &Event,
+    target: Point,
+) -> Vec<Point> {
+    let mut parent: HashMap<Point, Point> = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    push_event_successors(flow, Some(cuts), first, &mut stack);
+    for &next in &stack {
+        parent.insert(next, first.point);
+    }
+    while let Some(point) = stack.pop() {
+        if !visited.insert(point) {
+            continue;
+        }
+        if point == target {
+            let mut path = vec![point];
+            let mut current = point;
+            while current != first.point {
+                current = parent[&current];
+                path.push(current);
+            }
+            path.reverse();
+            return path;
+        }
+        let before = stack.len();
+        push_successors(flow, Some(cuts), point, &mut stack);
+        for &next in &stack[before..] {
+            parent.entry(next).or_insert(point);
+        }
+    }
+    Vec::new()
+}
+
 /// Check reachability between events within one storage-generation group.
 fn check_path_event_group(
     regions: &FlowRegions,
@@ -1077,7 +1196,9 @@ fn check_path_event_group(
     summary: &mut ValidationSummary,
 ) {
     let place_cuts = Some(cuts);
-    let by_point = index_events_by_point(events);
+    let cyclic = cyclic_blocks(flow);
+    let (indices, future) = future_event_indices(flow, cuts, events);
+    let words = events.len().div_ceil(64);
     for e1 in events {
         if !reachable.contains(&e1.point.block) {
             // Never fires — excluded from the path checks, counted
@@ -1085,69 +1206,59 @@ fn check_path_event_group(
             summary.events_unreachable += 1;
             continue;
         }
-        let mut visited: HashSet<Point> = HashSet::new();
-        let mut parent: HashMap<Point, Point> = HashMap::new();
-        let mut stack: Vec<Point> = Vec::new();
-        push_event_successors(flow, place_cuts, e1, &mut stack);
-        for &next in &stack {
-            parent.insert(next, e1.point);
-        }
-        while let Some(p) = stack.pop() {
-            if !visited.insert(p) {
-                continue;
-            }
-            if let Some(ids) = by_point.get(&p) {
-                for &j in ids {
-                    let e2 = &events[j];
-                    if !is_path_double_destruction_candidate(flow, e1, e2) {
-                        continue;
-                    }
-                    // Provability gate: a pair is only PROVABLE when
-                    // both events fire exactly where modeled (every
-                    // resolved shape is exact except the resolver's
-                    // unresolvable-loop fallback); a pair containing
-                    // a non-exact event is NOT PROVED — counted,
-                    // never silently valid.
-                    summary.pairs_examined += 1;
-                    if !e1.exact || !e2.exact {
-                        summary.pairs_not_proved += 1;
-                        continue;
-                    }
-                    // Reconstruct one witnessing path (block chain).
-                    let mut path = vec![p];
-                    let mut cur = p;
-                    while cur != e1.point {
-                        cur = parent[&cur];
-                        path.push(cur);
-                    }
-                    path.reverse();
-                    debug_assert!(
-                        false,
-                        "path double discharge of place union {root}: event at {:?} \
-                             ({:?} kind {:?} target {:?} tag {:?}) reaches event at {:?} \
-                             ({:?} kind {:?} target {:?} tag {:?}) with no intervening \
-                             generation write — a release frees storage whose ownership \
-                             already left, or frees it twice; witness blocks: {:?}",
-                        e1.point,
-                        e1.pos,
-                        e1.kind,
-                        e1.target,
-                        tag_of(regions, e1.target),
-                        e2.point,
-                        e2.pos,
-                        e2.kind,
-                        e2.target,
-                        tag_of(regions, e2.target),
-                        path.iter()
-                            .map(|p| (p.block, p.ordinal))
-                            .collect::<Vec<_>>()
-                    );
+        let mut candidates = vec![0u64; words];
+        let mut starts = Vec::new();
+        push_event_successors(flow, place_cuts, e1, &mut starts);
+        for start in starts {
+            if let Some(&index) = indices.get(&start) {
+                for word in 0..words {
+                    candidates[word] |= future[index][word];
                 }
             }
-            let before = stack.len();
-            push_successors(flow, place_cuts, p, &mut stack);
-            for &next in &stack[before..] {
-                parent.entry(next).or_insert(p);
+        }
+        for (word_index, bits) in candidates.into_iter().enumerate() {
+            for bit in 0..64 {
+                if bits & (1 << bit) == 0 {
+                    continue;
+                }
+                let j = word_index * 64 + bit;
+                let e2 = &events[j];
+                if !is_path_double_destruction_candidate(&cyclic, e1, e2) {
+                    continue;
+                }
+                // Provability gate: a pair is only PROVABLE when
+                // both events fire exactly where modeled (every
+                // resolved shape is exact except the resolver's
+                // unresolvable-loop fallback); a pair containing
+                // a non-exact event is NOT PROVED — counted,
+                // never silently valid.
+                summary.pairs_examined += 1;
+                if !e1.exact || !e2.exact {
+                    summary.pairs_not_proved += 1;
+                    continue;
+                }
+                let path = witness_path(flow, cuts, e1, e2.point);
+                debug_assert!(
+                    false,
+                    "path double discharge of place union {root}: event at {:?} \
+                         ({:?} kind {:?} target {:?} tag {:?}) reaches event at {:?} \
+                         ({:?} kind {:?} target {:?} tag {:?}) with no intervening \
+                         generation write — a release frees storage whose ownership \
+                         already left, or frees it twice; witness blocks: {:?}",
+                    e1.point,
+                    e1.pos,
+                    e1.kind,
+                    e1.target,
+                    tag_of(regions, e1.target),
+                    e2.point,
+                    e2.pos,
+                    e2.kind,
+                    e2.target,
+                    tag_of(regions, e2.target),
+                    path.iter()
+                        .map(|p| (p.block, p.ordinal))
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -1155,7 +1266,7 @@ fn check_path_event_group(
 
 /// Apply event-kind and codegen-dedup rules before proving reachability
 /// is a double discharge of the same storage generation.
-fn is_path_double_destruction_candidate(flow: &Flow, first: &Event, second: &Event) -> bool {
+fn is_path_double_destruction_candidate(cyclic: &[bool], first: &Event, second: &Event) -> bool {
     if first.kind == EventKind::StaticNoop || second.kind == EventKind::StaticNoop {
         return false;
     }
@@ -1203,7 +1314,7 @@ fn is_path_double_destruction_candidate(flow: &Flow, first: &Event, second: &Eve
         && second.is_release()
         && second.target == first.target
         && first.point.block == second.point.block
-        && !block_on_cycle(flow, first.point.block))
+        && !cyclic[first.point.block.0 as usize])
 }
 
 /// The coverage verdict for one scan: `Proven` (an exact event
